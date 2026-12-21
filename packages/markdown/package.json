@@ -13,6 +13,10 @@
     "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.8.3",
+    "dompurify": "^3.5.2",
     "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
   }
 }

@@ -9,3 +9,5 @@ export {
   tagBodyEnd,
 } from "./syntax";
 export { extractMetadata, getAllTags, parseMarkdown, isCallout } from "./metadata";
+export { renderToHtml, escapeHtml, type RenderOptions } from "./render";
+export { createSanitizer, type Sanitizer } from "./sanitize";
