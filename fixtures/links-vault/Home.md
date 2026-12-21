@@ -1,0 +1,10 @@
+- root exact: [[Note]]
+- case: [[note]]
+- partial path: [[Alpha/Plan]]
+- full path: [[Projects/Alpha/Plan]]
+- with extension: [[Note.md]]
+- attachment: ![[pic.png]]
+- shortest of two: [[Same]]
+- heading: [[Note#Top]]
+- missing: [[Missing]]
+- markdown link: [plan](Projects/Alpha/Plan.md)

@@ -1,0 +1,3 @@
+- root path vs same folder: [[Note]]
+- relative up: [[../Note]]
+- explicit root path: [[B/Same]]
