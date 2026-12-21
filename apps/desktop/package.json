@@ -13,12 +13,15 @@
   },
   "dependencies": {
     "@tessera-notes/core": "workspace:*",
-    "@tessera-notes/markdown": "workspace:*"
+    "@tessera-notes/markdown": "workspace:*",
+    "@tessera-notes/ui": "workspace:*"
   },
   "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "electron": "^45.8.2",
     "electron-vite": "^6.0.0",
     "playwright": "^1.66.1",
+    "svelte": "^5.63.0",
     "vite": "^8.4.4"
   }
 }

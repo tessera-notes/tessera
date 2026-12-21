@@ -1,7 +1,17 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from "electron";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+// Vault files (images, PDFs, media) are served to the renderer through this scheme,
+// because pages loaded from the dev server may not read file:// URLs.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "tessera-file",
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  },
+]);
 
 const isDev = !app.isPackaged && !!process.env["ELECTRON_RENDERER_URL"];
 
@@ -99,6 +109,11 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([{ role: "editMenu" }, { role: "viewMenu" }, { role: "windowMenu" }]),
     );
+    protocol.handle("tessera-file", (request) => {
+      const url = new URL(request.url);
+      const filePath = decodeURIComponent(url.pathname);
+      return net.fetch(pathToFileURL(filePath).toString());
+    });
     setupIpc();
     createWindow();
   });

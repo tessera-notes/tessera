@@ -1,0 +1,228 @@
+// The running app for one open vault: services plus reactive UI state.
+
+import {
+  ConfigStore,
+  FileManager,
+  type FileSettings,
+  MetadataCache,
+  type TAbstractFile,
+  TFile,
+  Vault,
+} from "@tessera-notes/core";
+import { getLinkpath, parseLinktext } from "@tessera-notes/markdown";
+import type { Platform } from "./platform";
+import { Workspace } from "./workspace.svelte";
+
+export interface Notice {
+  id: number;
+  text: string;
+}
+
+export interface ConfirmRequest {
+  title: string;
+  message: string;
+  confirmText: string;
+  resolve: (ok: boolean) => void;
+}
+
+export interface MenuItem {
+  title: string;
+  icon?: string;
+  warning?: boolean;
+  action: () => void;
+}
+
+export interface MenuRequest {
+  x: number;
+  y: number;
+  items: (MenuItem | "separator")[];
+}
+
+export class TesseraApp {
+  readonly vault: Vault;
+  readonly metadataCache: MetadataCache;
+  readonly fileManager: FileManager;
+  readonly config: ConfigStore;
+  readonly workspace: Workspace;
+
+  /** Bumped on any change to the file tree, so components can re-derive. */
+  treeVersion = $state(0);
+  /** Bumped when settings change. */
+  settingsVersion = $state(0);
+  notices = $state<Notice[]>([]);
+  confirmRequest = $state<ConfirmRequest | null>(null);
+  settingsOpen = $state(false);
+  menu = $state<MenuRequest | null>(null);
+  private noticeId = 0;
+
+  private constructor(
+    readonly platform: Platform,
+    readonly vaultPath: string,
+  ) {
+    const adapter = platform.createAdapter(vaultPath);
+    this.vault = new Vault(adapter);
+    this.config = new ConfigStore(adapter);
+    this.metadataCache = new MetadataCache(this.vault);
+    this.fileManager = new FileManager(
+      this.vault,
+      this.metadataCache,
+      () => this.fileSettings(),
+      (count) =>
+        this.confirm(
+          "Update links?",
+          `Update ${count} link${count === 1 ? "" : "s"} to the renamed file?`,
+          "Update",
+        ),
+    );
+    this.workspace = new Workspace(this);
+  }
+
+  static async open(platform: Platform, vaultPath: string): Promise<TesseraApp> {
+    const app = new TesseraApp(platform, vaultPath);
+    await app.config.load(["app.json", "appearance.json", "core-plugins.json"]);
+    await app.vault.load();
+    await app.metadataCache.initialize();
+    const bump = () => app.treeVersion++;
+    app.vault.on("create", bump);
+    app.vault.on("delete", bump);
+    app.vault.on("rename", bump);
+    app.metadataCache.on("resolved", bump);
+    app.config.on("changed", () => app.settingsVersion++);
+    return app;
+  }
+
+  close() {
+    this.workspace.closeAll();
+    this.vault.close();
+    this.config.close();
+  }
+
+  get name() {
+    return this.vault.getName();
+  }
+
+  fileSettings(): FileSettings {
+    const a = this.config.app();
+    return {
+      alwaysUpdateLinks: a.alwaysUpdateLinks,
+      newLinkFormat: a.newLinkFormat,
+      useMarkdownLinks: a.useMarkdownLinks,
+      newFileLocation: a.newFileLocation,
+      newFileFolderPath: a.newFileFolderPath,
+      attachmentFolderPath: a.attachmentFolderPath,
+    };
+  }
+
+  async setAppSetting(changes: Record<string, string | number | boolean>) {
+    await this.config.set("app.json", changes);
+    this.settingsVersion++;
+  }
+
+  async setAppearanceSetting(changes: Record<string, string | number | boolean | string[]>) {
+    await this.config.set("appearance.json", changes);
+    this.settingsVersion++;
+  }
+
+  // ----- user feedback -----
+
+  showMenu(e: MouseEvent, items: (MenuItem | "separator")[]) {
+    e.preventDefault();
+    e.stopPropagation();
+    this.menu = { x: e.clientX, y: e.clientY, items };
+  }
+
+  notice(text: string, ms = 4000) {
+    const id = ++this.noticeId;
+    this.notices.push({ id, text });
+    setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), ms);
+  }
+
+  confirm(title: string, message: string, confirmText = "OK"): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.confirmRequest = {
+        title,
+        message,
+        confirmText,
+        resolve: (ok) => {
+          this.confirmRequest = null;
+          resolve(ok);
+        },
+      };
+    });
+  }
+
+  // ----- files -----
+
+  /** Open a link the way Obsidian does: existing file, or create the note if it is missing. */
+  async openLinkText(linktext: string, sourcePath: string, newLeaf = false) {
+    const { path, subpath } = parseLinktext(linktext);
+    let file: TFile | null = path
+      ? this.metadataCache.getFirstLinkpathDest(path, sourcePath)
+      : this.vault.getFileByPath(sourcePath);
+    if (!file) {
+      if (!path) return;
+      const folder = this.fileManager.getNewFileParent(sourcePath);
+      const target = path.includes("/")
+        ? `${path}${/\.[a-z0-9]+$/i.test(path) ? "" : ".md"}`
+        : `${folder.isRoot() ? "" : folder.path + "/"}${path}.md`;
+      try {
+        file = await this.vault.create(target, "");
+      } catch (e) {
+        this.notice(`Could not create "${target}": ${(e as Error).message}`);
+        return;
+      }
+    }
+    await this.workspace.openFile(file, { newLeaf, subpath });
+  }
+
+  async createNewNote(folderPath?: string, open = true): Promise<TFile> {
+    const active = this.workspace.activeFile;
+    const parent = folderPath ?? this.fileManager.getNewFileParent(active?.path ?? "").path;
+    const path = this.fileManager.getAvailablePath(parent, "Untitled", "md");
+    const file = await this.vault.create(path, "");
+    if (open) await this.workspace.openFile(file, { newLeaf: false, focusTitle: true });
+    return file;
+  }
+
+  async createNewFolder(parentPath: string): Promise<string> {
+    const path = this.fileManager.getAvailablePath(parentPath, "Untitled", "");
+    await this.vault.createFolder(path);
+    return path;
+  }
+
+  async deleteFile(file: TAbstractFile) {
+    const a = this.config.app();
+    if (a.promptDelete) {
+      const ok = await this.confirm(
+        "Delete file",
+        `Are you sure you want to delete "${file.name}"?`,
+        "Delete",
+      );
+      if (!ok) return;
+    }
+    if (a.trashOption === "none") await this.vault.delete(file);
+    else await this.vault.trash(file, a.trashOption === "system");
+  }
+
+  async renameFile(file: TAbstractFile, newName: string) {
+    const name = newName.trim();
+    if (!name || /[\\/:]/.test(name)) {
+      this.notice("File names cannot be empty or contain \\ / or :");
+      return;
+    }
+    const ext = file instanceof TFile ? file.extension : "";
+    const finalName = ext && !name.toLowerCase().endsWith(`.${ext}`) ? `${name}.${ext}` : name;
+    const parent = file.parent?.isRoot() ? "" : `${file.parent?.path}/`;
+    try {
+      await this.fileManager.renameFile(file, `${parent}${finalName}`);
+    } catch (e) {
+      this.notice((e as Error).message);
+    }
+  }
+
+  /** Does a link from `sourcePath` resolve? */
+  linkExists(linktext: string, sourcePath: string) {
+    const lp = getLinkpath(linktext);
+    return lp === "" || !!this.metadataCache.getFirstLinkpathDest(lp, sourcePath);
+  }
+}

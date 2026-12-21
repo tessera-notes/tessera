@@ -1,0 +1,70 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { TesseraApp } from "../app.svelte";
+  import type { Platform } from "../platform";
+  import VaultPicker from "./VaultPicker.svelte";
+  import WorkspaceView from "./WorkspaceView.svelte";
+
+  let { platform }: { platform: Platform } = $props();
+  let app = $state.raw<TesseraApp | null>(null);
+  let loading = $state<string | null>(null);
+  let error = $state<string | null>(null);
+
+  const systemDark = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
+  let systemIsDark = $state(systemDark?.matches ?? true);
+  systemDark?.addEventListener("change", (e) => (systemIsDark = e.matches));
+
+  async function open(path: string) {
+    loading = path;
+    error = null;
+    try {
+      const next = await TesseraApp.open(platform, path);
+      app?.close();
+      app = next;
+      const recent = (await platform.loadRecentVaults()).filter((r) => r.path !== path);
+      recent.unshift({ path, name: next.name, lastOpened: Date.now() });
+      await platform.saveRecentVaults(recent.slice(0, 20));
+    } catch (e) {
+      error = `Could not open "${path}": ${(e as Error).message}`;
+    } finally {
+      loading = null;
+    }
+  }
+
+  function switchVault() {
+    app?.close();
+    app = null;
+  }
+
+  onMount(() => {
+    const initial = platform.initialVault?.();
+    if (initial) void open(initial);
+  });
+
+  // Body classes and appearance settings, as Obsidian applies them.
+  $effect(() => {
+    const ap = app ? (void app.settingsVersion, app.config.appearance()) : null;
+    const scheme = ap?.theme ?? "system";
+    const dark = scheme === "obsidian" || (scheme === "system" && systemIsDark);
+    const b = document.body;
+    b.classList.toggle("theme-dark", dark);
+    b.classList.toggle("theme-light", !dark);
+    b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
+    b.style.setProperty("--font-text-size", `${ap?.baseFontSize ?? 16}px`);
+    if (ap?.accentColor) b.style.setProperty("--tessera-accent-override", ap.accentColor);
+    else b.style.removeProperty("--tessera-accent-override");
+    b.classList.toggle("has-accent-override", !!ap?.accentColor);
+    if (ap?.textFontFamily) b.style.setProperty("--font-text-override", ap.textFontFamily);
+    if (ap?.monospaceFontFamily) b.style.setProperty("--font-monospace-override", ap.monospaceFontFamily);
+  });
+</script>
+
+{#if app}
+  {#key app}
+    <WorkspaceView {app} onSwitchVault={switchVault} />
+  {/key}
+{:else if loading}
+  <div class="vault-loading">Opening {loading}...</div>
+{:else}
+  <VaultPicker {platform} onOpen={(p) => void open(p)} {error} />
+{/if}

@@ -1,0 +1,28 @@
+// What the UI needs from the shell it runs in (Electron on desktop, Capacitor on Android).
+
+import type { DataAdapter } from "@tessera-notes/core";
+
+export interface RecentVault {
+  path: string;
+  name: string;
+  lastOpened: number;
+}
+
+export interface Platform {
+  readonly isMobile: boolean;
+  /** "linux", "android", ... used for body classes. */
+  readonly os: string;
+  /** Ask the user for a folder to open as a vault. */
+  pickVaultFolder(): Promise<string | null>;
+  /** Create a folder for a new vault inside a parent chosen by the user. */
+  createVaultFolder?(name: string): Promise<string | null>;
+  createAdapter(vaultPath: string): DataAdapter;
+  /** URL the renderer can load for a vault file (images, PDFs, media). */
+  resourceUrl(vaultPath: string, filePath: string): string;
+  openExternal(url: string): void;
+  showInFolder?(vaultPath: string, filePath: string): void;
+  loadRecentVaults(): Promise<RecentVault[]>;
+  saveRecentVaults(list: RecentVault[]): Promise<void>;
+  /** Vault to open on start, if the shell was told one (tests, "open with"). */
+  initialVault?(): string | null;
+}

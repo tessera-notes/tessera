@@ -1,0 +1,440 @@
+// A Markdown note in a tab: editor (Live Preview or Source) and reading view, autosave,
+// and handling of changes that arrive from disk.
+
+import { mergeText, type TFile } from "@tessera-notes/core";
+import { type EditorHost, type LinkSuggestion, MarkdownEditor } from "@tessera-notes/editor";
+import { extractMetadata } from "@tessera-notes/markdown";
+import type { TesseraApp } from "../app.svelte";
+import { renderEmbed } from "../render/embeds";
+import { renderMath } from "../render/math";
+import { renderMarkdownInto } from "../render/reading";
+import type { Leaf, OpenOptions, View } from "../workspace.svelte";
+
+const SAVE_DELAY = 1000;
+
+export class MarkdownView implements View {
+  readonly type = "markdown";
+  readonly containerEl: HTMLElement;
+  file: TFile | null = null;
+  mode: "source" | "preview" = "source";
+
+  private readonly editor: MarkdownEditor;
+  private readonly sourceEl: HTMLElement;
+  private readonly readingEl: HTMLElement;
+  private readonly previewEl: HTMLElement;
+  private readonly titleEl: HTMLElement;
+  private readonly inlineTitleEl: HTMLElement;
+  private readonly modeButton: HTMLElement;
+  /** Content as last read from or written to disk. */
+  private base = "";
+  private dirty = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saving: Promise<void> = Promise.resolve();
+  private unsubscribers: (() => void)[] = [];
+
+  constructor(
+    private readonly app: TesseraApp,
+    private readonly leaf: Leaf,
+  ) {
+    const c = (this.containerEl = document.createElement("div"));
+    c.className = "workspace-leaf-content";
+    c.dataset["type"] = "markdown";
+
+    const header = c.createDiv("view-header");
+    const titleWrap = header.createDiv("view-header-title-container mod-at-start");
+    this.titleEl = titleWrap.createDiv("view-header-title");
+    const actions = header.createDiv("view-actions");
+    this.modeButton = actions.createEl("button", {
+      cls: "clickable-icon view-action",
+      attr: { "aria-label": "Toggle reading view", type: "button" },
+    });
+    this.modeButton.addEventListener("click", () => this.toggleMode());
+
+    const content = c.createDiv("view-content");
+    this.sourceEl = content.createDiv("markdown-source-view-wrapper");
+    this.inlineTitleEl = this.sourceEl.createDiv({
+      cls: "inline-title",
+      attr: { contenteditable: "true", spellcheck: "false" },
+    });
+    this.inlineTitleEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.editor.focus();
+      }
+    });
+    this.inlineTitleEl.addEventListener("blur", () => void this.commitInlineTitle());
+
+    const a = app.config.app();
+    this.editor = new MarkdownEditor({
+      parent: this.sourceEl,
+      doc: "",
+      host: this.makeHost(),
+      settings: this.editorSettings(),
+      onChange: () => this.onEdit(),
+    });
+    this.editor.view.dom.classList.add("cm-s-obsidian");
+
+    this.readingEl = content.createDiv("markdown-reading-view");
+    this.previewEl = this.readingEl.createDiv(
+      "markdown-preview-view markdown-rendered node-insert-event allow-fold-headings allow-fold-lists",
+    );
+    this.mode = a.defaultViewMode;
+
+    const onModify = app.vault.on("modify", (file, info) => {
+      if (file === this.file && info.external) void this.onExternalModify();
+    });
+    const onRename = app.vault.on("rename", (file) => {
+      if (file === this.file) this.updateTitle();
+    });
+    const onSettings = app.config.on("changed", () => this.applySettings());
+    this.unsubscribers.push(
+      () => app.vault.offref(onModify),
+      () => app.vault.offref(onRename),
+      () => app.config.offref(onSettings),
+    );
+    this.applyMode();
+  }
+
+  getDisplayText() {
+    return this.file?.basename ?? "New tab";
+  }
+
+  // ----- opening and saving -----
+
+  async openFile(file: TFile, opts: OpenOptions = {}) {
+    if (this.file && this.file !== file) await this.flush();
+    this.file = file;
+    const text = await this.app.vault.read(file);
+    this.base = text;
+    this.dirty = false;
+    this.editor.setValue(text);
+    if (opts.mode) this.mode = opts.mode;
+    this.updateTitle();
+    this.applyMode();
+    if (opts.subpath) this.scrollToSubpath(opts.subpath);
+    if (opts.focusTitle) {
+      this.inlineTitleEl.focus();
+      document.getSelection()?.selectAllChildren(this.inlineTitleEl);
+    }
+  }
+
+  private onEdit() {
+    this.dirty = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => void this.save(), SAVE_DELAY);
+  }
+
+  /** Write unsaved changes now. */
+  flush(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    return this.save();
+  }
+
+  private save(): Promise<void> {
+    this.saving = this.saving.then(async () => {
+      const file = this.file;
+      if (!file || !this.dirty) return;
+      const data = this.editor.getValue();
+      this.dirty = false;
+      if (data === this.base) return;
+      try {
+        await this.app.vault.modify(file, data);
+        this.base = data;
+      } catch (e) {
+        this.dirty = true;
+        this.app.notice(`Could not save "${file.name}": ${(e as Error).message}`);
+      }
+    });
+    return this.saving;
+  }
+
+  private async onExternalModify() {
+    const file = this.file;
+    if (!file) return;
+    await this.saving;
+    const disk = await this.app.vault.read(file);
+    if (disk === this.base) return;
+    const local = this.editor.getValue();
+    if (!this.dirty || local === this.base) {
+      this.editor.applyExternal(disk);
+      this.base = disk;
+      this.dirty = false;
+    } else {
+      const merged = mergeText(this.base, local, disk);
+      if (merged.clean) {
+        this.editor.applyExternal(merged.text);
+        this.base = disk;
+        this.onEdit();
+      } else {
+        // Keep the local text, and keep the disk version as a conflict copy so nothing is lost.
+        const now = new Date();
+        const p = (n: number) => String(n).padStart(2, "0");
+        const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}${p(now.getHours())}${p(now.getMinutes())}`;
+        const folder = file.parent?.path ?? "/";
+        const copyPath = this.app.fileManager.getAvailablePath(
+          folder,
+          `${file.basename} (conflicted copy ${stamp})`,
+          "md",
+        );
+        await this.app.vault.create(copyPath, disk);
+        this.app.notice(
+          `"${file.basename}" changed on disk while you were editing. Your version was kept; the other is in "${copyPath}".`,
+          8000,
+        );
+        this.base = disk;
+        this.onEdit();
+      }
+    }
+    if (this.mode === "preview") this.renderPreview();
+  }
+
+  // ----- modes -----
+
+  toggleMode() {
+    this.mode = this.mode === "source" ? "preview" : "source";
+    this.applyMode();
+  }
+
+  setLivePreview(on: boolean) {
+    this.editor.setSettings({ livePreview: on });
+  }
+
+  get isLivePreview() {
+    return this.editor.isLivePreview;
+  }
+
+  private applyMode() {
+    this.containerEl.dataset["mode"] = this.mode;
+    const reading = this.mode === "preview";
+    this.sourceEl.style.display = reading ? "none" : "";
+    this.readingEl.style.display = reading ? "" : "none";
+    this.modeButton.textContent = reading ? "Edit" : "Read";
+    this.modeButton.setAttribute("aria-label", reading ? "Edit (Ctrl+E)" : "Reading view (Ctrl+E)");
+    if (reading) {
+      void this.flush();
+      this.renderPreview();
+    }
+  }
+
+  private renderPreview() {
+    const file = this.file;
+    if (!file) return;
+    const text = this.editor.getValue();
+    const sizer = document.createElement("div");
+    sizer.className = "markdown-preview-sizer markdown-preview-section";
+    const pusher = sizer.createDiv("markdown-preview-pusher");
+    pusher.style.height = "0.1px";
+    if (this.app.config.app().showInlineTitle) {
+      sizer.createDiv({ cls: "inline-title", text: file.basename });
+    }
+    const body = sizer.createDiv();
+    renderMarkdownInto(this.app, body, text, file.path, {
+      onToggleTask: (i, checked) => this.toggleTask(i, checked),
+    });
+    this.previewEl.replaceChildren(sizer);
+    const cssclasses = extractMetadata(text).frontmatter?.["cssclasses"];
+    this.previewEl.className =
+      "markdown-preview-view markdown-rendered node-insert-event allow-fold-headings allow-fold-lists" +
+      (this.app.config.app().readableLineLength ? " is-readable-line-width" : "") +
+      (Array.isArray(cssclasses) ? " " + cssclasses.join(" ") : "");
+  }
+
+  private toggleTask(index: number, checked: boolean) {
+    const text = this.editor.getValue();
+    const items = (extractMetadata(text).listItems ?? []).filter((l) => l.task !== undefined);
+    const item = items[index];
+    if (!item) return;
+    const line = item.position.start;
+    const lineText = text.slice(line.offset, item.position.end.offset);
+    const m = /\[(.)\]/.exec(lineText);
+    if (!m) return;
+    const at = line.offset + m.index + 1;
+    const next = text.slice(0, at) + (checked ? "x" : " ") + text.slice(at + 1);
+    this.editor.applyExternal(next);
+    this.onEdit();
+  }
+
+  scrollToSubpath(subpath: string) {
+    const cache = this.file && this.app.metadataCache.getFileCache(this.file);
+    if (!cache) return;
+    let offset: number | undefined;
+    if (subpath.startsWith("#^")) offset = cache.blocks?.[subpath.slice(2)]?.position.start.offset;
+    else {
+      const name = subpath.slice(1).split("#").pop()?.toLowerCase();
+      offset = cache.headings?.find((h) => h.heading.toLowerCase() === name)?.position.start.offset;
+    }
+    if (offset === undefined) return;
+    const view = this.editor.view;
+    view.dispatch({
+      selection: { anchor: Math.min(offset, view.state.doc.length) },
+      scrollIntoView: true,
+    });
+  }
+
+  // ----- title -----
+
+  private updateTitle() {
+    const name = this.getDisplayText();
+    this.titleEl.textContent = name;
+    if (document.activeElement !== this.inlineTitleEl) this.inlineTitleEl.textContent = name;
+    this.leaf.title = name;
+  }
+
+  private async commitInlineTitle() {
+    const file = this.file;
+    const name = this.inlineTitleEl.textContent?.trim() ?? "";
+    if (!file || !name || name === file.basename) {
+      this.updateTitle();
+      return;
+    }
+    await this.flush();
+    await this.app.renameFile(file, name);
+    this.updateTitle();
+  }
+
+  // ----- settings -----
+
+  private editorSettings() {
+    const a = this.app.config.app();
+    return {
+      livePreview: a.livePreview,
+      readableLineLength: a.readableLineLength,
+      spellcheck: a.spellcheck,
+      showLineNumber: a.showLineNumber,
+      foldHeading: a.foldHeading,
+      foldIndent: a.foldIndent,
+      autoPairBrackets: a.autoPairBrackets,
+      autoPairMarkdown: a.autoPairMarkdown,
+      smartIndentList: a.smartIndentList,
+      useTab: a.useTab,
+      tabSize: a.tabSize,
+    };
+  }
+
+  applySettings() {
+    this.editor.setSettings(this.editorSettings());
+    this.inlineTitleEl.style.display = this.app.config.app().showInlineTitle ? "" : "none";
+    if (this.mode === "preview") this.renderPreview();
+  }
+
+  // ----- editor host -----
+
+  private makeHost(): EditorHost {
+    const app = this.app;
+    const src = () => this.file?.path ?? "";
+    return {
+      sourcePath: src,
+      openLink: (l, newLeaf) => void app.openLinkText(l, src(), newLeaf),
+      openExternal: (url) => app.platform.openExternal(url),
+      linkExists: (l) => app.linkExists(l, src()),
+      renderEmbed: (l, alt) =>
+        renderEmbed(app, l, alt, src(), 0, (el, md, file, d) =>
+          renderMarkdownInto(app, el, md, file.path, { depth: d }),
+        ),
+      renderMarkdown: (md) => {
+        const el = document.createElement("div");
+        el.className = "markdown-rendered";
+        renderMarkdownInto(app, el, md, src());
+        return el;
+      },
+      renderMath,
+      suggestLinks: (q) => this.suggestLinks(q),
+      saveAttachment: async (name, data) => {
+        const path = app.fileManager.getAvailablePathForAttachment(name, src());
+        const file = await app.vault.createBinary(path, data);
+        return app.fileManager.generateMarkdownLink(file, src());
+      },
+      linkForVaultPath: (path) => {
+        const file = app.vault.getFileByPath(path);
+        return file ? app.fileManager.generateMarkdownLink(file, src()) : null;
+      },
+    };
+  }
+
+  private suggestLinks(query: string): LinkSuggestion[] {
+    const app = this.app;
+    const src = this.file?.path ?? "";
+    const hash = query.indexOf("#");
+    if (hash >= 0) {
+      // Headings (or blocks) of a note.
+      const notePart = query.slice(0, hash);
+      const target = notePart ? app.metadataCache.getFirstLinkpathDest(notePart, src) : this.file;
+      if (!target) return [];
+      const q = query.slice(hash + 1).toLowerCase();
+      const headings = app.metadataCache.getFileCache(target)?.headings ?? [];
+      return headings
+        .filter((h) => h.heading.toLowerCase().includes(q))
+        .slice(0, 50)
+        .map((h) => ({
+          label: h.heading,
+          insert: `${notePart}#${h.heading}`,
+          detail: `H${h.level}`,
+        }));
+    }
+    const q = query.toLowerCase();
+    const out: (LinkSuggestion & { score: number })[] = [];
+    for (const f of app.vault.getFiles()) {
+      if (f === this.file) continue;
+      const name = f.extension === "md" ? f.basename : f.name;
+      const lname = name.toLowerCase();
+      let score = -1;
+      if (!q) score = f.stat.mtime;
+      else if (lname.startsWith(q)) score = 3e15 - lname.length;
+      else if (lname.includes(q)) score = 2e15 - lname.length;
+      else if (f.path.toLowerCase().includes(q)) score = 1e15 - f.path.length;
+      if (score >= 0) {
+        const insert = app.metadataCache.fileToLinktext(
+          f,
+          src,
+          true,
+          app.config.app().newLinkFormat,
+        );
+        out.push({ label: name, insert, detail: f.parent?.isRoot() ? "" : f.parent?.path, score });
+      }
+      // Aliases
+      const aliases = app.metadataCache.getFileCache(f)?.frontmatter?.["aliases"];
+      for (const alias of Array.isArray(aliases)
+        ? aliases
+        : typeof aliases === "string"
+          ? [aliases]
+          : []) {
+        if (typeof alias !== "string" || !alias.toLowerCase().includes(q) || !q) continue;
+        const insert = app.metadataCache.fileToLinktext(
+          f,
+          src,
+          true,
+          app.config.app().newLinkFormat,
+        );
+        out.push({ label: alias, insert: `${insert}|${alias}`, detail: name, score: 1.5e15 });
+      }
+    }
+    return out.sort((a, b) => b.score - a.score).slice(0, 50);
+  }
+
+  // ----- lifecycle -----
+
+  onShow() {
+    if (this.mode === "source") requestAnimationFrame(() => this.editor.view.requestMeasure());
+  }
+
+  onHide() {
+    void this.flush();
+  }
+
+  focus() {
+    if (this.mode === "source") this.editor.focus();
+  }
+
+  getEditorValue() {
+    return this.editor.getValue();
+  }
+
+  async onClose() {
+    await this.flush();
+    for (const u of this.unsubscribers) u();
+    this.editor.destroy();
+  }
+}

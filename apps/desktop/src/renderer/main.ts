@@ -1,50 +1,44 @@
-// Temporary bootstrap: open a vault and list its notes. Replaced by the Svelte UI (plan steps 12-13).
-import { MetadataCache, Vault } from "@tessera-notes/core";
-import { NodeFsAdapter } from "./node-adapter";
+// Desktop renderer: connects the Tessera UI to the local disk and the Electron main process.
 
-import { electron, env } from "./node";
+import type { RecentVault } from "@tessera-notes/ui";
+import { startTessera } from "@tessera-notes/ui";
+import { NodeFsAdapter } from "./node-adapter";
+import { electron, env, nodeRequire } from "./node";
 
 const { ipcRenderer } = electron();
+const fsp = nodeRequire<typeof import("node:fs/promises")>("node:fs/promises");
+const path = nodeRequire<typeof import("node:path")>("node:path");
 
-const root = document.getElementById("app")!;
-const button = document.createElement("button");
-button.textContent = "Open folder as vault";
-root.append(button);
-
-async function openVault(dir: string) {
-  const adapter = new NodeFsAdapter(dir, {
-    trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,
-  });
-  const vault = new Vault(adapter);
-  const t0 = performance.now();
-  await vault.load();
-  const cache = new MetadataCache(vault);
-  await cache.initialize();
-  const ms = Math.round(performance.now() - t0);
-  const list = document.createElement("pre");
-  list.textContent =
-    `${vault.getName()}: ${vault.getMarkdownFiles().length} notes indexed in ${ms} ms\n\n` +
-    vault
-      .getMarkdownFiles()
-      .map((f) => f.path)
-      .sort()
-      .join("\n");
-  root.replaceChildren(list);
-  console.log(`opened ${vault.getName()}: ${vault.getMarkdownFiles().length} notes in ${ms} ms`);
+let userData: string | null = null;
+async function recentFile() {
+  userData ??= ((await ipcRenderer.invoke("app:paths")) as { userData: string }).userData;
+  return path.join(userData, "vaults.json");
 }
 
-button.addEventListener("click", async () => {
-  const dir = (await ipcRenderer.invoke("vault:pick")) as string | null;
-  if (dir) await openVault(dir);
+startTessera(document.getElementById("app")!, {
+  isMobile: false,
+  os: "linux",
+  pickVaultFolder: () => ipcRenderer.invoke("vault:pick") as Promise<string | null>,
+  createAdapter: (vaultPath) =>
+    new NodeFsAdapter(vaultPath, {
+      trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,
+    }),
+  resourceUrl: (vaultPath, filePath) => {
+    const full = path.join(vaultPath, filePath);
+    return `tessera-file://local${full.split(path.sep).map(encodeURIComponent).join("/")}`;
+  },
+  openExternal: (url) => void ipcRenderer.invoke("shell:open-external", url),
+  showInFolder: (vaultPath, filePath) =>
+    void ipcRenderer.invoke("shell:show-item", path.join(vaultPath, filePath)),
+  loadRecentVaults: async () => {
+    try {
+      return JSON.parse(await fsp.readFile(await recentFile(), "utf8")) as RecentVault[];
+    } catch {
+      return [];
+    }
+  },
+  saveRecentVaults: async (list) => {
+    await fsp.writeFile(await recentFile(), JSON.stringify(list, null, 2));
+  },
+  initialVault: () => env("TESSERA_OPEN_VAULT") ?? null,
 });
-
-// For automated tests and development: open a vault straight away.
-const autoOpen = env("TESSERA_OPEN_VAULT");
-if (autoOpen) {
-  openVault(autoOpen).catch((err: unknown) => {
-    const pre = document.createElement("pre");
-    pre.className = "tessera-error";
-    pre.textContent = String(err instanceof Error ? (err.stack ?? err.message) : err);
-    root.append(pre);
-  });
-}

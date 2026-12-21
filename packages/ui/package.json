@@ -7,6 +7,21 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json --threshold error --output human"
+  },
+  "dependencies": {
+    "@tessera-notes/core": "workspace:*",
+    "@tessera-notes/editor": "workspace:*",
+    "@tessera-notes/markdown": "workspace:*",
+    "katex": "^0.19.1",
+    "lucide": "^1.94.0",
+    "mermaid": "^13.0.0",
+    "svelte": "^5.63.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/katex": "^0.16.8",
+    "jsdom": "^31.3.0",
+    "svelte-check": "^4.8.1"
   }
 }
