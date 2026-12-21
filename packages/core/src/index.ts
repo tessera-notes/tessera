@@ -5,3 +5,4 @@ export * from "./vault";
 export * from "./metadata-cache";
 export * from "./file-manager";
 export * from "./config";
+export * from "./merge";

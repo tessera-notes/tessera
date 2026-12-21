@@ -8,3 +8,4 @@ coverage/
 .vite/
 apps/android/android/app/build/
 apps/android/android/.gradle/
+apps/desktop/out/
