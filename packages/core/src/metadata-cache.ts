@@ -95,21 +95,22 @@ export class MetadataCache extends Events<CacheEvents> {
    * then the shortest path.
    */
   getFirstLinkpathDest(linkpath: string, sourcePath: string): TFile | null {
-    let lp = normalizePath(linkpath.trim());
+    const lp = normalizePath(linkpath.trim());
     if (lp === "/" || lp === "") {
       return this.vault.getFileByPath(sourcePath);
     }
     const sourceFolder = dirname(sourcePath);
-    const candidates = extname(lp) ? [lp, `${lp}.md`] : [`${lp}.md`, lp];
+    const withMd = (p: string) => (extname(p) ? [p, `${p}.md`] : [`${p}.md`, p]);
 
-    // Explicit relative paths.
+    // Explicit relative paths resolve only against the linking file's folder.
     if (linkpath.startsWith("./") || linkpath.startsWith("../")) {
-      for (const c of candidates) {
-        const f = this.byLowerPath.get(resolveRelative(sourceFolder, c).toLowerCase());
+      for (const c of withMd(resolveRelative(sourceFolder, linkpath.trim()))) {
+        const f = this.byLowerPath.get(c.toLowerCase());
         if (f) return f;
       }
-      lp = resolveRelative(sourceFolder, lp);
+      return null;
     }
+    const candidates = withMd(lp);
 
     // Path from vault root, then relative to the source folder.
     for (const c of candidates) {

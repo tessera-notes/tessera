@@ -13,10 +13,12 @@
     "lint": "eslint . && node scripts/check-no-em-dash.mjs",
     "format": "prettier --write .",
     "dev:desktop": "pnpm --filter @tessera-notes/desktop dev",
-    "build:desktop": "pnpm --filter @tessera-notes/desktop build"
+    "build:desktop": "pnpm --filter @tessera-notes/desktop build",
+    "check": "pnpm typecheck && pnpm lint && pnpm test"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.5",
     "eslint": "^10.17.0",
     "globals": "^17.15.0",
     "prettier": "^3.10.3",

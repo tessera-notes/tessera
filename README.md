@@ -17,6 +17,7 @@ Status: early development (milestone 1: open and edit, Linux and Android).
 | `pnpm test` | Run all unit tests |
 | `pnpm typecheck` | Type-check every package |
 | `pnpm lint` | Lint |
+| `pnpm check` | Type-check, lint and test (run before every commit) |
 | `pnpm dev:desktop` | Run the desktop app in development |
 | `pnpm build:desktop` | Build the Linux AppImage and .deb |
 
