@@ -346,6 +346,45 @@ export class Vault extends Events<VaultEvents> {
 
   // ----- external changes -----
 
+  /**
+   * Compare the tree with what is on disk and apply the differences as external changes.
+   * Used where the platform cannot watch files (Android) and after resuming.
+   */
+  async rescan(): Promise<void> {
+    const onDisk = new Map<string, "file" | "folder">();
+    const walk = async (dir: string) => {
+      const l = await this.adapter.list(dir);
+      for (const f of l.folders) {
+        if (isHiddenPath(f)) continue;
+        onDisk.set(f, "folder");
+        await walk(f);
+      }
+      for (const f of l.files) if (!isHiddenPath(f)) onDisk.set(f, "file");
+    };
+    await walk("/");
+
+    for (const f of this.getAllLoadedFiles()) {
+      if (f.path === "/" || onDisk.has(f.path)) continue;
+      if (!this.getAbstractFileByPath(f.path)) continue; // removed with its parent already
+      await this.onExternalChange({
+        type: "deleted",
+        kind: f instanceof TFolder ? "folder" : "file",
+        path: f.path,
+      });
+    }
+    for (const [path, kind] of onDisk) {
+      const existing = this.getAbstractFileByPath(path);
+      if (!existing) {
+        await this.onExternalChange({ type: "created", kind, path });
+      } else if (existing instanceof TFile) {
+        const st = await this.adapter.stat(path);
+        if (st && (st.mtime !== existing.stat.mtime || st.size !== existing.stat.size)) {
+          await this.onExternalChange({ type: "modified", kind: "file", path });
+        }
+      }
+    }
+  }
+
   private async onExternalChange(c: AdapterChange): Promise<void> {
     const path = normalizePath(c.path);
     if (isHiddenPath(path)) return;

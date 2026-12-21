@@ -1,0 +1,77 @@
+// Android entry: the Tessera UI on top of Capacitor.
+
+import { App as CapApp } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
+import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
+import { type RecentVault, startTessera } from "@tessera-notes/ui";
+import { CapacitorAdapter } from "./capacitor-adapter";
+import { TesseraStorage } from "./native";
+
+const RECENT = "vaults.json";
+
+async function ensureAccess(): Promise<boolean> {
+  if ((await TesseraStorage.hasAllFilesAccess()).granted) return true;
+  const ok = window.confirm(
+    "Tessera keeps your notes as files in your phone's storage, so other apps (like sync tools) can reach them. " +
+      'Android will now ask you to allow "All files access" for Tessera.',
+  );
+  if (!ok) return false;
+  await TesseraStorage.requestAllFilesAccess();
+  // The user comes back from the settings screen; check again when the app resumes.
+  return new Promise((resolve) => {
+    const sub = CapApp.addListener("resume", async () => {
+      void (await sub).remove();
+      resolve((await TesseraStorage.hasAllFilesAccess()).granted);
+    });
+  });
+}
+
+const resumeCallbacks = new Set<() => void>();
+void CapApp.addListener("resume", () => resumeCallbacks.forEach((cb) => cb()));
+
+startTessera(document.getElementById("app")!, {
+  isMobile: true,
+  os: "android",
+  async pickVaultFolder() {
+    if (!(await ensureAccess())) return null;
+    const docs = (await TesseraStorage.documentsPath()).path;
+    const name = window.prompt(
+      `Vault folder inside ${docs}.\nType the name of an existing folder to open it, or a new name to create a vault.`,
+      "Tessera",
+    );
+    if (!name || !name.trim() || /[\\/:]/.test(name)) return null;
+    const path = `${docs}/${name.trim()}`;
+    await Filesystem.mkdir({ path: `file://${path}`, recursive: true }).catch(() => {});
+    return path;
+  },
+  createAdapter: (vaultPath) => new CapacitorAdapter(vaultPath),
+  resourceUrl: (vaultPath, filePath) =>
+    Capacitor.convertFileSrc(
+      `file://${vaultPath}/${filePath.split("/").map(encodeURIComponent).join("/")}`,
+    ),
+  openExternal: (url) => void window.open(url, "_system"),
+  loadRecentVaults: async () => {
+    try {
+      const r = await Filesystem.readFile({
+        path: RECENT,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+      });
+      return JSON.parse(String(r.data)) as RecentVault[];
+    } catch {
+      return [];
+    }
+  },
+  saveRecentVaults: async (list) => {
+    await Filesystem.writeFile({
+      path: RECENT,
+      directory: Directory.Data,
+      encoding: Encoding.UTF8,
+      data: JSON.stringify(list),
+    });
+  },
+  onResume: (cb) => {
+    resumeCallbacks.add(cb);
+    return () => resumeCallbacks.delete(cb);
+  },
+});

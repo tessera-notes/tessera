@@ -9,3 +9,5 @@ coverage/
 apps/android/android/app/build/
 apps/android/android/.gradle/
 apps/desktop/out/
+apps/android/dist/
+apps/android/android/local.properties

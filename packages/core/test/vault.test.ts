@@ -165,3 +165,31 @@ describe("external changes", () => {
     expect(vault.getFiles()).toEqual([]);
   });
 });
+
+describe("rescan", () => {
+  test("picks up changes made while not watching", async () => {
+    const adapter = new MemoryAdapter({ "a.md": "1", "b.md": "x", "f/c.md": "c" });
+    const vault = new Vault(adapter);
+    await vault.load();
+    vault.close();
+    await adapter.write("a.md", "2");
+    await adapter.remove("b.md");
+    await adapter.mkdir("g");
+    await adapter.write("g/new.md", "n");
+    await adapter.rmdir("f", true);
+    const events: string[] = [];
+    vault.on("create", (f) => events.push(`create ${f.path}`));
+    vault.on("delete", (f) => events.push(`delete ${f.path}`));
+    vault.on("modify", (f, i) => events.push(`modify ${f.path} ${i.external}`));
+    await vault.rescan();
+    expect(events.sort()).toEqual(
+      ["create g", "create g/new.md", "delete b.md", "delete f", "modify a.md true"].sort(),
+    );
+    expect(
+      vault
+        .getFiles()
+        .map((f) => f.path)
+        .sort(),
+    ).toEqual(["a.md", "g/new.md"]);
+  });
+});

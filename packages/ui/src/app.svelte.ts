@@ -54,6 +54,7 @@ export class TesseraApp {
   settingsOpen = $state(false);
   menu = $state<MenuRequest | null>(null);
   private noticeId = 0;
+  private cleanups: (() => void)[] = [];
 
   private constructor(
     readonly platform: Platform,
@@ -88,10 +89,22 @@ export class TesseraApp {
     app.vault.on("rename", bump);
     app.metadataCache.on("resolved", bump);
     app.config.on("changed", () => app.settingsVersion++);
+    // Where files cannot be watched (Android), look for outside changes on resume and every few
+    // seconds while open.
+    if (!app.vault.adapter.watch) {
+      const rescan = () => void app.vault.rescan().catch(() => {});
+      const off = platform.onResume?.(rescan);
+      const timer = setInterval(rescan, 10_000);
+      app.cleanups.push(
+        () => clearInterval(timer),
+        () => off?.(),
+      );
+    }
     return app;
   }
 
   close() {
+    for (const c of this.cleanups) c();
     this.workspace.closeAll();
     this.vault.close();
     this.config.close();

@@ -1,0 +1,26 @@
+{
+  "name": "@tessera-notes/android",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "sync": "vite build && cap sync android",
+    "apk": "vite build && cap sync android && cd android && ./gradlew assembleDebug",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@tessera-notes/core": "workspace:*",
+    "@tessera-notes/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.63.0",
+    "vite": "^8.4.4"
+  }
+}
