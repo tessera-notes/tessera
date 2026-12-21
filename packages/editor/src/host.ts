@@ -27,7 +27,17 @@ export interface EditorHost {
   renderMath(tex: string, display: boolean): HTMLElement;
   /** Suggestions for [[ link autocomplete. */
   suggestLinks(query: string): LinkSuggestion[] | Promise<LinkSuggestion[]>;
+  /**
+   * Save a pasted or dropped file as an attachment and return the link to insert
+   * (already in the user's link format), or null to ignore it.
+   */
+  saveAttachment(name: string, data: ArrayBuffer): Promise<string | null>;
+  /** Link text to insert when a vault file is dragged in (for example from the file explorer). */
+  linkForVaultPath(path: string): string | null;
 }
+
+/** Drag data type used when dragging vault files inside the app. */
+export const VAULT_PATH_MIME = "application/x-tessera-vault-path";
 
 export const nullHost: EditorHost = {
   sourcePath: () => "",
@@ -52,6 +62,8 @@ export const nullHost: EditorHost = {
     return el;
   },
   suggestLinks: () => [],
+  saveAttachment: async () => null,
+  linkForVaultPath: () => null,
 };
 
 export const editorHost = Facet.define<EditorHost, EditorHost>({

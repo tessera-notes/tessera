@@ -181,3 +181,34 @@ describe("editing", () => {
     expect(dom.textContent).not.toContain("**");
   });
 });
+
+describe("attachments", () => {
+  test("pasting an image saves it and inserts the link", async () => {
+    const saved: string[] = [];
+    const { ed } = make("Note: ", {
+      host: {
+        saveAttachment: async (name) => {
+          saved.push(name);
+          return `![[${name}]]`;
+        },
+      },
+    });
+    const file = new File([new Uint8Array([1, 2, 3])], "image.png", { type: "image/png" });
+    const ev = new Event("paste", { bubbles: true, cancelable: true }) as Event & {
+      clipboardData: { files: File[] };
+    };
+    Object.defineProperty(ev, "clipboardData", { value: { files: [file] } });
+    ed.view.contentDOM.dispatchEvent(ev);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(saved[0]).toMatch(/^Pasted image \d{14}\.png$/);
+    expect(ed.getValue()).toBe(`Note: ![[${saved[0]}]]`);
+  });
+
+  test("pasting plain text is left to CodeMirror", () => {
+    const { ed } = make("x");
+    const ev = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "clipboardData", { value: { files: [], getData: () => "" } });
+    ed.view.contentDOM.dispatchEvent(ev);
+    expect(ed.getValue()).toBe("x");
+  });
+});

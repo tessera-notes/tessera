@@ -26,6 +26,7 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 import { isExternalUrl, markdownUrlToLinktext } from "@tessera-notes/markdown";
+import { attachmentHandling } from "./attachments";
 import { linkAutocomplete } from "./autocomplete";
 import { type EditorHost, editorHost } from "./host";
 import { obsidianMarkdown } from "./language";
@@ -204,6 +205,7 @@ export class MarkdownEditor {
       search({ top: true }),
       highlightSelectionMatches(),
       linkAutocomplete(),
+      attachmentHandling(),
       keymap.of([
         { key: "Mod-b", run: toggleWrap("**") },
         { key: "Mod-i", run: toggleWrap("*") },
