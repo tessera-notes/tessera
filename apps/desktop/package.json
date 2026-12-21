@@ -2,26 +2,65 @@
   "name": "@tessera-notes/desktop",
   "version": "0.0.1",
   "private": true,
-  "description": "Tessera desktop app",
+  "description": "Local-first Markdown notes that open Obsidian vaults",
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "typecheck": "tsc -p tsconfig.json"
-  },
-  "dependencies": {
-    "@tessera-notes/core": "workspace:*",
-    "@tessera-notes/markdown": "workspace:*",
-    "@tessera-notes/ui": "workspace:*"
+    "typecheck": "tsc -p tsconfig.json",
+    "dist": "electron-vite build && electron-builder --linux AppImage deb",
+    "test:e2e": "electron-vite build && vitest run -c vitest.e2e.config.ts"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tessera-notes/core": "workspace:*",
+    "@tessera-notes/markdown": "workspace:*",
+    "@tessera-notes/ui": "workspace:*",
     "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "playwright": "^1.66.1",
     "svelte": "^5.63.0",
     "vite": "^8.4.4"
+  },
+  "author": {
+    "name": "Tessera contributors",
+    "email": "tessera-notes@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/tessera-notes/tessera",
+  "build": {
+    "appId": "io.github.tesseranotes.app",
+    "productName": "Tessera",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "npmRebuild": false,
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office",
+      "icon": "build/icon.png",
+      "executableName": "tessera",
+      "synopsis": "Markdown notes, compatible with Obsidian vaults",
+      "mimeTypes": [
+        "text/markdown"
+      ]
+    },
+    "deb": {
+      "maintainer": "Tessera contributors <tessera-notes@users.noreply.github.com>",
+      "artifactName": "tessera_${version}_${arch}.${ext}"
+    },
+    "appImage": {
+      "artifactName": "Tessera-${version}-${arch}.${ext}"
+    }
   }
 }

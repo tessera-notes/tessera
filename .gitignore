@@ -11,3 +11,4 @@ apps/android/android/.gradle/
 apps/desktop/out/
 apps/android/dist/
 apps/android/android/local.properties
+apps/desktop/release/
