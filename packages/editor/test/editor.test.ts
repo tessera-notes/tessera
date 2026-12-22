@@ -245,3 +245,15 @@ describe("wrapper classes", () => {
     }
   });
 });
+
+describe("vim mode", () => {
+  test("can be switched on and off", async () => {
+    const { getCM } = await import("@replit/codemirror-vim");
+    const { ed } = make("hello");
+    expect(getCM(ed.view)).toBeNull();
+    ed.setSettings({ vimMode: true });
+    expect(getCM(ed.view)).not.toBeNull();
+    ed.setSettings({ vimMode: false });
+    expect(getCM(ed.view)).toBeNull();
+  });
+});

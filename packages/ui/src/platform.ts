@@ -25,6 +25,14 @@ export interface Platform {
   saveRecentVaults(list: RecentVault[]): Promise<void>;
   /** Vault to open on start, if the shell was told one (tests, "open with"). */
   initialVault?(): string | null;
+  /** Save the current window as a PDF (the app shows only the note while printing). */
+  exportPdf?(opts: {
+    name: string;
+    pageSize: string;
+    landscape: boolean;
+    margins: string;
+  }): Promise<string | null>;
+  print?(): Promise<boolean>;
   /** Register the function that saves everything before the window or app closes. */
   onBeforeClose?(save: () => Promise<void>): void;
   /** Called when the app comes back to the foreground (mobile). Returns an unsubscribe function. */

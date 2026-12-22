@@ -66,6 +66,7 @@
     { key: "autoPairMarkdown", name: "Auto-pair Markdown syntax", desc: "Wrap the selection when typing *, _, =, ~ or `." },
     { key: "smartIndentList", name: "Smart lists", desc: "Continue and indent lists automatically." },
     { key: "useTab", name: "Indent using tabs", desc: "Use tabs instead of spaces." },
+    { key: "vimMode", name: "Vim key bindings", desc: "Edit with Vim keys." },
   ];
   const fileToggles: Toggle[] = [
     { key: "alwaysUpdateLinks", name: "Automatically update internal links", desc: "Update links without asking when renaming or moving a file." },

@@ -310,3 +310,28 @@ describe("note composer and slash commands", () => {
     expect(await read("S.md")).toBe("****");
   });
 });
+
+describe("export", () => {
+  test("export to PDF writes a PDF of the note", async () => {
+    const pdf = path.join(vault, "..", `tessera-e2e-${Date.now()}.pdf`);
+    app = await electron.launch({
+      args: [APP_DIR],
+      executablePath: ELECTRON,
+      env: { ...process.env, TESSERA_OPEN_VAULT: vault, TESSERA_TEST_PDF_PATH: pdf },
+    });
+    win = await app.firstWindow();
+    await win.waitForSelector(".nav-file-title");
+    await open("Props.md");
+    await command("export to pdf");
+    await win.waitForFunction(
+      () => document.querySelector(".notice")?.textContent?.includes("Exported"),
+      undefined,
+      { timeout: 15000 },
+    );
+    const bytes = await fsp.readFile(pdf);
+    expect(bytes.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(bytes.length).toBeGreaterThan(2000);
+    await fsp.rm(pdf);
+    expect(await win.$(".print")).toBeNull();
+  });
+});

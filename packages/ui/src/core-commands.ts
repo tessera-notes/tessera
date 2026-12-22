@@ -5,6 +5,7 @@ import type { TesseraApp } from "./app.svelte";
 import type { Hotkey } from "./commands";
 import { registerComposerCommands } from "./composer-commands";
 import { registerCorePluginCommands } from "./core-plugins";
+import { printNote } from "./print";
 
 const hk = (key: string, ...modifiers: Hotkey["modifiers"]): Hotkey[] => [{ key, modifiers }];
 
@@ -260,6 +261,25 @@ export function registerCoreCommands(app: TesseraApp) {
       const v = md();
       if (!v) return false;
       if (!checking) v.addProperty();
+      return true;
+    },
+  });
+
+  c.add({
+    id: "workspace:export-pdf",
+    name: "Export to PDF...",
+    checkCallback: (checking) => {
+      if (!md() || !app.platform.exportPdf) return false;
+      if (!checking) void printNote(app, "pdf");
+      return true;
+    },
+  });
+  c.add({
+    id: "tessera:print",
+    name: "Print current note",
+    checkCallback: (checking) => {
+      if (!md() || app.platform.isMobile) return false;
+      if (!checking) void printNote(app, "print");
       return true;
     },
   });

@@ -26,6 +26,7 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 import { isExternalUrl, markdownUrlToLinktext } from "@tessera-notes/markdown";
+import { vim } from "@replit/codemirror-vim";
 import { attachmentHandling } from "./attachments";
 import { linkAutocomplete } from "./autocomplete";
 import { type EditorHost, editorHost } from "./host";
@@ -45,6 +46,7 @@ export interface EditorSettings {
   smartIndentList: boolean;
   useTab: boolean;
   tabSize: number;
+  vimMode: boolean;
 }
 
 export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
@@ -59,6 +61,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   smartIndentList: true,
   useTab: true,
   tabSize: 4,
+  vimMode: false,
 };
 
 /** Marks transactions that came from a file change on disk. */
@@ -237,6 +240,8 @@ export class MarkdownEditor {
   private behaviourExtensions(): Extension {
     const s = this.settings;
     const ext: Extension[] = [
+      // Vim goes first so its keys take precedence over the other keymaps.
+      ...(s.vimMode ? [vim()] : []),
       EditorState.tabSize.of(s.tabSize),
       indentUnit.of(s.useTab ? "\t" : " ".repeat(s.tabSize)),
       EditorView.contentAttributes.of({ spellcheck: s.spellcheck ? "true" : "false" }),

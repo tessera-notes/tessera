@@ -345,6 +345,7 @@ export class MarkdownView implements View {
       smartIndentList: a.smartIndentList,
       useTab: a.useTab,
       tabSize: a.tabSize,
+      vimMode: a.vimMode,
     };
   }
 

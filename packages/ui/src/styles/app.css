@@ -1352,3 +1352,40 @@ select.dropdown:focus {
 .footnote-item .tree-item-inner {
   white-space: normal;
 }
+
+/* ---------- printing ---------- */
+
+.print {
+  display: none;
+}
+@media print {
+  body.is-printing > :not(.print) {
+    display: none !important;
+  }
+  html:has(body.is-printing),
+  body.is-printing {
+    overflow: visible;
+    height: auto;
+    background: white !important;
+    color-scheme: light !important;
+  }
+  body.is-printing .print {
+    display: block;
+    color: black;
+  }
+  .print .markdown-preview-view {
+    padding: 0;
+    font-size: 12pt;
+    --text-normal: #111;
+    --text-muted: #444;
+    --background-primary: white;
+    --code-background: #f4f4f4;
+  }
+  .print pre,
+  .print blockquote,
+  .print table,
+  .print img,
+  .print .callout {
+    break-inside: avoid;
+  }
+}

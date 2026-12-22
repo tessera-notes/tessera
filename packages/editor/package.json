@@ -21,6 +21,7 @@
     "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.8.3",
+    "@replit/codemirror-vim": "^6.4.0",
     "@tessera-notes/markdown": "workspace:*"
   },
   "devDependencies": {

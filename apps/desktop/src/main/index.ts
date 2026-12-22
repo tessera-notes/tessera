@@ -1,6 +1,7 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from "electron";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -109,6 +110,50 @@ function setupIpc() {
     documents: app.getPath("documents"),
   }));
   ipcMain.on("window:new", () => createWindow());
+  ipcMain.handle(
+    "print:pdf",
+    async (
+      event,
+      opts: { name: string; pageSize: string; landscape: boolean; margins: string },
+    ) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win) return null;
+      // Automated tests give the path directly instead of using the dialog.
+      const testPath = process.env["TESSERA_TEST_PDF_PATH"];
+      const res = testPath
+        ? { canceled: false, filePath: testPath }
+        : await dialog.showSaveDialog(win, {
+            title: "Export to PDF",
+            defaultPath: join(app.getPath("documents"), `${opts.name}.pdf`),
+            filters: [{ name: "PDF", extensions: ["pdf"] }],
+          });
+      if (res.canceled || !res.filePath) return null;
+      const margin = opts.margins === "none" ? 0 : opts.margins === "small" ? 0.4 : 0.8;
+      // PDF margins are painted with the window background, so make it white while printing.
+      const bg = win.getBackgroundColor();
+      win.setBackgroundColor("#ffffff");
+      let data: Buffer;
+      try {
+        data = await win.webContents.printToPDF({
+          pageSize: opts.pageSize as "A4",
+          landscape: opts.landscape,
+          printBackground: true,
+          margins: { top: margin, bottom: margin, left: margin, right: margin },
+        });
+      } finally {
+        win.setBackgroundColor(bg);
+      }
+      await writeFile(res.filePath, data);
+      return res.filePath;
+    },
+  );
+  ipcMain.handle("print:print", (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return new Promise<boolean>((resolve) => {
+      if (!win) return resolve(false);
+      win.webContents.print({ printBackground: true }, (ok) => resolve(ok));
+    });
+  });
 }
 
 if (!app.requestSingleInstanceLock()) {
