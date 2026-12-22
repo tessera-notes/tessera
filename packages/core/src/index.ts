@@ -10,3 +10,4 @@ export * from "./search";
 export * from "./dates";
 export * from "./notes";
 export * from "./frontmatter";
+export * from "./bookmarks";

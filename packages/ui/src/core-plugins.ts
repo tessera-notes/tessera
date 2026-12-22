@@ -138,6 +138,36 @@ export function registerCorePluginCommands(app: TesseraApp) {
   });
 
   c.add({
+    id: "bookmarks:open",
+    name: "Bookmarks: Show bookmarks",
+    checkCallback: (ch) =>
+      enabled("bookmarks")(ch, () => {
+        ws.leftOpen = true;
+        ws.leftTab = "bookmarks";
+      }),
+  });
+  c.add({
+    id: "bookmarks:bookmark-current-view",
+    name: "Bookmarks: Bookmark (or remove) the current file",
+    checkCallback: (ch) => {
+      const f = ws.activeFile;
+      if (!f || !app.corePluginEnabled("bookmarks")) return false;
+      if (!ch) void app.toggleBookmark({ type: "file", ctime: Date.now(), path: f.path });
+      return true;
+    },
+  });
+  c.add({
+    id: "bookmarks:bookmark-current-search",
+    name: "Bookmarks: Bookmark the current search",
+    checkCallback: (ch) => {
+      const q = app.searchQuery.trim();
+      if (!q || !app.corePluginEnabled("bookmarks")) return false;
+      if (!ch) void app.toggleBookmark({ type: "search", ctime: Date.now(), query: q });
+      return true;
+    },
+  });
+
+  c.add({
     id: "random-note",
     name: "Random note: Open random note",
     checkCallback: (ch) =>

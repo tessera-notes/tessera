@@ -10,6 +10,14 @@ import {
   Vault,
 } from "@tessera-notes/core";
 import { getLinkpath, parseLinktext } from "@tessera-notes/markdown";
+import {
+  type BookmarkItem,
+  type BookmarksData,
+  isBookmarked,
+  parseBookmarks,
+  removeBookmarks,
+  renameInBookmarks,
+} from "@tessera-notes/core";
 import { IdbMetadataStore } from "./cache/idb-store";
 import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
@@ -137,6 +145,10 @@ export class TesseraApp {
     app.vault.on("rename", bump);
     app.metadataCache.on("resolved", bump);
     app.config.on("changed", () => app.settingsVersion++);
+    app.vault.on("rename", (f, old) => {
+      const { data, changed } = renameInBookmarks(app.bookmarks(), old, f.path);
+      if (changed) void app.saveBookmarks(data);
+    });
     // Where files cannot be watched (Android), look for outside changes on resume and every few
     // seconds while open.
     if (!app.vault.adapter.watch) {
@@ -253,6 +265,42 @@ export class TesseraApp {
       if (typeof v === typeof defaults[k]) (out as Record<string, unknown>)[k] = v;
     }
     return out;
+  }
+
+  // ----- bookmarks -----
+
+  bookmarks(): BookmarksData {
+    void this.settingsVersion;
+    return parseBookmarks(this.config.getRaw("bookmarks.json"));
+  }
+
+  async saveBookmarks(data: BookmarksData) {
+    await this.config.reload("bookmarks.json");
+    const raw = this.config.getRaw("bookmarks.json");
+    const base = Array.isArray(raw) ? {} : raw;
+    await this.config.writeRaw("bookmarks.json", { ...base, items: data.items } as never);
+    this.settingsVersion++;
+  }
+
+  isBookmarked(path: string, subpath = "") {
+    return isBookmarked(this.bookmarks(), path, subpath);
+  }
+
+  async toggleBookmark(item: BookmarkItem) {
+    const data = this.bookmarks();
+    if (item.path !== undefined && isBookmarked(data, item.path, item.subpath ?? "")) {
+      await this.saveBookmarks(
+        removeBookmarks(
+          data,
+          (it) =>
+            it.type === item.type &&
+            it.path === item.path &&
+            (it.subpath ?? "") === (item.subpath ?? ""),
+        ),
+      );
+    } else {
+      await this.saveBookmarks({ ...data, items: [...data.items, item] });
+    }
   }
 
   // ----- files -----

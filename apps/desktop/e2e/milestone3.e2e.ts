@@ -121,3 +121,33 @@ describe("daily notes and templates", () => {
     expect(await exists("Templates/Sig.md")).toBe(true);
   });
 });
+
+describe("bookmarks", () => {
+  test("bookmark from the file menu, follow a rename, open from the pane", async () => {
+    await write(
+      ".obsidian/bookmarks.json",
+      JSON.stringify({ items: [{ type: "graph", ctime: 1, title: "Kept" }] }),
+    );
+    await launch();
+    await win.click('.nav-file-title[data-path="Props.md"]', { button: "right" });
+    await win.click(".menu-item:has-text('Bookmark')");
+    await win.waitForTimeout(300);
+    await win.click('.nav-file-title[data-path="Props.md"]', { button: "right" });
+    await win.click(".menu-item:has-text('Rename')");
+    await win.locator(".nav-rename-input").fill("Renamed");
+    await win.locator(".nav-rename-input").press("Enter");
+    await win.waitForTimeout(500);
+    const saved = JSON.parse(await read(".obsidian/bookmarks.json"));
+    expect(saved.items.map((i: { type: string; path?: string }) => [i.type, i.path])).toEqual([
+      ["graph", undefined],
+      ["file", "Renamed.md"],
+    ]);
+    await win.click('[aria-label="Bookmarks"]');
+    await win.click(".bookmark:has-text('Renamed')");
+    await win.waitForFunction(() =>
+      document
+        .querySelector(".mod-root .workspace-tab-header.is-active")
+        ?.textContent?.includes("Renamed"),
+    );
+  });
+});

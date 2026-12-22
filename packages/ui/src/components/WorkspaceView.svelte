@@ -3,6 +3,7 @@
   import { installHoverPreview } from "../hover-preview";
   import type { Leaf, View } from "../workspace.svelte";
   import { MarkdownView } from "../views/markdown-view";
+  import BookmarksPane from "./BookmarksPane.svelte";
   import CommandPalette from "./CommandPalette.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
   import GenericSuggest from "./GenericSuggest.svelte";
@@ -122,11 +123,16 @@
             <div class="workspace-tab-header-container sidebar-tab-header">
               <button class="clickable-icon workspace-tab-header" class:is-active={ws.leftTab === "files"} aria-label="Files" onclick={() => (ws.leftTab = "files")}><Icon name="folder-closed" /></button>
               <button class="clickable-icon workspace-tab-header" class:is-active={ws.leftTab === "search"} aria-label="Search" onclick={() => (ws.leftTab = "search")}><Icon name="search" /></button>
+              {#if app.corePluginEnabled("bookmarks")}
+                <button class="clickable-icon workspace-tab-header" class:is-active={ws.leftTab === "bookmarks"} aria-label="Bookmarks" onclick={() => (ws.leftTab = "bookmarks")}><Icon name="bookmark" /></button>
+              {/if}
             </div>
             <div class="workspace-tab-container">
               <div class="workspace-leaf">
                 {#if ws.leftTab === "files"}
                   <FileExplorer {app} onOpen={mobile ? () => (ws.leftOpen = false) : undefined} />
+                {:else if ws.leftTab === "bookmarks"}
+                  <BookmarksPane {app} />
                 {:else}
                   <SearchPane {app} bind:query={app.searchQuery} />
                 {/if}

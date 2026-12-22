@@ -65,7 +65,7 @@ export class Workspace {
   leaves = $state<Leaf[]>([]);
   activeId = $state<string | null>(null);
   leftOpen = $state(true);
-  leftTab = $state<"files" | "search">("files");
+  leftTab = $state<"files" | "search" | "bookmarks">("files");
   rightOpen = $state(false);
   rightTab = $state<
     "backlinks" | "outgoing" | "tags" | "outline" | "properties" | "bookmarks" | "footnotes"

@@ -49,6 +49,14 @@
     } else if (file instanceof TFile) {
       items.push({ title: "Open in new tab", icon: "file-plus-2", action: () => void app.workspace.openFile(file as TFile, { newLeaf: true }) }, "separator");
     }
+    if (app.corePluginEnabled("bookmarks")) {
+      const marked = app.isBookmarked(file.path);
+      items.push({
+        title: marked ? "Remove bookmark" : "Bookmark",
+        icon: "bookmark",
+        action: () => void app.toggleBookmark({ type: file instanceof TFolder ? "folder" : "file", ctime: Date.now(), path: file.path }),
+      });
+    }
     items.push(
       { title: "Rename...", icon: "pencil", action: () => (ex.renaming = file.path) },
       { title: "Delete", icon: "trash-2", warning: true, action: () => void app.deleteFile(file) },
