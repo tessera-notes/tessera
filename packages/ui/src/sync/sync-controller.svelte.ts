@@ -72,6 +72,8 @@ export class SyncController {
   panelOpen = $state(false);
   /** True once init() has finished. */
   ready = $state(false);
+  /** Mirrors the account's state reactively (the account object is plain). */
+  accountState = $state<"active" | "signed-out">("active");
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -83,7 +85,7 @@ export class SyncController {
 
   /** What the status icon shows. */
   get uiState(): SyncUiState {
-    if (this.account?.state === "signed-out") return "signed-out";
+    if (this.account && this.accountState === "signed-out") return "signed-out";
     if (!this.engine) return "off";
     return this.status.state;
   }
@@ -140,6 +142,7 @@ export class SyncController {
       if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
       const { account, recoveryWords } = await SyncAccount.signUp(this.api(server), email, password, setupCode || undefined, this.device);
       this.account = account;
+      this.accountState = "active";
       this.recoveryWords = recoveryWords;
       await this.persistAccount();
     });
@@ -151,7 +154,9 @@ export class SyncController {
 
   async logIn(server: string, email: string, password: string): Promise<void> {
     await this.run(async () => {
+      await this.stopEngine();
       this.account = await SyncAccount.logIn(this.api(server), email, password, this.device);
+      this.accountState = "active";
       await this.persistAccount();
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
@@ -246,15 +251,17 @@ export class SyncController {
     this.watch(engine);
   }
 
+  /** Start syncing this folder. Keys load inside the engine, so it starts
+   * (showing "offline") even when the server cannot be reached. */
   private async startEngine(vaultId: string) {
+    await this.stopEngine();
     const account = this.account!;
     const c = this.connection!;
-    const keys = await loadVaultKeys(account.api, account, vaultId);
     const engine = new SyncEngine({
       vault: this.app.vault,
       api: account.api,
       account,
-      keys,
+      vaultId,
       state: this.stateStore,
       deviceName: this.device.name,
       options: c.options ?? DEFAULT_SYNC_OPTIONS,
@@ -264,9 +271,12 @@ export class SyncController {
   }
 
   private watch(engine: SyncEngine) {
+    for (const off of this.offEngine.splice(0)) off();
     this.engine = engine;
     const refresh = () => {
+      if (this.engine !== engine) return;
       this.status = { ...engine.status };
+      if (engine.status.state === "signed-out") this.accountState = "signed-out";
       this.activity = [...engine.activity];
       this.conflicts = [...engine.conflicts];
       this.rejected = [...engine.rejected];

@@ -24,7 +24,7 @@
     password = "";
   }
 
-  const signedIn = $derived(sync.account !== null && sync.account.state === "active");
+  const signedIn = $derived(sync.account !== null && sync.accountState === "active");
   $effect(() => {
     if (signedIn && !sync.connection && !sync.recoveryWords && remote === null) void sync.remoteVaults().then((r) => (remote = r));
   });
@@ -52,7 +52,7 @@
   {#if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
 
   {#if !signedIn}
-    {#if sync.account?.state === "signed-out"}
+    {#if sync.account && sync.accountState === "signed-out"}
       <p class="sync-note">This device was signed out (the password may have changed on another device). Log in again to keep syncing. Your files here are untouched.</p>
     {/if}
     <div class="sync-auth-mode" role="tablist">

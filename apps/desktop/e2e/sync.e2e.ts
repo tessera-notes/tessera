@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { type ElectronApplication, type Page, _electron as electron } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { startServer, type TestServer } from "../../../packages/sync/test/helpers/server";
+import { SyncAccount } from "../../../packages/sync/src/account";
+import { SyncApi } from "../../../packages/sync/src/api";
 
 const APP_DIR = path.resolve(__dirname, "..");
 const ELECTRON = createRequire(import.meta.url)("electron") as string;
@@ -220,5 +222,60 @@ describe("sync in the app", () => {
     await a.win.click(".status-bar .sync-status");
     await a.win.waitForSelector(".sync-panel");
     await waitFor(async () => (await a.win.locator(".sync-panel .sync-activity:has-text('Offline.md')").count()) > 0, 10_000, "Offline.md uploaded");
+  });
+
+  test("opened while the server is down, the app shows offline and syncs once it is back", async () => {
+    const a = await instance({ "Start.md": "start\n" });
+    await signUp(a.win, nextEmail());
+    await confirmRecovery(a.win);
+    await a.win.click(".sync-connect button:has-text('Create remote vault')");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle");
+    await a.app.close();
+    await server.stop();
+    await fsp.writeFile(path.join(a.vault, "While closed.md"), "made while closed\n");
+    a.app = await electron.launch({
+      args: [APP_DIR],
+      executablePath: ELECTRON,
+      env: { ...process.env, TESSERA_OPEN_VAULT: a.vault, TESSERA_USER_DATA: a.userData },
+    });
+    a.win = await a.app.firstWindow();
+    await a.win.waitForSelector(".nav-files-container");
+    await waitFor(async () => (await syncState(a.win)) === "offline", 15_000, "offline after start");
+    await server.restart();
+    await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "idle once back");
+    await a.win.click(".status-bar .sync-status");
+    await waitFor(async () => (await a.win.locator(".sync-panel .sync-activity:has-text('While closed.md')").count()) > 0, 10_000, "uploaded");
+  });
+
+  test("after the password changes elsewhere, logging in again runs one clean sync", async () => {
+    const email = nextEmail();
+    const a = await instance({ "Start.md": "start\n" });
+    await signUp(a.win, email, "first password long");
+    await confirmRecovery(a.win);
+    await a.win.click(".sync-connect button:has-text('Create remote vault')");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle");
+    await a.win.keyboard.press("Escape");
+    const other = await SyncAccount.logIn(new SyncApi(server.url), email, "first password long", { name: "Other", platform: "test" });
+    await other.changePassword("first password long", "second password long");
+    await a.win.click(".status-bar .sync-status");
+    await a.win.click(".sync-panel button:has-text('Sync now')");
+    await waitFor(async () => (await syncState(a.win)) === "signed-out", 10_000, "signed out");
+    await a.win.click(".sync-panel [aria-label=Close]");
+    await openSyncSettings(a.win);
+    await a.win.waitForSelector(".sync-settings input[name=password]");
+    await a.win.fill(".sync-settings input[name=server]", server.url);
+    await a.win.fill(".sync-settings input[name=email]", email);
+    await a.win.fill(".sync-settings input[name=password]", "second password long");
+    await a.win.click(".sync-settings .sync-submit");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle after login");
+    await a.win.keyboard.press("Escape");
+    await fsp.writeFile(path.join(a.vault, "After login.md"), "after\n");
+    const seen = new Set<string>();
+    const end = Date.now() + 4000;
+    while (Date.now() < end) {
+      seen.add(String(await syncState(a.win)));
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect([...seen]).not.toContain("signed-out");
   });
 });
