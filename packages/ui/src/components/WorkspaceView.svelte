@@ -5,6 +5,7 @@
   import { MarkdownView } from "../views/markdown-view";
   import CommandPalette from "./CommandPalette.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
+  import GenericSuggest from "./GenericSuggest.svelte";
   import QuickSwitcher from "./QuickSwitcher.svelte";
   import RightSidebar from "./RightSidebar.svelte";
   import SearchPane from "./SearchPane.svelte";
@@ -54,7 +55,7 @@
   // Hotkeys run before the editor sees the key, so user bindings from hotkeys.json win.
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (app.prompt || app.settingsOpen || app.confirmRequest) return;
+      if (app.prompt || app.suggest || app.settingsOpen || app.confirmRequest) return;
       if (e.isComposing || ["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
       if (app.commands.handleKey(e)) {
         e.preventDefault();
@@ -88,6 +89,12 @@
           <div class="side-dock-actions">
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle file explorer" onclick={() => (ws.leftOpen = !ws.leftOpen)}><Icon name="panel-left" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
+            {#if app.corePluginEnabled("daily-notes")}
+              <button class="clickable-icon side-dock-ribbon-action" aria-label="Open today's daily note" onclick={() => app.commands.execute("daily-notes")}><Icon name="calendar-days" /></button>
+            {/if}
+            {#if app.corePluginEnabled("random-note")}
+              <button class="clickable-icon side-dock-ribbon-action" aria-label="Open random note" onclick={() => app.commands.execute("random-note")}><Icon name="dices" /></button>
+            {/if}
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle right sidebar" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
@@ -208,6 +215,7 @@
 </div>
 
 {#if app.prompt === "palette"}<CommandPalette {app} />{:else if app.prompt === "switcher"}<QuickSwitcher {app} />{/if}
+{#if app.suggest}<GenericSuggest {app} req={app.suggest} />{/if}
 <Menu {app} />
 <ConfirmModal {app} />
 <SettingsModal {app} />

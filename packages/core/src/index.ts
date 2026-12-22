@@ -7,3 +7,5 @@ export * from "./file-manager";
 export * from "./config";
 export * from "./merge";
 export * from "./search";
+export * from "./dates";
+export * from "./notes";

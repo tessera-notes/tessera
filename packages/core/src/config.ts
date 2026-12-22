@@ -54,6 +54,31 @@ export const APPEARANCE_DEFAULTS = {
 };
 export type AppearanceSettings = typeof APPEARANCE_DEFAULTS;
 
+/** Core plugins Obsidian enables in a new vault. */
+export const DEFAULT_CORE_PLUGINS = [
+  "file-explorer",
+  "global-search",
+  "switcher",
+  "graph",
+  "backlink",
+  "canvas",
+  "outgoing-link",
+  "tag-pane",
+  "properties",
+  "page-preview",
+  "daily-notes",
+  "templates",
+  "note-composer",
+  "command-palette",
+  "editor-status",
+  "bookmarks",
+  "outline",
+  "word-count",
+  "file-recovery",
+  "sync",
+  "bases",
+];
+
 type ConfigEvents = { changed: [file: string] };
 
 function hash(s: string) {
@@ -164,6 +189,7 @@ export class ConfigStore extends Events<ConfigEvents> {
   /** Enabled core features. Handles both the object form and the older array form. */
   enabledCorePlugins(): Set<string> {
     const raw = this.getRaw("core-plugins.json");
+    if (!Array.isArray(raw) && Object.keys(raw).length === 0) return new Set(DEFAULT_CORE_PLUGINS);
     if (Array.isArray(raw)) return new Set(raw.filter((x): x is string => typeof x === "string"));
     return new Set(
       Object.entries(raw)

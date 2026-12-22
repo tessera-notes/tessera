@@ -3,7 +3,34 @@
   import Icon from "./Icon.svelte";
 
   let { app }: { app: TesseraApp } = $props();
-  let tab = $state<"editor" | "files" | "appearance" | "about">("editor");
+  let tab = $state<string>("editor");
+
+  const CORE_PLUGINS: [string, string, string][] = [
+    ["backlink", "Backlinks", "Show links to the current note in the sidebar."],
+    ["bookmarks", "Bookmarks", "Bookmark notes, folders, headings and searches."],
+    ["daily-notes", "Daily notes", "Open a note for today."],
+    ["file-recovery", "File recovery", "Keep snapshots of notes to undo mistakes."],
+    ["footnotes", "Footnotes view", "List the footnotes of the current note."],
+    ["note-composer", "Note composer", "Merge notes and extract text into new notes."],
+    ["outgoing-link", "Outgoing links", "Show links from the current note."],
+    ["outline", "Outline", "Show the headings of the current note."],
+    ["page-preview", "Page preview", "Preview notes by hovering links."],
+    ["properties", "Properties view", "Edit note properties in the sidebar."],
+    ["random-note", "Random note", "Open a random note."],
+    ["slash-command", "Slash commands", "Type / in the editor to run a command."],
+    ["tag-pane", "Tags view", "Show all tags in the vault."],
+    ["templates", "Templates", "Insert templates into notes."],
+    ["zk-prefixer", "Unique note creator", "Create notes named with a timestamp."],
+  ];
+
+  const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["about", "About"]];
+  const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
+
+  const plugin = (file: string) => {
+    void app.settingsVersion;
+    const raw = app.config.getRaw(file);
+    return (Array.isArray(raw) ? {} : raw) as Record<string, unknown>;
+  };
 
   const a = $derived.by(() => {
     void app.settingsVersion;
@@ -51,9 +78,18 @@
       <div class="vertical-tab-header">
         <div class="vertical-tab-header-group">
           <div class="vertical-tab-header-group-title">Options</div>
-          {#each [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["about", "About"]] as [id, title] (id)}
+          {#each MAIN_TABS as [id, title] (id)}
             <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
-              onclick={() => (tab = id as typeof tab)} onkeydown={(e) => e.key === "Enter" && (tab = id as typeof tab)}>{title}</div>
+              onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}>{title}</div>
+          {/each}
+        </div>
+        <div class="vertical-tab-header-group">
+          <div class="vertical-tab-header-group-title">Core plugins</div>
+          {#each PLUGIN_TABS as [id, title] (id)}
+            {#if app.corePluginEnabled(id)}
+              <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
+                onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}>{title}</div>
+            {/if}
           {/each}
         </div>
       </div>
@@ -137,6 +173,36 @@
                 {#if ap.accentColor}<button onclick={() => void app.setAppearanceSetting({ accentColor: "" })}>Reset</button>{/if}
               </div>
             </div>
+          {:else if tab === "core"}
+            {#each CORE_PLUGINS as [id, name, desc] (id)}
+              {@const on = app.corePluginEnabled(id)}
+              <div class="setting-item mod-toggle">
+                <div class="setting-item-info"><div class="setting-item-name">{name}</div><div class="setting-item-description">{desc}</div></div>
+                <div class="setting-item-control">
+                  <div class="checkbox-container" class:is-enabled={on} role="switch" aria-checked={on} aria-label={name} tabindex="0"
+                    onclick={() => void app.setCorePluginEnabled(id, !on)} onkeydown={(e) => e.key === "Enter" && void app.setCorePluginEnabled(id, !on)}>
+                    <input type="checkbox" tabindex="-1" checked={on} />
+                  </div>
+                </div>
+              </div>
+            {/each}
+          {:else if tab === "daily-notes"}
+            {@render pluginText("daily-notes.json", "format", "Date format", "YYYY-MM-DD", "Uses moment.js tokens; may include folders, like YYYY/MM/YYYY-MM-DD.")}
+            {@render pluginText("daily-notes.json", "folder", "New file location", "", "Folder for new daily notes.")}
+            {@render pluginText("daily-notes.json", "template", "Template file location", "", "For example Templates/Daily.")}
+          {:else if tab === "templates"}
+            {@render pluginText("templates.json", "folder", "Template folder location", "", "Files in this folder can be inserted as templates.")}
+            {@render pluginText("templates.json", "dateFormat", "Date format", "YYYY-MM-DD", "Used for {{date}}.")}
+            {@render pluginText("templates.json", "timeFormat", "Time format", "HH:mm", "Used for {{time}}.")}
+          {:else if tab === "zk-prefixer"}
+            {@render pluginText("zk-prefixer.json", "format", "Unique prefix format", "YYYYMMDDHHmm", "")}
+            {@render pluginText("zk-prefixer.json", "folder", "New file location", "", "")}
+            {@render pluginText("zk-prefixer.json", "template", "Template file location", "", "")}
+          {:else if tab === "file-recovery"}
+            {@render pluginText("file-recovery.json", "intervalMinutes", "Snapshot interval (minutes)", "5", "Minimum time between snapshots of the same note.", true)}
+            {@render pluginText("file-recovery.json", "keepDays", "History length (days)", "7", "Snapshots older than this are deleted.", true)}
+            <div class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Snapshots</div><div class="setting-item-description">Snapshots are stored by Tessera outside the vault.</div></div>
+              <div class="setting-item-control"><button onclick={() => { app.settingsOpen = false; app.commands.execute("file-recovery:open"); }}>View</button></div></div>
           {:else}
             <div class="setting-item setting-item-heading"><div class="setting-item-name">Tessera</div></div>
             <p>A local-first Markdown knowledge base. Your notes are plain files in <code>{app.vaultPath}</code>.</p>
@@ -171,6 +237,22 @@
     </div>
     <div class="setting-item-control">
       <input type="text" spellcheck="false" value={a[key]} onchange={(e) => void app.setAppSetting({ [key]: e.currentTarget.value })} />
+    </div>
+  </div>
+{/snippet}
+
+{#snippet pluginText(file: string, key: string, name: string, placeholder: string, desc: string, numeric = false)}
+  <div class="setting-item">
+    <div class="setting-item-info">
+      <div class="setting-item-name">{name}</div>
+      {#if desc}<div class="setting-item-description">{desc}</div>{/if}
+    </div>
+    <div class="setting-item-control">
+      <input type="text" spellcheck="false" {placeholder} value={plugin(file)[key] ?? ""}
+        onchange={(e) => {
+          const v = e.currentTarget.value.trim();
+          void app.setPluginSetting(file, { [key]: numeric && v !== "" ? Number(v) : v });
+        }} />
     </div>
   </div>
 {/snippet}

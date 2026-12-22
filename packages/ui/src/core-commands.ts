@@ -3,6 +3,7 @@
 import { editorCommands } from "@tessera-notes/editor";
 import type { TesseraApp } from "./app.svelte";
 import type { Hotkey } from "./commands";
+import { registerCorePluginCommands } from "./core-plugins";
 
 const hk = (key: string, ...modifiers: Hotkey["modifiers"]): Hotkey[] => [{ key, modifiers }];
 
@@ -216,6 +217,8 @@ export function registerCoreCommands(app: TesseraApp) {
     name: "Outline: Show outline",
     callback: () => ws.revealSidebar("outline"),
   });
+
+  registerCorePluginCommands(app);
 
   for (const [id, cmd] of Object.entries(editorCommands)) {
     c.add({

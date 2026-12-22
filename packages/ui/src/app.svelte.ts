@@ -43,6 +43,27 @@ export interface MenuRequest {
   items: (MenuItem | "separator")[];
 }
 
+export interface SuggestRequest {
+  placeholder: string;
+  items: { key: string; title: string; note?: string; run: () => void }[];
+  emptyText?: string;
+}
+
+/** Config files Tessera reads from the vault's .obsidian folder. */
+export const CONFIG_FILES = [
+  "app.json",
+  "appearance.json",
+  "core-plugins.json",
+  "hotkeys.json",
+  "daily-notes.json",
+  "templates.json",
+  "zk-prefixer.json",
+  "bookmarks.json",
+  "types.json",
+  "file-recovery.json",
+  "page-preview.json",
+];
+
 export class TesseraApp {
   readonly vault: Vault;
   readonly metadataCache: MetadataCache;
@@ -53,6 +74,8 @@ export class TesseraApp {
   readonly index: VaultIndex;
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
+  /** A generic pick-one prompt (templates, merge target...). */
+  suggest = $state.raw<SuggestRequest | null>(null);
   /** The search pane's query. */
   searchQuery = $state("");
   /** Bumped to ask the search pane to focus its input. */
@@ -100,7 +123,7 @@ export class TesseraApp {
 
   static async open(platform: Platform, vaultPath: string): Promise<TesseraApp> {
     const app = new TesseraApp(platform, vaultPath);
-    await app.config.load(["app.json", "appearance.json", "core-plugins.json", "hotkeys.json"]);
+    await app.config.load(CONFIG_FILES);
     registerCoreCommands(app);
     const loadHotkeys = () =>
       app.commands.setOverrides(parseHotkeyOverrides(app.config.getRaw("hotkeys.json")));
@@ -157,6 +180,22 @@ export class TesseraApp {
     this.settingsVersion++;
   }
 
+  async setPluginSetting(file: string, changes: Record<string, string | number | boolean>) {
+    await this.config.set(file, changes);
+    this.settingsVersion++;
+  }
+
+  async setCorePluginEnabled(id: string, enabled: boolean) {
+    // Write the full list the first time, so Obsidian sees the same set.
+    if (Object.keys(this.config.getRaw("core-plugins.json")).length === 0) {
+      const all: Record<string, boolean> = {};
+      for (const p of this.config.enabledCorePlugins()) all[p] = true;
+      await this.config.writeRaw("core-plugins.json", all);
+    }
+    await this.config.setCorePluginEnabled(id, enabled);
+    this.settingsVersion++;
+  }
+
   async setAppearanceSetting(changes: Record<string, string | number | boolean | string[]>) {
     await this.config.set("appearance.json", changes);
     this.settingsVersion++;
@@ -196,6 +235,24 @@ export class TesseraApp {
         },
       };
     });
+  }
+
+  corePluginEnabled(id: string): boolean {
+    void this.settingsVersion;
+    return this.config.enabledCorePlugins().has(id);
+  }
+
+  /** Settings of a core plugin file merged over defaults. */
+  pluginSettings<T extends object>(file: string, defaults: T): T {
+    void this.settingsVersion;
+    const raw = this.config.getRaw(file);
+    const out = { ...defaults };
+    if (Array.isArray(raw)) return out;
+    for (const k of Object.keys(defaults) as (keyof T & string)[]) {
+      const v = raw[k];
+      if (typeof v === typeof defaults[k]) (out as Record<string, unknown>)[k] = v;
+    }
+    return out;
   }
 
   // ----- files -----
