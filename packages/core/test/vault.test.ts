@@ -193,3 +193,34 @@ describe("rescan", () => {
     ).toEqual(["a.md", "g/new.md"]);
   });
 });
+
+describe("writeFromSync", () => {
+  test("creates parents, reports a sync write, and is not echoed as external", async () => {
+    const adapter = new MemoryAdapter({ "a.md": "old" });
+    const vault = new Vault(adapter);
+    await vault.load();
+    const events: string[] = [];
+    vault.on("create", (f) => events.push(`create ${f.path}`));
+    vault.on("modify", (f, info) => events.push(`modify ${f.path} ${info.external} ${info.fromSync}`));
+
+    const created = await vault.writeFromSync("deep/new/b.md", "hello");
+    expect(created.path).toBe("deep/new/b.md");
+    expect(await adapter.read("deep/new/b.md")).toBe("hello");
+    expect(vault.getFolderByPath("deep/new")).not.toBeNull();
+
+    await vault.writeFromSync("a.md", "new");
+    expect(await vault.read(vault.getFileByPath("a.md")!)).toBe("new");
+    await vault.writeFromSync("img.bin", new Uint8Array([1, 2, 3]).buffer);
+    expect(new Uint8Array(await adapter.readBinary("img.bin"))).toEqual(new Uint8Array([1, 2, 3]));
+
+    // The watcher reporting the same write afterwards is recognised as our own.
+    await adapter.externalWrite("a.md", "new");
+    expect(events).toEqual([
+      "create deep",
+      "create deep/new",
+      "create deep/new/b.md",
+      "modify a.md true true",
+      "create img.bin",
+    ]);
+  });
+});

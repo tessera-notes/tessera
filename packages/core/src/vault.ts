@@ -59,6 +59,8 @@ export class TFolder extends TAbstractFile {
 export interface ModifyInfo {
   /** True when the change came from outside the app (another program or device). */
   external: boolean;
+  /** True when sync wrote the change (it is also external to the editor). */
+  fromSync?: boolean;
 }
 
 type VaultEvents = {
@@ -246,6 +248,36 @@ export class Vault extends Events<VaultEvents> {
     await this.adapter.write(file.path, data);
     await this.refreshStat(file, data);
     this.trigger("modify", file, { external: false });
+  }
+
+  /**
+   * Write a file received from sync: atomic, creates missing parent folders,
+   * and reported as an external change marked `fromSync` so open editors
+   * reload it while sync does not upload it again.
+   */
+  async writeFromSync(path: string, data: string | ArrayBuffer): Promise<TFile> {
+    const p = normalizePath(path);
+    const existing = this.getAbstractFileByPath(p);
+    if (existing && !(existing instanceof TFile)) throw new Error(`Not a file: ${p}`);
+    const parent = await this.ensureFolder(dirname(p));
+    if (typeof data === "string") {
+      this.ownWrites.set(p, hash(data));
+      await this.adapter.write(p, data);
+    } else {
+      this.ownWrites.delete(p);
+      await this.adapter.writeBinary(p, data);
+    }
+    if (existing) {
+      await this.refreshStat(existing, typeof data === "string" ? data : undefined);
+      if (typeof data !== "string") this.contentCache.delete(p);
+      this.trigger("modify", existing, { external: true, fromSync: true });
+      return existing;
+    }
+    const file = new TFile(this, p);
+    await this.refreshStat(file, typeof data === "string" ? data : undefined);
+    this.attach(file, parent);
+    this.trigger("create", file);
+    return file;
   }
 
   /** Atomically read, transform and write a file. */
