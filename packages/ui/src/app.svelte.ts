@@ -10,6 +10,8 @@ import {
   Vault,
 } from "@tessera-notes/core";
 import { getLinkpath, parseLinktext } from "@tessera-notes/markdown";
+import { CommandManager, parseHotkeyOverrides } from "./commands";
+import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
 import { Workspace } from "./workspace.svelte";
 
@@ -44,6 +46,15 @@ export class TesseraApp {
   readonly fileManager: FileManager;
   readonly config: ConfigStore;
   readonly workspace: Workspace;
+  readonly commands: CommandManager;
+  /** Which full-screen prompt is open. */
+  prompt = $state<"palette" | "switcher" | null>(null);
+  /** The search pane's query. */
+  searchQuery = $state("");
+  /** Bumped to ask the search pane to focus its input. */
+  focusSearch = $state(0);
+  /** Bumped to ask the file explorer to scroll to the active file. */
+  revealFile = $state(0);
 
   /** Bumped on any change to the file tree, so components can re-derive. */
   treeVersion = $state(0);
@@ -76,11 +87,17 @@ export class TesseraApp {
         ),
     );
     this.workspace = new Workspace(this);
+    this.commands = new CommandManager(platform.os === "mac");
   }
 
   static async open(platform: Platform, vaultPath: string): Promise<TesseraApp> {
     const app = new TesseraApp(platform, vaultPath);
-    await app.config.load(["app.json", "appearance.json", "core-plugins.json"]);
+    await app.config.load(["app.json", "appearance.json", "core-plugins.json", "hotkeys.json"]);
+    registerCoreCommands(app);
+    const loadHotkeys = () =>
+      app.commands.setOverrides(parseHotkeyOverrides(app.config.getRaw("hotkeys.json")));
+    loadHotkeys();
+    app.config.on("changed", (file) => file === "hotkeys.json" && loadHotkeys());
     await app.vault.load();
     await app.metadataCache.initialize();
     const bump = () => app.treeVersion++;
@@ -134,6 +151,14 @@ export class TesseraApp {
   async setAppearanceSetting(changes: Record<string, string | number | boolean | string[]>) {
     await this.config.set("appearance.json", changes);
     this.settingsVersion++;
+  }
+
+  /** Open the search pane with a query. */
+  openSearch(query: string) {
+    this.searchQuery = query;
+    this.workspace.leftOpen = true;
+    this.workspace.leftTab = "search";
+    this.focusSearch++;
   }
 
   // ----- user feedback -----

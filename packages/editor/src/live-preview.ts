@@ -487,7 +487,24 @@ function blockDecorations(state: EditorState): DecorationSet {
           out.push(Decoration.replace({ block: true }).range(from, to));
         return false;
       }
-      if (name === "FencedCode" || name === "Frontmatter") return false;
+      if (name === "FencedCode") {
+        // ```query blocks show their results when the cursor is elsewhere.
+        const info = node.getChild("CodeInfo");
+        if (info && doc.sliceString(info.from, info.to).trim() === "query") {
+          const from = doc.lineAt(node.from).from;
+          const to = doc.lineAt(node.to).to;
+          if (!touches(state, from, to)) {
+            out.push(
+              Decoration.replace({
+                widget: new MarkdownBlockWidget(doc.sliceString(from, to), "cm-query-widget"),
+                block: true,
+              }).range(from, to),
+            );
+          }
+        }
+        return false;
+      }
+      if (name === "Frontmatter") return false;
       return;
     },
   });

@@ -212,3 +212,24 @@ describe("attachments", () => {
     expect(ed.getValue()).toBe("x");
   });
 });
+
+describe("editor commands", () => {
+  test("toggle checklist cycles list items", async () => {
+    const { toggleChecklist } = await import("../src/index");
+    const { ed } = make("- item\nplain", { cursor: 0 });
+    ed.view.dispatch({ selection: EditorSelection.range(0, 12) });
+    toggleChecklist(ed.view);
+    expect(ed.getValue()).toBe("- [ ] item\n- [ ] plain");
+    ed.view.dispatch({ selection: EditorSelection.cursor(0) });
+    toggleChecklist(ed.view);
+    expect(ed.getValue()).toBe("- [x] item\n- [ ] plain");
+  });
+
+  test("insert wikilink wraps the selection", async () => {
+    const { insertWikilink } = await import("../src/index");
+    const { ed } = make("go Home now");
+    ed.view.dispatch({ selection: EditorSelection.range(3, 7) });
+    insertWikilink(ed.view);
+    expect(ed.getValue()).toBe("go [[Home]] now");
+  });
+});

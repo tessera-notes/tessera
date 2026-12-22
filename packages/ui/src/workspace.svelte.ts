@@ -42,6 +42,9 @@ export class Leaf {
   view = $state.raw<View>(null!);
   title = $state("New tab");
   pinned = $state(false);
+  /** Files opened in this tab, for back and forward. */
+  history: TFile[] = [];
+  historyIndex = -1;
 
   setView(view: View) {
     this.view = view;
@@ -51,6 +54,8 @@ export class Leaf {
 
 export interface OpenOptions {
   newLeaf?: boolean;
+  /** Set when moving through history, so it is not recorded again. */
+  fromHistory?: boolean;
   subpath?: string;
   focusTitle?: boolean;
   mode?: "source" | "preview";
@@ -60,6 +65,11 @@ export class Workspace {
   leaves = $state<Leaf[]>([]);
   activeId = $state<string | null>(null);
   leftOpen = $state(true);
+  leftTab = $state<"files" | "search">("files");
+  rightOpen = $state(false);
+  rightTab = $state<"backlinks" | "outgoing" | "tags" | "outline">("backlinks");
+  /** Recently opened files, most recent first (for the quick switcher). */
+  recentFiles = $state.raw<TFile[]>([]);
   /** Bumped when the active file or its title changes. */
   version = $state(0);
 
@@ -133,8 +143,48 @@ export class Workspace {
       await view.openFile(file, opts);
     }
     leaf.title = leaf.view.getDisplayText();
+    if (!opts.fromHistory) {
+      leaf.history = leaf.history.slice(0, leaf.historyIndex + 1);
+      if (leaf.history[leaf.history.length - 1] !== file) leaf.history.push(file);
+      leaf.historyIndex = leaf.history.length - 1;
+    }
+    this.recentFiles = [file, ...this.recentFiles.filter((f) => f !== file)].slice(0, 50);
     this.setActive(leaf);
     this.version++;
+  }
+
+  canGo(dir: -1 | 1): boolean {
+    const leaf = this.activeLeaf;
+    if (!leaf) return false;
+    const i = leaf.historyIndex + dir;
+    return i >= 0 && i < leaf.history.length;
+  }
+
+  async go(dir: -1 | 1) {
+    const leaf = this.activeLeaf;
+    if (!leaf || !this.canGo(dir)) return;
+    let i = leaf.historyIndex + dir;
+    // Skip files deleted since they were opened.
+    while (
+      i >= 0 &&
+      i < leaf.history.length &&
+      !this.app.vault.getFileByPath(leaf.history[i]!.path)
+    )
+      i += dir;
+    const file = leaf.history[i];
+    if (!file) return;
+    leaf.historyIndex = i;
+    const v = leaf.view;
+    if (v instanceof MarkdownView) {
+      await v.openFile(file, { fromHistory: true });
+      leaf.title = v.getDisplayText();
+      this.version++;
+    }
+  }
+
+  revealSidebar(tab: Workspace["rightTab"]) {
+    this.rightTab = tab;
+    this.rightOpen = true;
   }
 
   async closeLeaf(leaf: Leaf) {

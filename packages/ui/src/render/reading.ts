@@ -1,6 +1,6 @@
 // Reading view rendering, shared by the reading mode, embeds and Live Preview widgets.
 
-import type { TFile } from "@tessera-notes/core";
+import { searchVault, type TFile } from "@tessera-notes/core";
 import { createSanitizer, renderToHtml, type Sanitizer } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
 import { renderEmbed } from "./embeds";
@@ -52,6 +52,10 @@ function postProcess(app: TesseraApp, el: HTMLElement, sourcePath: string, opts:
     span.replaceWith(embed);
   }
 
+  for (const pre of el.querySelectorAll<HTMLElement>("pre.language-query")) {
+    pre.replaceWith(renderQueryBlock(app, pre.textContent ?? "", sourcePath));
+  }
+
   el.querySelectorAll<HTMLInputElement>("input.task-list-item-checkbox").forEach((box, i) => {
     if (!opts.onToggleTask) {
       box.disabled = true;
@@ -96,4 +100,37 @@ function onLinkClick(app: TesseraApp, el: HTMLElement, e: MouseEvent) {
       if (id) el.querySelector(`[id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "center" });
     }
   }
+}
+
+/** A ```query block: live search results, like Obsidian's embedded search. */
+export function renderQueryBlock(app: TesseraApp, query: string, sourcePath: string): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "internal-query";
+  const header = box.createDiv({
+    cls: "internal-query-header",
+    text: `Searching for "${query.trim()}"...`,
+  });
+  const list = box.createDiv("search-result-container");
+  const results: { path: string; name: string; count: number }[] = [];
+  void searchVault(app.vault, app.metadataCache, query, (r) => {
+    if (r.file.path === sourcePath) return;
+    results.push({ path: r.file.path, name: r.file.basename, count: r.match.content.length });
+  }).then(() => {
+    header.setText(
+      `${results.length} ${results.length === 1 ? "result" : "results"} for "${query.trim()}"`,
+    );
+    for (const r of results.slice(0, 200)) {
+      const row = list.createDiv("tree-item-self is-clickable search-result-file-title");
+      row.createDiv({ cls: "tree-item-inner", text: r.name });
+      if (r.count)
+        row
+          .createDiv("tree-item-flair-outer")
+          .createSpan({ cls: "tree-item-flair", text: String(r.count) });
+      row.addEventListener("click", (e) => {
+        const file = app.vault.getFileByPath(r.path);
+        if (file) void app.workspace.openFile(file, { newLeaf: e.ctrlKey || e.metaKey });
+      });
+    }
+  });
+  return box;
 }

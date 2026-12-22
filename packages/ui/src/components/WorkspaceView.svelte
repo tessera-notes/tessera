@@ -2,7 +2,11 @@
   import type { TesseraApp } from "../app.svelte";
   import type { Leaf, View } from "../workspace.svelte";
   import { MarkdownView } from "../views/markdown-view";
+  import CommandPalette from "./CommandPalette.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
+  import QuickSwitcher from "./QuickSwitcher.svelte";
+  import RightSidebar from "./RightSidebar.svelte";
+  import SearchPane from "./SearchPane.svelte";
   import FileExplorer from "./FileExplorer.svelte";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
@@ -44,34 +48,19 @@
     return () => clearInterval(id);
   });
 
-  function onKey(e: KeyboardEvent) {
-    const mod = e.ctrlKey || e.metaKey;
-    if (!mod) return;
-    const key = e.key.toLowerCase();
-    if (key === "n" && !e.shiftKey) {
-      e.preventDefault();
-      void app.createNewNote();
-    } else if (key === "w") {
-      e.preventDefault();
-      const leaf = ws.activeLeaf;
-      if (leaf) void ws.closeLeaf(leaf);
-    } else if (key === "t") {
-      e.preventDefault();
-      ws.newTab();
-    } else if (key === "e") {
-      e.preventDefault();
-      ws.activeMarkdownView?.toggleMode();
-    } else if (key === ",") {
-      e.preventDefault();
-      app.settingsOpen = true;
-    } else if (key === "tab") {
-      e.preventDefault();
-      const i = ws.leaves.findIndex((l) => l.id === ws.activeId);
-      const n = ws.leaves.length;
-      const next = ws.leaves[(i + (e.shiftKey ? n - 1 : 1)) % n];
-      if (next) ws.setActive(next);
-    }
-  }
+  // Hotkeys run before the editor sees the key, so user bindings from hotkeys.json win.
+  $effect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (app.prompt || app.settingsOpen || app.confirmRequest) return;
+      if (e.isComposing || ["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+      if (app.commands.handleKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
 
   function tabMenu(e: MouseEvent, leaf: Leaf) {
     app.showMenu(e, [
@@ -87,7 +76,6 @@
   });
 </script>
 
-<svelte:window onkeydown={onKey} />
 
 <div class="app-container">
   <div class="horizontal-main-container">
@@ -97,6 +85,9 @@
           <div class="side-dock-actions">
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle file explorer" onclick={() => (ws.leftOpen = !ws.leftOpen)}><Icon name="panel-left" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle right sidebar" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
           </div>
           <div class="side-dock-settings">
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Open another vault" onclick={onSwitchVault}><Icon name="vault" /></button>
@@ -118,9 +109,17 @@
             </div>
           {/if}
           <div class="workspace-tabs mod-top">
+            <div class="workspace-tab-header-container sidebar-tab-header">
+              <button class="clickable-icon workspace-tab-header" class:is-active={ws.leftTab === "files"} aria-label="Files" onclick={() => (ws.leftTab = "files")}><Icon name="folder-closed" /></button>
+              <button class="clickable-icon workspace-tab-header" class:is-active={ws.leftTab === "search"} aria-label="Search" onclick={() => (ws.leftTab = "search")}><Icon name="search" /></button>
+            </div>
             <div class="workspace-tab-container">
               <div class="workspace-leaf">
-                <FileExplorer {app} onOpen={mobile ? () => (ws.leftOpen = false) : undefined} />
+                {#if ws.leftTab === "files"}
+                  <FileExplorer {app} onOpen={mobile ? () => (ws.leftOpen = false) : undefined} />
+                {:else}
+                  <SearchPane {app} bind:query={app.searchQuery} />
+                {/if}
               </div>
             </div>
           </div>
@@ -141,6 +140,7 @@
               {#if mdView}
                 <button class="clickable-icon" aria-label="Toggle reading view" onclick={() => mdView?.toggleMode()}><Icon name={mdView.mode === "preview" ? "pencil" : "book-open"} /></button>
               {/if}
+              <button class="clickable-icon" aria-label="Links and outline" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
               <button class="clickable-icon" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             </div>
           {:else}
@@ -181,6 +181,10 @@
           </div>
         </div>
       </div>
+      {#if ws.rightOpen}
+        {#if mobile}<div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.rightOpen = false)}></div>{/if}
+        <RightSidebar {app} onSearch={(q) => { app.openSearch(q); if (mobile) ws.rightOpen = false; }} />
+      {/if}
     </div>
   </div>
   {#if !mobile}
@@ -200,6 +204,7 @@
   {/if}
 </div>
 
+{#if app.prompt === "palette"}<CommandPalette {app} />{:else if app.prompt === "switcher"}<QuickSwitcher {app} />{/if}
 <Menu {app} />
 <ConfirmModal {app} />
 <SettingsModal {app} />

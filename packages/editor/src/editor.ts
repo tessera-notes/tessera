@@ -207,8 +207,6 @@ export class MarkdownEditor {
       linkAutocomplete(),
       attachmentHandling(),
       keymap.of([
-        { key: "Mod-b", run: toggleWrap("**") },
-        { key: "Mod-i", run: toggleWrap("*") },
         ...closeBracketsKeymap,
         ...defaultKeymap,
         ...searchKeymap,

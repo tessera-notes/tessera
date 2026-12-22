@@ -102,6 +102,7 @@ export class MarkdownView implements View {
   // ----- opening and saving -----
 
   async openFile(file: TFile, opts: OpenOptions = {}) {
+    if (this.file === file && !opts.subpath) return;
     if (this.file && this.file !== file) await this.flush();
     this.file = file;
     const text = await this.app.vault.read(file);
@@ -255,6 +256,17 @@ export class MarkdownView implements View {
     const next = text.slice(0, at) + (checked ? "x" : " ") + text.slice(at + 1);
     this.editor.applyExternal(next);
     this.onEdit();
+  }
+
+  /** Put the cursor at an offset and scroll there (switches to editing if needed). */
+  scrollToOffset(offset: number) {
+    if (this.mode === "preview") this.toggleMode();
+    const view = this.editor.view;
+    view.dispatch({
+      selection: { anchor: Math.min(offset, view.state.doc.length) },
+      scrollIntoView: true,
+    });
+    view.focus();
   }
 
   scrollToSubpath(subpath: string) {
@@ -426,6 +438,17 @@ export class MarkdownView implements View {
 
   focus() {
     if (this.mode === "source") this.editor.focus();
+  }
+
+  /** The CodeMirror view when the note is in editing mode, else null. */
+  sourceEditorView() {
+    return this.mode === "source" ? this.editor.view : null;
+  }
+
+  focusTitle() {
+    if (this.mode === "preview") this.toggleMode();
+    this.inlineTitleEl.focus();
+    document.getSelection()?.selectAllChildren(this.inlineTitleEl);
   }
 
   getEditorValue() {

@@ -1,0 +1,37 @@
+<script lang="ts">
+  import type { TesseraApp } from "../app.svelte";
+  import BacklinksPane from "./BacklinksPane.svelte";
+  import Icon from "./Icon.svelte";
+  import OutgoingPane from "./OutgoingPane.svelte";
+  import OutlinePane from "./OutlinePane.svelte";
+  import TagsPane from "./TagsPane.svelte";
+
+  let { app, onSearch }: { app: TesseraApp; onSearch: (q: string) => void } = $props();
+  const ws = app.workspace;
+  const tabs = [
+    { id: "backlinks", icon: "arrow-down-to-dot", label: "Backlinks" },
+    { id: "outgoing", icon: "arrow-up-from-dot", label: "Outgoing links" },
+    { id: "tags", icon: "tags", label: "Tags" },
+    { id: "outline", icon: "list", label: "Outline" },
+  ] as const;
+</script>
+
+<div class="workspace-split mod-horizontal mod-sidedock mod-right-split">
+  <div class="workspace-tabs mod-top">
+    <div class="workspace-tab-header-container sidebar-tab-header">
+      {#each tabs as t (t.id)}
+        <button class="clickable-icon workspace-tab-header" class:is-active={ws.rightTab === t.id} aria-label={t.label} onclick={() => (ws.rightTab = t.id)}>
+          <Icon name={t.icon} />
+        </button>
+      {/each}
+    </div>
+    <div class="workspace-tab-container">
+      <div class="workspace-leaf-content sidebar-pane" data-type={ws.rightTab}>
+        {#if ws.rightTab === "backlinks"}<BacklinksPane {app} />
+        {:else if ws.rightTab === "outgoing"}<OutgoingPane {app} />
+        {:else if ws.rightTab === "tags"}<TagsPane {app} {onSearch} />
+        {:else}<OutlinePane {app} />{/if}
+      </div>
+    </div>
+  </div>
+</div>
