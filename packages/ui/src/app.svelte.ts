@@ -26,6 +26,7 @@ import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
 import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
+import { SyncController } from "./sync/sync-controller.svelte";
 import { ThemeManager } from "./themes";
 import { VaultIndex } from "./vault-index";
 import { type SavedLayout, Workspace } from "./workspace.svelte";
@@ -94,6 +95,7 @@ export class TesseraApp {
   readonly themes: ThemeManager;
   /** Snapshots for file recovery (null where IndexedDB is unavailable). */
   readonly recovery: FileRecovery | null;
+  readonly sync: SyncController;
   recoveryOpen = $state<string | null | false>(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
@@ -149,6 +151,7 @@ export class TesseraApp {
         : null;
     this.workspace = new Workspace(this);
     this.commands = new CommandManager(platform.os === "mac");
+    this.sync = new SyncController(this);
   }
 
   static async open(platform: Platform, vaultPath: string): Promise<TesseraApp> {
@@ -188,10 +191,13 @@ export class TesseraApp {
         () => off?.(),
       );
     }
+    // Sync starts in the background; the vault is usable straight away.
+    if (typeof indexedDB !== "undefined") void app.sync.init();
     return app;
   }
 
   close() {
+    this.sync.dispose();
     void this.metadataCache.flush();
     this.recovery?.stop();
     for (const c of this.cleanups) c();

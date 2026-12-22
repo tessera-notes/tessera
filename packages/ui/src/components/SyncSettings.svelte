@@ -1,0 +1,147 @@
+<script lang="ts">
+  import type { DeviceInfo } from "@tessera-notes/sync";
+  import { untrack } from "svelte";
+  import type { TesseraApp } from "../app.svelte";
+  import type { RemoteVault } from "../sync/sync-controller.svelte";
+
+  let { app }: { app: TesseraApp } = $props();
+  const sync = $derived(app.sync);
+
+  let mode = $state<"login" | "signup">("login");
+  let server = $state(untrack(() => app.sync.serverUrl));
+  let email = $state("");
+  let password = $state("");
+  let setupCode = $state("");
+  let saved = $state(false);
+  let vaultName = $state(untrack(() => app.name));
+  let remote = $state.raw<RemoteVault[] | null>(null);
+  let devices = $state.raw<DeviceInfo[] | null>(null);
+
+  async function submit(e: Event) {
+    e.preventDefault();
+    if (mode === "signup") await sync.signUp(server, email, password, setupCode);
+    else await sync.logIn(server, email, password);
+    password = "";
+  }
+
+  const signedIn = $derived(sync.account !== null && sync.account.state === "active");
+  $effect(() => {
+    if (signedIn && !sync.connection && !sync.recoveryWords && remote === null) void sync.remoteVaults().then((r) => (remote = r));
+  });
+
+  async function loadDevices() {
+    devices = await sync.devices();
+  }
+
+  const statusText: Record<string, string> = {
+    idle: "Up to date",
+    syncing: "Syncing",
+    offline: "Offline: changes will sync when the server is reachable",
+    error: "Some files could not sync",
+    "signed-out": "Signed out",
+    off: "Not syncing",
+  };
+</script>
+
+<div class="sync-settings">
+  <div class="setting-item setting-item-heading"><div class="setting-item-name">Sync</div></div>
+  <p class="setting-item-description">
+    Notes are encrypted on this device before they leave it. The server cannot read your notes, file names or folder names.
+  </p>
+
+  {#if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+
+  {#if !signedIn}
+    {#if sync.account?.state === "signed-out"}
+      <p class="sync-note">This device was signed out (the password may have changed on another device). Log in again to keep syncing. Your files here are untouched.</p>
+    {/if}
+    <div class="sync-auth-mode" role="tablist">
+      <button class={{ "mod-cta": mode === "login" }} role="tab" aria-selected={mode === "login"} onclick={() => (mode = "login")}>Log in</button>
+      <button class={{ "mod-cta": mode === "signup" }} role="tab" aria-selected={mode === "signup"} onclick={() => (mode = "signup")}>Create account</button>
+    </div>
+    <form class="sync-form" onsubmit={submit}>
+      <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Server address</div>
+        <div class="setting-item-description">Your own server, for example https://sync.example.com</div></div>
+        <div class="setting-item-control"><input name="server" type="url" placeholder="https://" bind:value={server} required /></div></label>
+      <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Email</div></div>
+        <div class="setting-item-control"><input name="email" type="email" autocomplete="username" bind:value={email} required /></div></label>
+      <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Password</div>
+        {#if mode === "signup"}<div class="setting-item-description">This one password protects your encryption keys. Nobody can reset it for you; you get a recovery key instead.</div>{/if}</div>
+        <div class="setting-item-control"><input name="password" type="password" autocomplete={mode === "signup" ? "new-password" : "current-password"} bind:value={password} required /></div></label>
+      {#if mode === "signup"}
+        <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Setup code</div>
+          <div class="setting-item-description">Only for the first account on a new server: the code printed in the server's log.</div></div>
+          <div class="setting-item-control"><input name="setupCode" type="text" autocomplete="off" bind:value={setupCode} /></div></label>
+      {/if}
+      <div class="setting-item"><div class="setting-item-info"></div><div class="setting-item-control">
+        <button class="mod-cta sync-submit" type="submit" disabled={sync.busy}>{sync.busy ? "Working..." : mode === "signup" ? "Create account" : "Log in"}</button></div></div>
+    </form>
+  {:else if sync.recoveryWords}
+    <div class="sync-recovery">
+      <div class="setting-item-name">Your recovery key</div>
+      <p>Write these 24 words down and keep them somewhere safe. If you forget your password, they are the only way to get your notes back. Nobody else, not even the server's owner, can recover them for you.</p>
+      <ol class="sync-recovery-words">
+        {#each sync.recoveryWords as w}<li>{w}</li>{/each}
+      </ol>
+      <label class="sync-recovery-check"><input type="checkbox" name="recoverySaved" bind:checked={saved} /> I saved my recovery key</label>
+      <button class="mod-cta sync-continue" disabled={!saved} onclick={() => sync.confirmRecoverySaved()}>Continue</button>
+    </div>
+  {:else}
+    <div class="setting-item">
+      <div class="setting-item-info"><div class="setting-item-name">Signed in as {sync.account?.email}</div>
+        <div class="setting-item-description">{sync.serverUrl}</div></div>
+      <div class="setting-item-control"><button onclick={() => void sync.logOut()}>Log out</button></div>
+    </div>
+
+    {#if sync.connection}
+      <div class="sync-connected">
+        <div class="setting-item">
+          <div class="setting-item-info"><div class="setting-item-name">This folder syncs with "{sync.connection.vaultName}"</div>
+            <div class="setting-item-description">{statusText[sync.uiState]}{#if sync.status.pending > 0}: {sync.status.pending} waiting{/if}</div></div>
+          <div class="setting-item-control">
+            <button onclick={() => void sync.syncNow()}>Sync now</button>
+            <button onclick={() => void sync.disconnect()}>Stop syncing</button>
+          </div>
+        </div>
+      </div>
+    {:else}
+      <div class="sync-connect">
+        <div class="setting-item">
+          <div class="setting-item-info"><div class="setting-item-name">Create remote vault from this folder</div>
+            <div class="setting-item-description">Uploads every note and attachment here, encrypted.</div></div>
+          <div class="setting-item-control">
+            <input name="vaultName" type="text" bind:value={vaultName} aria-label="Remote vault name" />
+            <button class="mod-cta" disabled={sync.busy} onclick={() => void sync.connectNew(vaultName)}>Create remote vault</button>
+          </div>
+        </div>
+        <div class="setting-item setting-item-heading"><div class="setting-item-name">Or connect to an existing remote vault</div></div>
+        {#if remote === null}
+          <p class="setting-item-description">Loading your remote vaults...</p>
+        {:else if remote.length === 0}
+          <p class="setting-item-description">No remote vaults yet.</p>
+        {:else}
+          {#each remote as v (v.id)}
+            <div class="setting-item sync-remote-vault">
+              <div class="setting-item-info"><div class="setting-item-name">{v.name}</div>
+                <div class="setting-item-description">Files already in this folder are kept and merged, never overwritten.</div></div>
+              <div class="setting-item-control"><button disabled={sync.busy} onclick={() => void sync.connectExisting(v)}>Connect</button></div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    {/if}
+
+    <div class="setting-item setting-item-heading"><div class="setting-item-name">Devices</div></div>
+    {#if devices === null}
+      <button onclick={loadDevices}>Show devices</button>
+    {:else}
+      {#each devices as d (d.id)}
+        <div class="setting-item sync-device">
+          <div class="setting-item-info"><div class="setting-item-name">{d.name}{d.current ? " (this device)" : ""}</div>
+            <div class="setting-item-description">{d.platform}, last seen {new Date(d.lastSeen).toLocaleString()}</div></div>
+          {#if !d.current}<div class="setting-item-control"><button onclick={async () => { await sync.signOutDevice(d.id); await loadDevices(); }}>Sign out</button></div>{/if}
+        </div>
+      {/each}
+    {/if}
+  {/if}
+</div>

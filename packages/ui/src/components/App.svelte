@@ -56,6 +56,7 @@
       await app.workspace.flushAll();
       await app.saveLayout();
       await app.metadataCache.flush();
+      await app.sync.flush();
     });
   });
 

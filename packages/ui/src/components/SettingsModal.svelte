@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
   import Icon from "./Icon.svelte";
+  import SyncSettings from "./SyncSettings.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   let tab = $state<string>("editor");
@@ -23,7 +24,7 @@
     ["zk-prefixer", "Unique note creator", "Create notes named with a timestamp."],
   ];
 
-  const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["about", "About"]];
+  const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["sync", "Sync"], ["about", "About"]];
   const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
 
   let themeList = $state<string[]>([]);
@@ -242,6 +243,8 @@
             {@render pluginText("zk-prefixer.json", "format", "Unique prefix format", "YYYYMMDDHHmm", "")}
             {@render pluginText("zk-prefixer.json", "folder", "New file location", "", "")}
             {@render pluginText("zk-prefixer.json", "template", "Template file location", "", "")}
+          {:else if tab === "sync"}
+            <SyncSettings {app} />
           {:else if tab === "file-recovery"}
             {@render pluginText("file-recovery.json", "intervalMinutes", "Snapshot interval (minutes)", "5", "Minimum time between snapshots of the same note.", true)}
             {@render pluginText("file-recovery.json", "keepDays", "History length (days)", "7", "Snapshots older than this are deleted.", true)}

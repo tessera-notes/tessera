@@ -18,6 +18,8 @@
   import MobileToolbar from "./MobileToolbar.svelte";
   import Notices from "./Notices.svelte";
   import SettingsModal from "./SettingsModal.svelte";
+  import SyncPanel from "./SyncPanel.svelte";
+  import SyncStatus from "./SyncStatus.svelte";
 
   let { app, onSwitchVault }: { app: TesseraApp; onSwitchVault: () => void } = $props();
   const ws = app.workspace;
@@ -106,6 +108,7 @@
           {#if mobile}
             <div class="mobile-drawer-header">
               <div class="mobile-drawer-vault">{app.name}</div>
+              <SyncStatus {app} />
               <button class="clickable-icon" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
               <button class="clickable-icon" aria-label="Open another vault" onclick={onSwitchVault}><Icon name="vault" /></button>
             </div>
@@ -165,6 +168,7 @@
   </div>
   {#if !mobile}
     <div class="status-bar">
+      <SyncStatus {app} />
       {#if mdView}
         <div class="status-bar-item mod-clickable" role="button" tabindex="0" aria-label="Toggle Live Preview"
           onclick={() => void app.setAppSetting({ livePreview: !app.config.app().livePreview })}
@@ -186,4 +190,5 @@
 <Menu {app} />
 <ConfirmModal {app} />
 <SettingsModal {app} />
+<SyncPanel {app} />
 <Notices {app} />

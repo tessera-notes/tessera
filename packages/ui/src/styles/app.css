@@ -1436,3 +1436,102 @@ select.dropdown:focus {
   padding-top: var(--tessera-inset-top);
   padding-bottom: var(--tessera-inset-bottom);
 }
+
+/* ----- sync ----- */
+.sync-settings input[type="url"],
+.sync-settings input[type="email"],
+.sync-settings input[type="password"],
+.sync-settings input[type="text"] {
+  min-width: 220px;
+}
+.sync-auth-mode {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+.sync-error {
+  color: var(--text-error);
+  background: rgba(var(--color-red-rgb, 233, 49, 71), 0.1);
+  border-radius: var(--radius-s, 4px);
+  padding: 8px 12px;
+  margin: 8px 0;
+}
+.sync-note {
+  color: var(--text-muted);
+}
+.sync-recovery-words {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px 16px;
+  padding-left: 2em;
+  font-family: var(--font-monospace);
+  user-select: all;
+}
+.sync-recovery-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.sync-settings .setting-item-control {
+  gap: 8px;
+}
+.sync-status .sync-count {
+  margin-left: 4px;
+  font-size: var(--font-ui-smaller);
+}
+.sync-status[data-state="error"],
+.sync-status[data-state="signed-out"] {
+  color: var(--text-error);
+}
+.sync-status[data-state="offline"] {
+  color: var(--text-muted);
+}
+.sync-panel {
+  position: fixed;
+  right: 12px;
+  bottom: 36px;
+  width: 360px;
+  max-height: 60vh;
+  overflow: auto;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m, 8px);
+  box-shadow: var(--shadow-s, 0 4px 16px rgba(0, 0, 0, 0.3));
+  padding: 8px 12px;
+  z-index: 40;
+  font-size: var(--font-ui-small);
+}
+.is-mobile .sync-panel {
+  left: 8px;
+  right: 8px;
+  width: auto;
+  top: calc(var(--tessera-inset-top, 0px) + 48px);
+  bottom: auto;
+}
+.sync-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.sync-panel-header span {
+  flex: 1;
+}
+.sync-panel-section {
+  margin-top: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.sync-panel-row {
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+}
+.sync-activity-time,
+.sync-panel-note {
+  color: var(--text-faint);
+}
+.sync-error-row {
+  color: var(--text-error);
+}
