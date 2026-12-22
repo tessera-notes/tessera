@@ -26,3 +26,13 @@ test("conflicting edits report not clean", () => {
   const theirs = "The quick brown fox leaps over the lazy cat";
   expect(mergeText(base, ours, theirs).clean).toBe(false);
 });
+
+test("line diff", async () => {
+  const { diffLines } = await import("../src/index");
+  expect(diffLines("a\nb\nc\n", "a\nB\nc\n")).toEqual([
+    { op: 0, text: "a\n" },
+    { op: -1, text: "b\n" },
+    { op: 1, text: "B\n" },
+    { op: 0, text: "c\n" },
+  ]);
+});

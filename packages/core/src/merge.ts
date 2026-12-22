@@ -24,3 +24,18 @@ export function mergeText(base: string, ours: string, theirs: string): MergeResu
   const [text, applied] = dmp.patch_apply(patches, ours);
   return { text, clean: applied.every(Boolean) };
 }
+
+export interface DiffPart {
+  /** -1 removed (only in `a`), 1 added (only in `b`), 0 unchanged. */
+  op: -1 | 0 | 1;
+  text: string;
+}
+
+/** Line-by-line difference between two texts. */
+export function diffLines(a: string, b: string): DiffPart[] {
+  const dmp = new DiffMatchPatch();
+  const { chars1, chars2, lineArray } = dmp.diff_linesToChars_(a, b);
+  const diffs = dmp.diff_main(chars1, chars2, false);
+  dmp.diff_charsToLines_(diffs, lineArray);
+  return diffs.map(([op, text]) => ({ op: op as -1 | 0 | 1, text }));
+}

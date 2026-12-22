@@ -151,3 +151,21 @@ describe("bookmarks", () => {
     );
   });
 });
+
+describe("file recovery", () => {
+  test("restore the version from when the note was opened", async () => {
+    await launch();
+    await open("Props.md");
+    await win.click(".workspace-leaf.mod-active .cm-content");
+    await win.keyboard.press("Control+End");
+    await win.keyboard.type("oops");
+    await win.waitForTimeout(1500);
+    expect(await read("Props.md")).toContain("oops");
+    await command("open local history");
+    await win.waitForSelector(".mod-file-recovery .file-recovery-diff");
+    await win.click(".mod-file-recovery button:has-text('Restore')");
+    await win.click(".mod-confirmation button:has-text('Restore')");
+    await win.waitForTimeout(800);
+    expect(await read("Props.md")).toBe("---\ntags: [a]\ndone: false\n---\nBody stays.\n");
+  });
+});

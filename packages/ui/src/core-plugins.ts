@@ -168,6 +168,16 @@ export function registerCorePluginCommands(app: TesseraApp) {
   });
 
   c.add({
+    id: "file-recovery:open",
+    name: "File recovery: Open local history",
+    checkCallback: (ch) => {
+      if (!app.recovery || !app.corePluginEnabled("file-recovery")) return false;
+      if (!ch) app.recoveryOpen = ws.activeFile?.path ?? null;
+      return true;
+    },
+  });
+
+  c.add({
     id: "random-note",
     name: "Random note: Open random note",
     checkCallback: (ch) =>

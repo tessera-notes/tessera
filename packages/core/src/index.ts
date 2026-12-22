@@ -11,3 +11,4 @@ export * from "./dates";
 export * from "./notes";
 export * from "./frontmatter";
 export * from "./bookmarks";
+export * from "./file-recovery";

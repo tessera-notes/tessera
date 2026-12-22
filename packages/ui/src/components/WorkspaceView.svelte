@@ -6,6 +6,7 @@
   import BookmarksPane from "./BookmarksPane.svelte";
   import CommandPalette from "./CommandPalette.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
+  import FileRecoveryModal from "./FileRecoveryModal.svelte";
   import GenericSuggest from "./GenericSuggest.svelte";
   import QuickSwitcher from "./QuickSwitcher.svelte";
   import RightSidebar from "./RightSidebar.svelte";
@@ -56,7 +57,7 @@
   // Hotkeys run before the editor sees the key, so user bindings from hotkeys.json win.
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (app.prompt || app.suggest || app.settingsOpen || app.confirmRequest) return;
+      if (app.prompt || app.suggest || app.settingsOpen || app.confirmRequest || app.recoveryOpen !== false) return;
       if (e.isComposing || ["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
       if (app.commands.handleKey(e)) {
         e.preventDefault();
@@ -222,6 +223,7 @@
 
 {#if app.prompt === "palette"}<CommandPalette {app} />{:else if app.prompt === "switcher"}<QuickSwitcher {app} />{/if}
 {#if app.suggest}<GenericSuggest {app} req={app.suggest} />{/if}
+{#if app.recoveryOpen !== false}<FileRecoveryModal {app} initialPath={app.recoveryOpen} onClose={() => (app.recoveryOpen = false)} />{/if}
 <Menu {app} />
 <ConfirmModal {app} />
 <SettingsModal {app} />

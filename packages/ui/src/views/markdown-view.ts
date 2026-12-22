@@ -113,6 +113,8 @@ export class MarkdownView implements View {
     if (this.file && this.file !== file) await this.flush();
     this.file = file;
     const text = await this.app.vault.read(file);
+    // A first snapshot when a note is opened, so earlier content can always be restored.
+    void this.app.recovery?.snapshotContent(file.path, text).catch(() => {});
     this.base = text;
     this.dirty = false;
     this.editor.setValue(text);

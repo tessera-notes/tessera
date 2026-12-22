@@ -12,6 +12,8 @@ import {
 import { getLinkpath, parseLinktext } from "@tessera-notes/markdown";
 import {
   type BookmarkItem,
+  FileRecovery,
+  RECOVERY_DEFAULTS,
   type BookmarksData,
   isBookmarked,
   parseBookmarks,
@@ -19,6 +21,7 @@ import {
   renameInBookmarks,
 } from "@tessera-notes/core";
 import { IdbMetadataStore } from "./cache/idb-store";
+import { IdbSnapshotStore } from "./cache/idb-snapshots";
 import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
 import { registerCoreCommands } from "./core-commands";
@@ -80,6 +83,9 @@ export class TesseraApp {
   readonly workspace: Workspace;
   readonly commands: CommandManager;
   readonly index: VaultIndex;
+  /** Snapshots for file recovery (null where IndexedDB is unavailable). */
+  readonly recovery: FileRecovery | null;
+  recoveryOpen = $state<string | null | false>(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
   /** A generic pick-one prompt (templates, merge target...). */
@@ -125,6 +131,12 @@ export class TesseraApp {
         ),
     );
     this.index = new VaultIndex(this.vault, this.metadataCache);
+    this.recovery =
+      typeof indexedDB !== "undefined"
+        ? new FileRecovery(this.vault, new IdbSnapshotStore(vaultPath), () =>
+            this.pluginSettings("file-recovery.json", RECOVERY_DEFAULTS),
+          )
+        : null;
     this.workspace = new Workspace(this);
     this.commands = new CommandManager(platform.os === "mac");
   }
@@ -145,6 +157,7 @@ export class TesseraApp {
     app.vault.on("rename", bump);
     app.metadataCache.on("resolved", bump);
     app.config.on("changed", () => app.settingsVersion++);
+    if (app.recovery && app.corePluginEnabled("file-recovery")) app.recovery.start();
     app.vault.on("rename", (f, old) => {
       const { data, changed } = renameInBookmarks(app.bookmarks(), old, f.path);
       if (changed) void app.saveBookmarks(data);
@@ -165,6 +178,7 @@ export class TesseraApp {
 
   close() {
     void this.metadataCache.flush();
+    this.recovery?.stop();
     for (const c of this.cleanups) c();
     this.workspace.closeAll();
     this.vault.close();
@@ -351,6 +365,12 @@ export class TesseraApp {
         "Delete",
       );
       if (!ok) return;
+    }
+    // Keep a last snapshot of deleted notes.
+    if (file instanceof TFile && file.extension === "md" && this.recovery) {
+      await this.recovery
+        .snapshotContent(file.path, await this.vault.cachedRead(file), true)
+        .catch(() => {});
     }
     if (a.trashOption === "none") await this.vault.delete(file);
     else await this.vault.trash(file, a.trashOption === "system");
