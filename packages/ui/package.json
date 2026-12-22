@@ -13,6 +13,7 @@
     "@tessera-notes/core": "workspace:*",
     "@tessera-notes/editor": "workspace:*",
     "@tessera-notes/markdown": "workspace:*",
+    "@tessera-notes/sync": "workspace:*",
     "katex": "^0.19.1",
     "lucide": "^1.94.0",
     "mermaid": "^13.0.0",

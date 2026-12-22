@@ -1,6 +1,7 @@
 // What the UI needs from the shell it runs in (Electron on desktop, Capacitor on Android).
 
 import type { DataAdapter } from "@tessera-notes/core";
+import type { SecretStore } from "@tessera-notes/sync";
 
 export interface RecentVault {
   path: string;
@@ -37,6 +38,11 @@ export interface Platform {
   onBeforeClose?(save: () => Promise<void>): void;
   /** Text or links shared into the app from elsewhere (Android share sheet). */
   onShare?(cb: (s: { text: string; subject?: string }) => void): void;
+  /** Secrets protected by the system keystore (sync keys). Undefined when the
+   * device has no keystore: sync then asks for the password at each start. */
+  secrets?: SecretStore;
+  /** Device name shown in the sync devices list. */
+  deviceName?: string;
   /** Called when the app comes back to the foreground (mobile). Returns an unsubscribe function. */
   onResume?(cb: () => void): () => void;
 }

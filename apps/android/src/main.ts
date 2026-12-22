@@ -31,6 +31,12 @@ void CapApp.addListener("resume", () => resumeCallbacks.forEach((cb) => cb()));
 
 startTessera(document.getElementById("app")!, {
   isMobile: true,
+  secrets: {
+    get: async (name) => (await TesseraStorage.secretGet({ name })).value ?? null,
+    set: (name, value) => TesseraStorage.secretSet({ name, value }),
+    delete: (name) => TesseraStorage.secretDelete({ name }),
+  },
+  deviceName: "Android phone",
   os: "android",
   async pickVaultFolder() {
     if (!(await ensureAccess())) return null;

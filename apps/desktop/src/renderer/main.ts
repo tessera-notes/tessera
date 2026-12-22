@@ -1,6 +1,6 @@
 // Desktop renderer: connects the Tessera UI to the local disk and the Electron main process.
 
-import type { RecentVault } from "@tessera-notes/ui";
+import type { RecentVault, SecretStore } from "@tessera-notes/ui";
 import { startTessera } from "@tessera-notes/ui";
 import { NodeFsAdapter } from "./node-adapter";
 import { electron, env, nodeRequire } from "./node";
@@ -15,37 +15,56 @@ async function recentFile() {
   return path.join(userData, "vaults.json");
 }
 
-startTessera(document.getElementById("app")!, {
-  isMobile: false,
-  os: "linux",
-  pickVaultFolder: () => ipcRenderer.invoke("vault:pick") as Promise<string | null>,
-  createAdapter: (vaultPath) =>
-    new NodeFsAdapter(vaultPath, {
-      trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,
-    }),
-  resourceUrl: (vaultPath, filePath) => {
-    const full = path.join(vaultPath, filePath);
-    return `tessera-file://local${full.split(path.sep).map(encodeURIComponent).join("/")}`;
-  },
-  openExternal: (url) => void ipcRenderer.invoke("shell:open-external", url),
-  showInFolder: (vaultPath, filePath) =>
-    void ipcRenderer.invoke("shell:show-item", path.join(vaultPath, filePath)),
-  loadRecentVaults: async () => {
-    try {
-      return JSON.parse(await fsp.readFile(await recentFile(), "utf8")) as RecentVault[];
-    } catch {
-      return [];
-    }
-  },
-  saveRecentVaults: async (list) => {
-    await fsp.writeFile(await recentFile(), JSON.stringify(list, null, 2));
-  },
-  initialVault: () => env("TESSERA_OPEN_VAULT") ?? null,
-  exportPdf: (opts) => ipcRenderer.invoke("print:pdf", opts) as Promise<string | null>,
-  print: () => ipcRenderer.invoke("print:print") as Promise<boolean>,
-  onBeforeClose: (save) => {
-    ipcRenderer.on("app:before-close", () => {
-      void save().finally(() => ipcRenderer.send("app:ready-to-close"));
-    });
-  },
-});
+const os = nodeRequire<typeof import("node:os")>("node:os");
+
+const secrets: SecretStore = {
+  get: (name) => ipcRenderer.invoke("secret:get", name) as Promise<string | null>,
+  set: (name, value) => ipcRenderer.invoke("secret:set", name, value) as Promise<void>,
+  delete: (name) => ipcRenderer.invoke("secret:delete", name) as Promise<void>,
+};
+
+async function main() {
+  const hasKeystore = (await ipcRenderer.invoke("secret:available")) as boolean;
+  start(hasKeystore ? secrets : undefined);
+}
+
+function start(secretStore: SecretStore | undefined) {
+  startTessera(document.getElementById("app")!, {
+    isMobile: false,
+    ...(secretStore ? { secrets: secretStore } : {}),
+    deviceName: os.hostname() || "Linux desktop",
+    os: "linux",
+    pickVaultFolder: () => ipcRenderer.invoke("vault:pick") as Promise<string | null>,
+    createAdapter: (vaultPath) =>
+      new NodeFsAdapter(vaultPath, {
+        trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,
+      }),
+    resourceUrl: (vaultPath, filePath) => {
+      const full = path.join(vaultPath, filePath);
+      return `tessera-file://local${full.split(path.sep).map(encodeURIComponent).join("/")}`;
+    },
+    openExternal: (url) => void ipcRenderer.invoke("shell:open-external", url),
+    showInFolder: (vaultPath, filePath) =>
+      void ipcRenderer.invoke("shell:show-item", path.join(vaultPath, filePath)),
+    loadRecentVaults: async () => {
+      try {
+        return JSON.parse(await fsp.readFile(await recentFile(), "utf8")) as RecentVault[];
+      } catch {
+        return [];
+      }
+    },
+    saveRecentVaults: async (list) => {
+      await fsp.writeFile(await recentFile(), JSON.stringify(list, null, 2));
+    },
+    initialVault: () => env("TESSERA_OPEN_VAULT") ?? null,
+    exportPdf: (opts) => ipcRenderer.invoke("print:pdf", opts) as Promise<string | null>,
+    print: () => ipcRenderer.invoke("print:print") as Promise<boolean>,
+    onBeforeClose: (save) => {
+      ipcRenderer.on("app:before-close", () => {
+        void save().finally(() => ipcRenderer.send("app:ready-to-close"));
+      });
+    },
+  });
+}
+
+void main();

@@ -19,6 +19,10 @@ export interface TesseraStoragePlugin {
   addListener(event: "shareReceived", cb: (s: SharedText) => void): Promise<PluginListenerHandle>;
   /** Absolute path of the shared Documents folder. */
   documentsPath(): Promise<{ path: string }>;
+  /** Secrets encrypted with a key held by the Android Keystore. */
+  secretGet(opts: { name: string }): Promise<{ value: string | null }>;
+  secretSet(opts: { name: string; value: string }): Promise<void>;
+  secretDelete(opts: { name: string }): Promise<void>;
 }
 
 export const TesseraStorage = registerPlugin<TesseraStoragePlugin>("TesseraStorage");

@@ -5,6 +5,17 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.Settings;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -109,5 +120,91 @@ public class TesseraStoragePlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("path", docs.getAbsolutePath());
         call.resolve(ret);
+    }
+
+    // ----- secrets: sync keys encrypted with an AES-GCM key that never leaves
+    // the Android Keystore; the ciphertext lives in private SharedPreferences.
+
+    private static final String SECRET_KEY_ALIAS = "tessera-secrets";
+    private static final String SECRET_PREFS = "tessera-secrets";
+
+    private SecretKey secretKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(SECRET_KEY_ALIAS)) {
+            return ((KeyStore.SecretKeyEntry) ks.getEntry(SECRET_KEY_ALIAS, null)).getSecretKey();
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder(SECRET_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build());
+        return kg.generateKey();
+    }
+
+    private SharedPreferences secretPrefs() {
+        return getContext().getSharedPreferences(SECRET_PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static boolean validSecretName(String name) {
+        return name != null && name.matches("[a-z0-9-]{1,64}");
+    }
+
+    @PluginMethod
+    public void secretSet(PluginCall call) {
+        String name = call.getString("name");
+        String value = call.getString("value");
+        if (!validSecretName(name) || value == null) {
+            call.reject("Bad secret");
+            return;
+        }
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, secretKey());
+            byte[] ct = c.doFinal(value.getBytes(StandardCharsets.UTF_8));
+            String stored = Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+            if (!secretPrefs().edit().putString(name, stored).commit()) throw new Exception("could not write");
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not store secret: " + e.getMessage(), e);
+        }
+    }
+
+    @PluginMethod
+    public void secretGet(PluginCall call) {
+        String name = call.getString("name");
+        if (!validSecretName(name)) {
+            call.reject("Bad secret name");
+            return;
+        }
+        JSObject ret = new JSObject();
+        String stored = secretPrefs().getString(name, null);
+        if (stored == null) {
+            ret.put("value", null);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            String[] parts = stored.split(":", 2);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, secretKey(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+            ret.put("value", new String(c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            // Key lost (for example after a restore to another phone): treat as signed out.
+            ret.put("value", null);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void secretDelete(PluginCall call) {
+        String name = call.getString("name");
+        if (!validSecretName(name)) {
+            call.reject("Bad secret name");
+            return;
+        }
+        secretPrefs().edit().remove(name).commit();
+        call.resolve();
     }
 }

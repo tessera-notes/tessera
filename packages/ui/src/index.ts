@@ -12,3 +12,4 @@ export function startTessera(target: HTMLElement, platform: Platform) {
   installDomHelpers();
   return mount(App, { target, props: { platform } });
 }
+export type { SecretStore } from "@tessera-notes/sync";

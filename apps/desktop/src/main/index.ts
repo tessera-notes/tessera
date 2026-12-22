@@ -1,7 +1,7 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from "electron";
-import { writeFile } from "node:fs/promises";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -13,6 +13,9 @@ protocol.registerSchemesAsPrivileged([
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
   },
 ]);
+
+// Tests (and two instances on one machine) can keep app data apart.
+if (process.env["TESSERA_USER_DATA"]) app.setPath("userData", process.env["TESSERA_USER_DATA"]);
 
 const isDev = !app.isPackaged && !!process.env["ELECTRON_RENDERER_URL"];
 
@@ -84,7 +87,48 @@ function createWindow(): BrowserWindow {
   return win;
 }
 
+// ----- secrets: sync keys protected by the system keystore (sync design 8.0) -----
+
+/** True only with a real keystore; Linux's "basic_text" fallback uses a fixed
+ * key, so it counts as unavailable and the app asks for the password instead. */
+function secretsAvailable(): boolean {
+  if (!safeStorage.isEncryptionAvailable()) return false;
+  if (process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text") return false;
+  return true;
+}
+
+function secretPath(name: unknown): string {
+  if (typeof name !== "string" || !/^[a-z0-9-]{1,64}$/.test(name)) throw new Error("Bad secret name");
+  return join(app.getPath("userData"), "secrets", name);
+}
+
+function setupSecrets() {
+  ipcMain.handle("secret:available", () => secretsAvailable());
+  ipcMain.handle("secret:get", async (_e, name: unknown) => {
+    const file = secretPath(name);
+    if (!secretsAvailable()) return null;
+    try {
+      return safeStorage.decryptString(await readFile(file));
+    } catch {
+      return null;
+    }
+  });
+  ipcMain.handle("secret:set", async (_e, name: unknown, value: unknown) => {
+    const file = secretPath(name);
+    if (typeof value !== "string") throw new Error("Bad secret value");
+    if (!secretsAvailable()) throw new Error("No system keystore");
+    await mkdir(join(app.getPath("userData"), "secrets"), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp`;
+    await writeFile(tmp, safeStorage.encryptString(value), { mode: 0o600 });
+    await rename(tmp, file);
+  });
+  ipcMain.handle("secret:delete", async (_e, name: unknown) => {
+    await rm(secretPath(name), { force: true });
+  });
+}
+
 function setupIpc() {
+  setupSecrets();
   ipcMain.handle("vault:pick", async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const res = await dialog.showOpenDialog(win!, {
