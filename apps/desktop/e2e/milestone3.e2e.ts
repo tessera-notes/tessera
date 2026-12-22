@@ -205,3 +205,54 @@ describe("themes and snippets", () => {
     });
   });
 });
+
+describe("split panes", () => {
+  test("split right shows the same note, and the layout comes back after restart", async () => {
+    await write("Other.md", "other");
+    await launch();
+    await open("Props.md");
+    await command("split right");
+    await win.waitForFunction(
+      () =>
+        document.querySelectorAll(".mod-root .workspace-split-child .workspace-tabs").length === 2,
+    );
+    await open("Other.md");
+    const titles = () =>
+      win.$$eval(
+        ".mod-root .workspace-tab-header.is-active .workspace-tab-header-inner-title",
+        (els) => els.map((e) => e.textContent),
+      );
+    expect(await titles()).toEqual(["Props", "Other"]);
+    await app.close();
+    const saved = JSON.parse(await read(".obsidian/tessera-workspace.json"));
+    expect(saved.main.children).toHaveLength(2);
+    expect(await exists(".obsidian/workspace.json")).toBe(false);
+    await launch();
+    await win.waitForFunction(
+      () =>
+        document.querySelectorAll(".mod-root .workspace-split-child .workspace-tabs").length === 2,
+    );
+    expect(await titles()).toEqual(["Props", "Other"]);
+  });
+
+  test("linked tabs follow each other", async () => {
+    await write("Other.md", "other");
+    await write("Third.md", "third");
+    await launch();
+    await open("Props.md");
+    await command("split right");
+    await win.waitForTimeout(300);
+    const headers = win.locator(".mod-root .workspace-tab-header");
+    await headers.nth(1).click({ button: "right" });
+    await win.click(".menu-item:has-text('Link with')");
+    await headers.nth(0).click();
+    await open("Third.md");
+    await win.waitForFunction(() =>
+      [
+        ...document.querySelectorAll(
+          ".mod-root .workspace-tab-header.is-active .workspace-tab-header-inner-title",
+        ),
+      ].every((e) => e.textContent === "Third"),
+    );
+  });
+});

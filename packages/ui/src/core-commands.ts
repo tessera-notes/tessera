@@ -76,11 +76,39 @@ export function registerCoreCommands(app: TesseraApp) {
     callback: () => void ws.newTab(),
   });
   const cycle = (dir: 1 | -1) => () => {
-    const i = ws.leaves.findIndex((l) => l.id === ws.activeId);
-    const n = ws.leaves.length;
-    const next = ws.leaves[(i + dir + n) % n];
+    const leaves = ws.activeGroup.leaves;
+    const i = leaves.findIndex((l) => l.id === ws.activeId);
+    const n = leaves.length;
+    const next = leaves[(i + dir + n) % n];
     if (next) ws.setActive(next);
   };
+  const splitCmd = (direction: "vertical" | "horizontal") => (checking: boolean) => {
+    if (app.platform.isMobile) return false;
+    if (!checking) void ws.split(direction);
+    return true;
+  };
+  c.add({
+    id: "workspace:split-vertical",
+    name: "Split right",
+    checkCallback: splitCmd("vertical"),
+  });
+  c.add({
+    id: "workspace:split-horizontal",
+    name: "Split down",
+    checkCallback: splitCmd("horizontal"),
+  });
+  c.add({
+    id: "workspace:close-others",
+    name: "Close all other tabs",
+    checkCallback: (checking) => {
+      const leaf = ws.activeLeaf;
+      if (!leaf) return false;
+      if (!checking)
+        for (const l of [...ws.activeGroup.leaves])
+          if (l !== leaf && !l.pinned) void ws.closeLeaf(l);
+      return true;
+    },
+  });
   c.add({
     id: "workspace:next-tab",
     name: "Go to next tab",

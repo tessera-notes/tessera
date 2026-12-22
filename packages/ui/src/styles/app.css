@@ -1274,3 +1274,73 @@ select.dropdown:focus {
   grid-template-columns: 1fr;
   grid-template-rows: auto auto 1fr;
 }
+
+/* ---------- split panes ---------- */
+
+.workspace-split.mod-root > .workspace-split {
+  flex: 1;
+  min-height: 0;
+}
+.workspace-split.mod-vertical:not(.mod-root):not(.mod-sidedock) {
+  display: flex;
+  flex-direction: row;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.workspace-split.mod-horizontal:not(.mod-sidedock) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+.workspace-split-child {
+  flex-basis: 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-split-child > .workspace-tabs {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--background-primary);
+}
+.workspace-split-child .workspace-tab-container,
+.workspace-split-child .workspace-leaf {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-leaf-resize-handle {
+  flex: none;
+  background: var(--divider-color);
+  z-index: 1;
+}
+.mod-vertical > .workspace-leaf-resize-handle {
+  width: 1px;
+  cursor: col-resize;
+  box-shadow: 0 0 0 3px transparent;
+}
+.mod-horizontal > .workspace-leaf-resize-handle {
+  height: 1px;
+  cursor: row-resize;
+}
+.workspace-leaf-resize-handle:hover {
+  background: var(--interactive-accent);
+  box-shadow: 0 0 0 2px var(--interactive-accent);
+}
+.workspace-tabs:not(.mod-active) .workspace-tab-header.is-active {
+  color: var(--tab-text-color-focused);
+}
+.mod-root .workspace-tabs .workspace-tab-container,
+.mod-root .workspace-tabs .workspace-leaf {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}

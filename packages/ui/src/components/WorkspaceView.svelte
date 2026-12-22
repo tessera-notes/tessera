@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
   import { installHoverPreview } from "../hover-preview";
-  import type { Leaf, View } from "../workspace.svelte";
   import { MarkdownView } from "../views/markdown-view";
   import BookmarksPane from "./BookmarksPane.svelte";
   import CommandPalette from "./CommandPalette.svelte";
@@ -11,6 +10,8 @@
   import QuickSwitcher from "./QuickSwitcher.svelte";
   import RightSidebar from "./RightSidebar.svelte";
   import SearchPane from "./SearchPane.svelte";
+  import SplitView from "./SplitView.svelte";
+  import TabGroupView from "./TabGroupView.svelte";
   import FileExplorer from "./FileExplorer.svelte";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
@@ -21,20 +22,6 @@
   const ws = app.workspace;
   const mobile = app.platform.isMobile;
   if (mobile) ws.leftOpen = false;
-
-  function mount(node: HTMLElement, view: View) {
-    let current = view.containerEl;
-    node.append(current);
-    return {
-      update(v: View) {
-        if (v.containerEl !== current) {
-          current.remove();
-          current = v.containerEl;
-          node.append(current);
-        }
-      },
-    };
-  }
 
   const counts = $derived.by(() => {
     void ws.version;
@@ -54,6 +41,16 @@
 
   $effect(() => installHoverPreview(app, document.body));
 
+  // Save the layout whenever it changes.
+  $effect(() => {
+    void ws.version;
+    void ws.leftOpen;
+    void ws.leftTab;
+    void ws.rightOpen;
+    void ws.rightTab;
+    app.scheduleLayoutSave();
+  });
+
   // Hotkeys run before the editor sees the key, so user bindings from hotkeys.json win.
   $effect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -67,14 +64,6 @@
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   });
-
-  function tabMenu(e: MouseEvent, leaf: Leaf) {
-    app.showMenu(e, [
-      { title: "Close", icon: "x", action: () => void ws.closeLeaf(leaf) },
-      { title: "Close others", icon: "x-circle", action: () => { for (const l of [...ws.leaves]) if (l !== leaf && !l.pinned) void ws.closeLeaf(l); } },
-      { title: leaf.pinned ? "Unpin" : "Pin", icon: "pin", action: () => (leaf.pinned = !leaf.pinned) },
-    ]);
-  }
 
   const mdView = $derived.by(() => {
     void ws.version;
@@ -149,8 +138,8 @@
       {/if}
 
       <div class="workspace-split mod-vertical mod-root">
-        <div class="workspace-tabs mod-top mod-top-left-space mod-active">
-          {#if mobile}
+        {#if mobile}
+          <div class="workspace-tabs mod-top mod-active">
             <div class="view-header mobile-top-bar">
               <button class="clickable-icon" aria-label="Open sidebar" onclick={() => (ws.leftOpen = true)}><Icon name="menu" /></button>
               <div class="view-header-title">{ws.activeLeaf?.title ?? ""}</div>
@@ -160,43 +149,11 @@
               <button class="clickable-icon" aria-label="Links and outline" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
               <button class="clickable-icon" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             </div>
-          {:else}
-            <div class="workspace-tab-header-container">
-              <div class="workspace-tab-header-container-inner" role="tablist">
-                {#each ws.leaves as leaf (leaf.id)}
-                  <div
-                    class="workspace-tab-header tappable"
-                    class:is-active={leaf.id === ws.activeId}
-                    class:mod-active={leaf.id === ws.activeId}
-                    role="tab"
-                    tabindex="0"
-                    aria-selected={leaf.id === ws.activeId}
-                    aria-label={leaf.title}
-                    onclick={() => ws.setActive(leaf)}
-                    onauxclick={(e) => e.button === 1 && void ws.closeLeaf(leaf)}
-                    onkeydown={(e) => e.key === "Enter" && ws.setActive(leaf)}
-                    oncontextmenu={(e) => tabMenu(e, leaf)}
-                  >
-                    <div class="workspace-tab-header-inner">
-                      <div class="workspace-tab-header-inner-title">{leaf.title}</div>
-                      {#if leaf.pinned}
-                        <div class="workspace-tab-header-status-container"><Icon name="pin" size={14} /></div>
-                      {:else}
-                        <button class="workspace-tab-header-inner-close-button clickable-icon" aria-label="Close" onclick={(e) => { e.stopPropagation(); void ws.closeLeaf(leaf); }}><Icon name="x" size={14} /></button>
-                      {/if}
-                    </div>
-                  </div>
-                {/each}
-                <button class="workspace-tab-header-new-tab clickable-icon" aria-label="New tab" onclick={() => ws.newTab()}><Icon name="plus" /></button>
-              </div>
-            </div>
-          {/if}
-          <div class="workspace-tab-container">
-            {#each ws.leaves as leaf (leaf.id)}
-              <div class="workspace-leaf" class:mod-active={leaf.id === ws.activeId} style:display={leaf.id === ws.activeId ? "" : "none"} use:mount={leaf.view}></div>
-            {/each}
+            <TabGroupView {app} group={ws.activeGroup} mobile />
           </div>
-        </div>
+        {:else}
+          <SplitView {app} node={ws.root} />
+        {/if}
       </div>
       {#if ws.rightOpen}
         {#if mobile}<div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.rightOpen = false)}></div>{/if}

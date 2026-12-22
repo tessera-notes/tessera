@@ -28,7 +28,7 @@ import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
 import { ThemeManager } from "./themes";
 import { VaultIndex } from "./vault-index";
-import { Workspace } from "./workspace.svelte";
+import { type SavedLayout, Workspace } from "./workspace.svelte";
 
 export interface Notice {
   id: number;
@@ -61,6 +61,9 @@ export interface SuggestRequest {
   emptyText?: string;
 }
 
+/** Tessera's own layout file. Obsidian's workspace.json is never written (design 8.1). */
+export const LAYOUT_FILE = "tessera-workspace.json";
+
 /** Config files Tessera reads from the vault's .obsidian folder. */
 export const CONFIG_FILES = [
   "app.json",
@@ -74,6 +77,7 @@ export const CONFIG_FILES = [
   "types.json",
   "file-recovery.json",
   "page-preview.json",
+  LAYOUT_FILE,
 ];
 
 export class TesseraApp {
@@ -161,6 +165,7 @@ export class TesseraApp {
     app.metadataCache.on("resolved", bump);
     app.config.on("changed", () => app.settingsVersion++);
     if (app.recovery && app.corePluginEnabled("file-recovery")) app.recovery.start();
+    await app.restoreLayout();
     await app.themes.apply();
     app.themes.watch();
     app.config.on("changed", (file) => file === "appearance.json" && void app.themes.apply());
@@ -287,6 +292,38 @@ export class TesseraApp {
       if (typeof v === typeof defaults[k]) (out as Record<string, unknown>)[k] = v;
     }
     return out;
+  }
+
+  // ----- layout -----
+
+  private layoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async restoreLayout() {
+    if (this.platform.isMobile) return;
+    const raw = this.config.getRaw(LAYOUT_FILE) as unknown as SavedLayout;
+    if (!raw || Array.isArray(raw) || !raw.main) return;
+    try {
+      await this.workspace.restore(raw);
+    } catch {
+      // A broken layout file must never stop the vault from opening.
+    }
+  }
+
+  /** Save the layout soon (debounced). */
+  scheduleLayoutSave() {
+    if (this.platform.isMobile) return;
+    if (this.layoutTimer) clearTimeout(this.layoutTimer);
+    this.layoutTimer = setTimeout(() => void this.saveLayout(), 1000);
+  }
+
+  async saveLayout() {
+    if (this.platform.isMobile) return;
+    if (this.layoutTimer) clearTimeout(this.layoutTimer);
+    this.layoutTimer = null;
+    const data = this.workspace.serialize();
+    const current = JSON.stringify(this.config.getRaw(LAYOUT_FILE));
+    if (current === JSON.stringify(data)) return;
+    await this.config.writeRaw(LAYOUT_FILE, data as never).catch(() => {});
   }
 
   // ----- bookmarks -----
