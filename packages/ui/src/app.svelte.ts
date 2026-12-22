@@ -26,6 +26,7 @@ import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
 import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
+import { ThemeManager } from "./themes";
 import { VaultIndex } from "./vault-index";
 import { Workspace } from "./workspace.svelte";
 
@@ -83,6 +84,7 @@ export class TesseraApp {
   readonly workspace: Workspace;
   readonly commands: CommandManager;
   readonly index: VaultIndex;
+  readonly themes: ThemeManager;
   /** Snapshots for file recovery (null where IndexedDB is unavailable). */
   readonly recovery: FileRecovery | null;
   recoveryOpen = $state<string | null | false>(false);
@@ -131,6 +133,7 @@ export class TesseraApp {
         ),
     );
     this.index = new VaultIndex(this.vault, this.metadataCache);
+    this.themes = new ThemeManager(this);
     this.recovery =
       typeof indexedDB !== "undefined"
         ? new FileRecovery(this.vault, new IdbSnapshotStore(vaultPath), () =>
@@ -158,6 +161,10 @@ export class TesseraApp {
     app.metadataCache.on("resolved", bump);
     app.config.on("changed", () => app.settingsVersion++);
     if (app.recovery && app.corePluginEnabled("file-recovery")) app.recovery.start();
+    await app.themes.apply();
+    app.themes.watch();
+    app.config.on("changed", (file) => file === "appearance.json" && void app.themes.apply());
+    app.cleanups.push(() => app.themes.dispose());
     app.vault.on("rename", (f, old) => {
       const { data, changed } = renameInBookmarks(app.bookmarks(), old, f.path);
       if (changed) void app.saveBookmarks(data);
@@ -225,6 +232,7 @@ export class TesseraApp {
   async setAppearanceSetting(changes: Record<string, string | number | boolean | string[]>) {
     await this.config.set("appearance.json", changes);
     this.settingsVersion++;
+    await this.themes.apply();
   }
 
   /** Open the search pane with a query. */

@@ -55,12 +55,22 @@
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
-    b.style.setProperty("--font-text-size", `${ap?.baseFontSize ?? 16}px`);
-    if (ap?.accentColor) b.style.setProperty("--tessera-accent-override", ap.accentColor);
-    else b.style.removeProperty("--tessera-accent-override");
+    // Appearance values go in a stylesheet placed before themes and snippets, so those can
+    // override them (inline styles would win over everything).
+    let el = document.getElementById("tessera-appearance") as HTMLStyleElement | null;
+    if (!el) {
+      el = document.createElement("style");
+      el.id = "tessera-appearance";
+      const first = document.head.querySelector('[id^="tessera-community-theme"], [id^="tessera-snippet-"]');
+      document.head.insertBefore(el, first);
+    }
+    const rules = [`--font-text-size: ${ap?.baseFontSize ?? 16}px;`];
+    if (ap?.accentColor) rules.push(`--tessera-accent-override: ${ap.accentColor};`);
+    if (ap?.textFontFamily) rules.push(`--font-text-override: ${ap.textFontFamily};`);
+    if (ap?.interfaceFontFamily) rules.push(`--font-interface-override: ${ap.interfaceFontFamily};`);
+    if (ap?.monospaceFontFamily) rules.push(`--font-monospace-override: ${ap.monospaceFontFamily};`);
+    el.textContent = `body { ${rules.join(" ")} }`;
     b.classList.toggle("has-accent-override", !!ap?.accentColor);
-    if (ap?.textFontFamily) b.style.setProperty("--font-text-override", ap.textFontFamily);
-    if (ap?.monospaceFontFamily) b.style.setProperty("--font-monospace-override", ap.monospaceFontFamily);
   });
 </script>
 

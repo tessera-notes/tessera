@@ -26,6 +26,17 @@
   const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["about", "About"]];
   const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
 
+  let themeList = $state<string[]>([]);
+  let snippetList = $state<string[]>([]);
+  async function refreshLists() {
+    themeList = await app.themes.listThemes();
+    snippetList = await app.themes.listSnippets();
+    await app.themes.apply();
+  }
+  $effect(() => {
+    if (app.settingsOpen && tab === "appearance") void refreshLists();
+  });
+
   const plugin = (file: string) => {
     void app.settingsVersion;
     const raw = app.config.getRaw(file);
@@ -173,6 +184,38 @@
                 {#if ap.accentColor}<button onclick={() => void app.setAppearanceSetting({ accentColor: "" })}>Reset</button>{/if}
               </div>
             </div>
+            <div class="setting-item setting-item-heading"><div class="setting-item-name">Themes</div></div>
+            <div class="setting-item">
+              <div class="setting-item-info"><div class="setting-item-name">Theme</div><div class="setting-item-description">Themes installed in {app.vault.configDir}/themes. Obsidian community themes work here.</div></div>
+              <div class="setting-item-control">
+                <select class="dropdown" value={ap.cssTheme} onchange={(e) => void app.setAppearanceSetting({ cssTheme: e.currentTarget.value })}>
+                  <option value="">Default</option>
+                  {#each themeList as t (t)}<option value={t}>{t}</option>{/each}
+                </select>
+              </div>
+            </div>
+            <div class="setting-item setting-item-heading">
+              <div class="setting-item-info"><div class="setting-item-name">CSS snippets</div><div class="setting-item-description">.css files in {app.vault.configDir}/snippets.</div></div>
+              <div class="setting-item-control">
+                <button class="clickable-icon" aria-label="Reload snippets" onclick={refreshLists}><Icon name="refresh-cw" /></button>
+                {#if app.platform.showInFolder}<button class="clickable-icon" aria-label="Open snippets folder" onclick={() => app.platform.showInFolder!(app.vaultPath, `${app.vault.configDir}/snippets/`)}><Icon name="folder-open" /></button>{/if}
+              </div>
+            </div>
+            {#each snippetList as sn (sn)}
+              {@const on = ap.enabledCssSnippets.includes(sn)}
+              <div class="setting-item mod-toggle">
+                <div class="setting-item-info"><div class="setting-item-name">{sn}</div></div>
+                <div class="setting-item-control">
+                  <div class="checkbox-container" class:is-enabled={on} role="switch" aria-checked={on} aria-label={sn} tabindex="0"
+                    onclick={() => void app.setAppearanceSetting({ enabledCssSnippets: on ? ap.enabledCssSnippets.filter((x) => x !== sn) : [...ap.enabledCssSnippets, sn] })}
+                    onkeydown={() => {}}>
+                    <input type="checkbox" tabindex="-1" checked={on} />
+                  </div>
+                </div>
+              </div>
+            {:else}
+              <div class="setting-item-description">No snippets found.</div>
+            {/each}
           {:else if tab === "core"}
             {#each CORE_PLUGINS as [id, name, desc] (id)}
               {@const on = app.corePluginEnabled(id)}

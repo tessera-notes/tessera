@@ -169,3 +169,39 @@ describe("file recovery", () => {
     expect(await read("Props.md")).toBe("---\ntags: [a]\ndone: false\n---\nBody stays.\n");
   });
 });
+
+describe("themes and snippets", () => {
+  test("theme from appearance.json applies, snippet toggles live", async () => {
+    await write(
+      ".obsidian/themes/Testy/theme.css",
+      ".theme-dark, .theme-light { --background-primary: rgb(1, 2, 3); }",
+    );
+    await write(".obsidian/themes/Testy/manifest.json", '{"name":"Testy","version":"1.0.0"}');
+    await write(".obsidian/snippets/big.css", "body { --font-text-size: 21px; }");
+    await write(".obsidian/appearance.json", JSON.stringify({ cssTheme: "Testy" }));
+    await launch();
+    const bg = () =>
+      win.evaluate(() =>
+        getComputedStyle(document.body).getPropertyValue("--background-primary").trim(),
+      );
+    await win.waitForFunction(
+      () =>
+        getComputedStyle(document.body).getPropertyValue("--background-primary").trim() ===
+        "rgb(1, 2, 3)",
+    );
+    expect(await bg()).toBe("rgb(1, 2, 3)");
+    await win.keyboard.press("Control+,");
+    await win.click(".vertical-tab-nav-item:has-text('Appearance')");
+    await win.click('.checkbox-container[aria-label="big"]');
+    await win.waitForTimeout(300);
+    expect(
+      await win.evaluate(() =>
+        getComputedStyle(document.body).getPropertyValue("--font-text-size").trim(),
+      ),
+    ).toBe("21px");
+    expect(JSON.parse(await read(".obsidian/appearance.json"))).toEqual({
+      cssTheme: "Testy",
+      enabledCssSnippets: ["big"],
+    });
+  });
+});
