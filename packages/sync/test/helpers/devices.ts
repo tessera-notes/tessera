@@ -62,7 +62,8 @@ export async function joinRemote(d: Device, vaultId: string, options = ALL_ON): 
   });
 }
 
-/** Every file in the adapter (hidden ones too), path to text. */
+/** Every file in the adapter (hidden ones too, except the per-device
+ * .trash folder), path to text. */
 export async function snapshot(adapter: MemoryAdapter): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   const walk = async (dir: string) => {
@@ -71,7 +72,7 @@ export async function snapshot(adapter: MemoryAdapter): Promise<Record<string, s
       const bytes = new Uint8Array(await adapter.readBinary(f));
       out[f] = Buffer.from(bytes).toString("latin1");
     }
-    for (const sub of l.folders) await walk(sub);
+    for (const sub of l.folders) if (sub !== ".trash") await walk(sub);
   };
   await walk("/");
   return out;

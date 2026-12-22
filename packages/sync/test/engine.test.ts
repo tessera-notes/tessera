@@ -223,6 +223,137 @@ describe("SyncEngine", () => {
     }
   });
 
+  it("keeps a byte order mark and does not re-upload the file", async () => {
+    const { a, b, vaultId } = await pair();
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69, 0x0a]);
+    await a.vault.writeFromSync("bom.md", bom.buffer);
+    await syncAll(a, b);
+    expect(new Uint8Array(await b.adapter.readBinary("bom.md"))).toEqual(bom);
+    const log = await a.account.api.changes(vaultId, 0);
+    const forBom = log.changes.filter((c) => c.contentSize > 0 && c.contentSize < 100);
+    expect(forBom).toHaveLength(1);
+  });
+
+  it("a file and a folder with the same name do not stop sync", async () => {
+    const { a, b } = await pair();
+    await a.vault.create("Ideas/one.md", "in a folder");
+    await b.vault.create("Ideas", "a file without extension");
+    await b.engine!.syncNow();
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    await b.vault.create("later.md", "still syncing");
+    await syncAll(b, a);
+    expect(await a.adapter.read("later.md")).toBe("still syncing");
+    expect(await b.adapter.read("Ideas/one.md")).toBe("in a folder");
+    const sa = await snapshot(a.adapter);
+    expect(sa).toEqual(await snapshot(b.adapter));
+    expect(Object.values(sa)).toContain("a file without extension");
+  });
+
+  it("an empty vault folder does not delete everything", async () => {
+    const { a, b, vaultId } = await pair({ "a.md": "one", "b.md": "two", "c.md": "three" });
+    await b.engine!.syncNow();
+    for (const f of [...b.vault.getFiles()]) await b.adapter.remove(f.path);
+    await b.vault.rescan();
+    await b.engine!.syncNow();
+    expect(b.engine!.status.state).toBe("error");
+    expect(b.engine!.status.errors.map((e) => e.message).join(" ")).toMatch(/empty/i);
+    const log = await a.account.api.changes(vaultId, 0);
+    expect(log.changes.some((c) => c.deleted)).toBe(false);
+  });
+
+  it("a remote delete moves the local file to the trash", async () => {
+    const { a, b } = await pair({ "a.md": "keep a copy" });
+    await b.engine!.syncNow();
+    await a.vault.delete(a.vault.getFileByPath("a.md")!);
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    expect(await b.adapter.exists("a.md")).toBe(false);
+    expect(await b.adapter.read(".trash/a.md")).toBe("keep a copy");
+  });
+
+  it("a restart does not re-read unchanged files", async () => {
+    const { b, vaultId } = await pair({ "a.md": "one", "c/d.md": "two" });
+    await b.engine!.syncNow();
+    await b.engine!.stop();
+    let reads = 0;
+    const orig = b.adapter.readBinary.bind(b.adapter);
+    b.adapter.readBinary = async (p: string) => {
+      reads++;
+      return orig(p);
+    };
+    const again = new SyncEngine({
+      vault: b.vault, api: b.account.api, account: b.account, keys: await loadVaultKeys(b.account.api, b.account, vaultId),
+      state: b.state, deviceName: b.name, options: ALL_ON, ...fast,
+    });
+    b.engine = again;
+    await again.start();
+    await again.syncNow();
+    expect(reads).toBe(0);
+  });
+
+  it("switching a category back on does not delete its files", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "pic.png": "image bytes", "n.md": "note" });
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    const noImages = { ...ALL_ON, categories: { ...ALL_ON.categories, images: false } };
+    await joinRemote(b, vaultId, noImages);
+    await b.engine!.syncNow();
+    expect(await b.adapter.exists("pic.png")).toBe(false);
+    await b.engine!.stop();
+    const again = new SyncEngine({
+      vault: b.vault, api: b.account.api, account: b.account, keys: await loadVaultKeys(b.account.api, b.account, vaultId),
+      state: b.state, deviceName: b.name, options: ALL_ON, ...fast,
+    });
+    b.engine = again;
+    await again.start();
+    await again.syncNow();
+    const log = await a.account.api.changes(vaultId, 0);
+    expect(log.changes.some((c) => c.deleted)).toBe(false);
+    await a.engine!.syncNow();
+    expect(await a.adapter.read("pic.png")).toBe("image bytes");
+  });
+
+  it("starts while the server is unreachable and syncs once it is back", async () => {
+    const own = await startServer();
+    try {
+      await SyncAccount.signUp(new SyncApi(own.url), "admin@example.com", "admin pw", own.setupCode, { name: "x", platform: "test" });
+      const user = await newUser(own);
+      const a = await device(own, user, "Laptop", { "a.md": "x" });
+      engines.push(a);
+      const vaultId = await createRemote(a);
+      await a.engine!.stop();
+      await own.stop();
+      const offline = new SyncEngine({
+        vault: a.vault, api: a.account.api, account: a.account, vaultId,
+        state: a.state, deviceName: a.name, options: ALL_ON, debounceMs: 20, pollMs: 300,
+      });
+      a.engine = offline;
+      await offline.start();
+      expect(offline.status.state).toBe("offline");
+      await a.vault.create("made offline.md", "later");
+      await own.restart();
+      const end = Date.now() + 8000;
+      while (Date.now() < end && (offline.status.state !== "idle" || offline.status.pending > 0)) await new Promise((r) => setTimeout(r, 100));
+      const log = await a.account.api.changes(vaultId, 0);
+      expect(log.changes.length).toBeGreaterThanOrEqual(2);
+      expect(offline.status.state).toBe("idle");
+    } finally {
+      await own.stop();
+    }
+  });
+
+  it("a stopped engine ignores vault events and leaves the state alone", async () => {
+    const { a, vaultId } = await pair({ "a.md": "x" });
+    const before = JSON.stringify(await a.state.load(vaultId));
+    await a.engine!.stop();
+    await a.vault.rename(a.vault.getFileByPath("a.md")!, "b.md");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(JSON.stringify(await a.state.load(vaultId))).toBe(before);
+  });
+
   it("oversized file is reported and skipped", async () => {
     const small = await startServer({ maxFileMB: 1 });
     try {

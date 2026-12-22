@@ -10,6 +10,8 @@ export interface SyncedFile {
   base?: string;
   deleted?: boolean;
   mtime?: number;
+  /** Known on the server but never written here (its category is off). */
+  absent?: boolean;
 }
 
 export interface PendingChange {
@@ -25,6 +27,10 @@ export interface VaultSyncState {
   cursor: number;
   files: Record<string, SyncedFile>;
   pending: PendingChange[];
+  /** Changes that could not be applied yet, retried every cycle. */
+  failed?: number[];
+  /** Content hashes of local files by path, with the mtime and size seen. */
+  hashes?: Record<string, { mtime: number; size: number; sha: string }>;
 }
 
 export interface SyncState {

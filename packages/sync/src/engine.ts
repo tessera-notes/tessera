@@ -50,7 +50,11 @@ export interface EngineOptions {
   vault: Vault;
   api: SyncApi;
   account: SyncAccount;
-  keys: VaultKeys;
+  /** Verified keys; when absent they are loaded (and retried) by the engine,
+   * so it can start while the server is unreachable. */
+  keys?: VaultKeys;
+  /** Needed when `keys` is not given. */
+  vaultId?: string;
   state: SyncState;
   deviceName: string;
   options: SyncOptions;
@@ -80,15 +84,21 @@ interface Op {
   local?: LocalEntry;
 }
 
-const td = new TextDecoder("utf-8", { fatal: true });
+const td = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const te = new TextEncoder();
 
+/** The bytes as text, only when writing that text back gives the exact same
+ * bytes (so a byte order mark or odd encoding is never altered). */
 function asText(bytes: Uint8Array): string | null {
+  let text: string;
   try {
-    return td.decode(bytes);
+    text = td.decode(bytes);
   } catch {
     return null;
   }
+  const back = te.encode(text);
+  if (back.length !== bytes.length || back.some((b, i) => b !== bytes[i])) return null;
+  return text;
 }
 
 function isNetwork(e: unknown): boolean {
@@ -104,7 +114,9 @@ export class SyncEngine {
   private readonly vault: Vault;
   private readonly api: SyncApi;
   private readonly account: SyncAccount;
-  private keys: VaultKeys;
+  private keys: VaultKeys | null;
+  readonly vaultId: string;
+  private maxFileBytes: number | null = null;
   private readonly store: SyncState;
   private readonly deviceName: string;
   private readonly options: SyncOptions;
@@ -119,6 +131,7 @@ export class SyncEngine {
   private refs: EventRef[] = [];
   private lastEdit = new Map<string, number>();
   private hashCache = new Map<string, { mtime: number; size: number; sha: string }>();
+  private hashesDirty = false;
   private oversized = new Map<string, string>();
   private fileErrors = new Map<string, string>();
   private applying = false;
@@ -135,7 +148,10 @@ export class SyncEngine {
     this.vault = opts.vault;
     this.api = opts.api;
     this.account = opts.account;
-    this.keys = opts.keys;
+    this.keys = opts.keys ?? null;
+    const vaultId = opts.keys?.vaultId ?? opts.vaultId;
+    if (!vaultId) throw new Error("SyncEngine needs keys or a vault id");
+    this.vaultId = vaultId;
     this.store = opts.state;
     this.deviceName = opts.deviceName;
     this.options = opts.options;
@@ -143,10 +159,6 @@ export class SyncEngine {
     this.debounceMs = opts.debounceMs ?? 2000;
     this.pollMs = opts.pollMs ?? 60_000;
     this.configDir = opts.vault.configDir;
-  }
-
-  get vaultId(): string {
-    return this.keys.vaultId;
   }
 
   on(event: EngineEvent, cb: (...args: unknown[]) => void): () => void {
@@ -190,6 +202,8 @@ export class SyncEngine {
       files: {},
       pending: [],
     };
+    // Hashes from the last session, so a restart does not re-read every file.
+    for (const [path, h] of Object.entries(this.st.hashes ?? {})) this.hashCache.set(path, h);
     const v = this.vault;
     this.refs.push(
       v.on("create", (f) => this.onLocalEvent(f.path)),
@@ -302,6 +316,10 @@ export class SyncEngine {
     return shouldSync(path, kind, this.options, this.configDir);
   }
 
+  private get k(): VaultKeys {
+    return this.keys!;
+  }
+
   // ----- the cycle -----
 
   private async cycle(flush: boolean): Promise<void> {
@@ -313,6 +331,12 @@ export class SyncEngine {
     let ok = false;
     this.setStatus({ state: "syncing" });
     try {
+      this.keys ??= await loadVaultKeys(this.api, this.account, this.vaultId);
+      if (this.maxFileBytes === null) {
+        const h = await this.api.health();
+        this.maxFileBytes = h.maxFileMB ? h.maxFileMB * 1024 * 1024 : Number.POSITIVE_INFINITY;
+      }
+      await this.retryFailed();
       await this.pull();
       for (let round = 0; round < 6; round++) {
         const { stale, deferred, committed } = await this.push(flush);
@@ -338,6 +362,10 @@ export class SyncEngine {
       }
     } finally {
       this.running = false;
+      if (this.hashesDirty) {
+        this.st.hashes = Object.fromEntries(this.hashCache);
+        this.hashesDirty = false;
+      }
       await this.store.save(this.st);
       // Only after a successful cycle: a failing one (offline) retries on
       // the poll timer, never in a tight loop.
@@ -352,12 +380,43 @@ export class SyncEngine {
       const res = await this.api.changes(this.vaultId, this.st.cursor, 500);
       const staleFolders = new Set<string>();
       for (const ch of res.changes) {
-        await this.applyRemote(ch, staleFolders);
+        await this.applySafely(ch, staleFolders);
         this.st.cursor = ch.seq;
       }
       await this.removeEmptyFolders(staleFolders);
       await this.store.save(this.st);
       if (res.changes.length === 0 || this.st.cursor >= res.headSeq) return;
+    }
+  }
+
+  /** Apply one change; a failure other than the network or the session is
+   * recorded and retried later instead of stopping all sync. */
+  private async applySafely(ch: RemoteChange, staleFolders: Set<string>): Promise<boolean> {
+    try {
+      await this.applyRemote(ch, staleFolders);
+      this.st.failed = (this.st.failed ?? []).filter((x) => x !== ch.seq);
+      this.fileErrors.delete(`change ${ch.seq}`);
+      return true;
+    } catch (e) {
+      if (e instanceof SyncApiError) throw e;
+      this.applying = false;
+      if (!(this.st.failed ?? []).includes(ch.seq)) this.st.failed = [...(this.st.failed ?? []), ch.seq];
+      this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
+
+  private async retryFailed(): Promise<void> {
+    for (const seq of [...(this.st.failed ?? [])]) {
+      const res = await this.api.changes(this.vaultId, seq - 1, 1);
+      const ch = res.changes[0];
+      if (!ch || ch.seq !== seq) {
+        this.st.failed = (this.st.failed ?? []).filter((x) => x !== seq);
+        continue;
+      }
+      const stale = new Set<string>();
+      await this.applySafely(ch, stale);
+      await this.removeEmptyFolders(stale);
     }
   }
 
@@ -370,7 +429,7 @@ export class SyncEngine {
   /** Check a change's signature, author role, epoch and hashes (design
    * 6.3a). Returns its decrypted meta and content, or null if rejected. */
   private async verifyChange(ch: RemoteChange): Promise<{ meta: FileMeta; content: Uint8Array | null } | null> {
-    if (!this.keys.membersAt.has(ch.membershipVersion) || !this.keys.epochs.has(ch.epoch)) {
+    if (!this.k.membersAt.has(ch.membershipVersion) || !this.k.epochs.has(ch.epoch)) {
       try {
         this.keys = await loadVaultKeys(this.api, this.account, this.vaultId);
       } catch (e) {
@@ -379,11 +438,11 @@ export class SyncEngine {
         return null;
       }
     }
-    const members = this.keys.membersAt.get(ch.membershipVersion);
+    const members = this.k.membersAt.get(ch.membershipVersion);
     const author = members?.get(ch.userId);
     if (!author) return this.reject(ch, "author is not a member"), null;
     if (author.role !== "owner" && author.role !== "editor") return this.reject(ch, "author cannot write"), null;
-    const key = this.keys.epochs.get(ch.epoch);
+    const key = this.k.epochs.get(ch.epoch);
     if (!key) return this.reject(ch, "unknown key epoch"), null;
     if (ch.version !== ch.baseVersion + 1) return this.reject(ch, "bad version"), null;
     const metaCt = fromB64u(ch.meta);
@@ -433,7 +492,7 @@ export class SyncEngine {
     try {
       if (!this.syncable(meta.path, meta.kind) && !(prev && this.syncable(prev.path, prev.kind))) {
         // A category switched off on this device: track it, never touch it.
-        this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: meta.sha256 ?? "", kind: meta.kind, deleted: ch.deleted };
+        this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: meta.sha256 ?? "", kind: meta.kind, deleted: ch.deleted, absent: true };
         return;
       }
       if (ch.deleted) await this.applyDelete(ch, meta, prev, staleFolders);
@@ -471,6 +530,14 @@ export class SyncEngine {
   private async applyFolder(ch: RemoteChange, meta: FileMeta, prev: SyncedFile | undefined, staleFolders: Set<string>) {
     const renamedHere = prev && !prev.deleted && this.pendingPathOf(ch.fileId) !== undefined;
     const out = renamedHere ? this.localPathOf(ch.fileId) : meta.path;
+    const here = await this.readLocal(out);
+    if (here && here.kind === "file") {
+      // A file of the same name is here: it moves aside, as on the other device.
+      const aside = numberedPath(out, (p) => this.pathTaken(p));
+      const owner = this.trackedAt(out);
+      await this.moveLocal(out, aside);
+      if (owner) this.setPendingPath(owner, aside);
+    }
     if (prev && !prev.deleted && prev.path !== out) staleFolders.add(this.localPathOf(ch.fileId));
     await this.ensureLocalFolder(out);
     this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: "", kind: "folder" };
@@ -504,7 +571,12 @@ export class SyncEngine {
           this.setPendingPath(occupant, aside);
         }
       }
-      const local = out === meta.path && !occupant ? await this.readLocal(out) : null;
+      let local = out === meta.path && !occupant ? await this.readLocal(out) : null;
+      if (local && local.kind === "folder") {
+        // A folder of the same name is here: the file moves aside.
+        out = numberedPath(meta.path, (p) => this.pathTaken(p));
+        local = null;
+      }
       if (local && local.kind === "file") {
         if (local.sha !== remoteSha) await this.resolveBoth(out, local, "", content, remoteText, meta);
       } else {
@@ -616,6 +688,7 @@ export class SyncEngine {
     const bytes = new Uint8Array(await this.vault.adapter.readBinary(path));
     const sha = b64u(sha256(bytes));
     this.hashCache.set(path, { mtime, size: bytes.length, sha });
+    this.hashesDirty = true;
     return sha;
   }
 
@@ -657,9 +730,11 @@ export class SyncEngine {
     this.hashCache.delete(from);
   }
 
+  /** Remote deletions move files to the trash (system trash, or the vault's
+   * .trash folder), never removing them outright. */
   private async deleteLocal(path: string) {
     const f = this.vault.getAbstractFileByPath(path);
-    if (f instanceof TFile) await this.vault.delete(f);
+    if (f instanceof TFile) await this.vault.trash(f, true);
     else if (await this.vault.adapter.exists(path)) await this.vault.adapter.remove(path);
     this.hashCache.delete(path);
   }
@@ -672,8 +747,8 @@ export class SyncEngine {
       if (f instanceof TFolder) {
         if (this.syncable(f.path, "folder")) out.set(f.path, { path: f.path, kind: "folder", sha: "", mtime: 0, size: 0 });
       } else if (f instanceof TFile && this.syncable(f.path, "file")) {
-        const entry = await this.readLocal(f.path);
-        if (entry) out.set(f.path, entry);
+        const { mtime, size } = f.stat;
+        out.set(f.path, { path: f.path, kind: "file", sha: await this.hashOf(f.path, mtime, size), mtime, size });
       }
     }
     const walk = async (dir: string) => {
@@ -704,6 +779,11 @@ export class SyncEngine {
       if (!this.syncable(e.path, e.kind)) continue;
       const lp = this.localPathOf(id);
       const l = local.get(lp);
+      if (e.absent) {
+        // Never downloaded (its category was off): not a local deletion.
+        if (!l) continue;
+        delete e.absent;
+      }
       if (e.deleted) {
         if (l && l.kind === e.kind && !claimed.has(lp) && this.trackedAt(lp) === undefined) {
           claimed.add(lp);
@@ -749,6 +829,16 @@ export class SyncEngine {
   private async push(flush: boolean): Promise<{ stale: boolean; deferred: boolean; committed: boolean }> {
     const local = await this.scanLocal();
     let ops = this.reconcile(local);
+    // A vault folder that is suddenly empty (an unmounted drive, a broken
+    // folder) must not delete everything on every device.
+    const liveFiles = Object.values(this.st.files).filter((e) => !e.deleted && !e.absent && e.kind === "file" && this.syncable(e.path, "file")).length;
+    const localFiles = [...local.values()].filter((l) => l.kind === "file").length;
+    if (localFiles === 0 && liveFiles >= 3) {
+      ops = ops.filter((op) => !op.deleted);
+      this.fileErrors.set("", "The vault folder looks empty, so deletions were not uploaded. If you really emptied it, delete the files in smaller steps.");
+    } else {
+      this.fileErrors.delete("");
+    }
     let deferred = false;
     if (!flush) {
       const now = this.now();
@@ -760,9 +850,9 @@ export class SyncEngine {
       });
     }
     ops = ops.filter((op) => !(op.local && this.oversized.get(op.path) === op.local.sha));
-    for (const path of [...this.fileErrors.keys()]) {
-      if (!this.oversized.has(path)) this.fileErrors.delete(path);
-      else if (!local.has(path) || local.get(path)!.sha !== this.oversized.get(path)) {
+    // An oversized file that changed or went away gets another try.
+    for (const [path, sha] of [...this.oversized]) {
+      if (!local.has(path) || local.get(path)!.sha !== sha) {
         this.oversized.delete(path);
         this.fileErrors.delete(path);
       }
@@ -770,8 +860,8 @@ export class SyncEngine {
     this.setStatus({ pending: ops.length });
     if (ops.length === 0) return { stale: false, deferred, committed: false };
 
-    const epoch = this.keys.currentEpoch;
-    const key = this.keys.epochs.get(epoch)!;
+    const epoch = this.k.currentEpoch;
+    const key = this.k.epochs.get(epoch)!;
     let stale = false;
     let committed = false;
     const batch: { op: Op; change: ChangeInput; entry: SyncedFile }[] = [];
@@ -782,6 +872,7 @@ export class SyncEngine {
         const { op, entry } = batch[i]!;
         if (r.ok) {
           committed = true;
+          this.fileErrors.delete(op.path);
           this.st.files[op.fileId] = { ...entry, version: r.version! };
           if (this.pendingPathOf(op.fileId) === op.path || op.deleted) this.clearPending(op.fileId);
           this.lastEdit.delete(op.path);
@@ -809,6 +900,11 @@ export class SyncEngine {
       } else if (op.kind === "folder") {
         meta = { path: op.path, kind: "folder", size: 0, mtime: op.local!.mtime, sha256: null, blobId: null };
       } else {
+        if (op.local && this.maxFileBytes !== null && op.local.size > this.maxFileBytes) {
+          this.oversized.set(op.path, op.local.sha);
+          this.fileErrors.set(op.path, "This file is larger than the server allows");
+          continue;
+        }
         const bytes = new Uint8Array(await this.vault.adapter.readBinary(op.path));
         const sha = b64u(sha256(bytes));
         blobId = randomId();
@@ -841,7 +937,7 @@ export class SyncEngine {
         metaHash: b64u(sha256(metaCt)),
         contentHash,
         userId: this.account.userId,
-        membershipVersion: this.keys.membershipVersion,
+        membershipVersion: this.k.membershipVersion,
       };
       const entry: SyncedFile = {
         path: op.path,
@@ -862,7 +958,7 @@ export class SyncEngine {
           deleted: op.deleted,
           meta: b64u(metaCt),
           contentBlobId: blobId,
-          membershipVersion: this.keys.membershipVersion,
+          membershipVersion: this.k.membershipVersion,
           signature: b64u(sign(CHANGE_DOMAIN, record, this.account.keys.signPrivate)),
         },
       });

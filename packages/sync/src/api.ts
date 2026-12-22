@@ -80,6 +80,10 @@ export class SyncApi {
     await this.request(method, path, body);
   }
 
+  health(): Promise<{ ok: boolean; version: string; maxFileMB?: number }> {
+    return this.json("GET", "/health");
+  }
+
   prelogin(email: string): Promise<{ kdfSalt: string; kdf: KdfParams }> {
     return this.json("POST", "/auth/prelogin", { email });
   }
