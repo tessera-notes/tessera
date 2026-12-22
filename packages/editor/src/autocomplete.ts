@@ -110,9 +110,44 @@ export function propertySource(ctx: CompletionContext): CompletionResult | null 
   return { from: ctx.pos - q.length, options: values.map((v, i) => ({ label: v, boost: -i })) };
 }
 
+/** "/" commands, at the start of a line or after a space, outside code. */
+export function slashSource(ctx: CompletionContext): CompletionResult | null {
+  const line = ctx.state.doc.lineAt(ctx.pos);
+  const before = line.text.slice(0, ctx.pos - line.from);
+  const m = /(?:^|\s)\/([^\s/]*)$/.exec(before);
+  if (!m) return null;
+  for (
+    let n: ReturnType<ReturnType<typeof syntaxTree>["resolveInner"]> | null = syntaxTree(
+      ctx.state,
+    ).resolveInner(ctx.pos, -1);
+    n;
+    n = n.parent
+  ) {
+    if (/Code|Frontmatter|Math|URL|Link/.test(n.name)) return null;
+  }
+  const query = m[1]!;
+  const host = ctx.state.facet(editorHost);
+  const cmds = host.slashCommands(query);
+  if (!cmds.length) return null;
+  const from = ctx.pos - query.length - 1;
+  return {
+    from,
+    filter: false,
+    options: cmds.map((c, i) => ({
+      label: c.name,
+      detail: c.hotkey,
+      boost: -i,
+      apply: (view, _c, f, t) => {
+        view.dispatch({ changes: { from: f, to: t, insert: "" } });
+        queueMicrotask(() => host.runCommand(c.id));
+      },
+    })),
+  };
+}
+
 export function linkAutocomplete(): Extension {
   return autocompletion({
-    override: [linkSource, tagSource, propertySource],
+    override: [linkSource, tagSource, propertySource, slashSource],
     activateOnTyping: true,
     icons: false,
   });

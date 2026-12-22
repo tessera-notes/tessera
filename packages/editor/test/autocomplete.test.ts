@@ -43,3 +43,25 @@ test("property names and values in frontmatter only", () => {
   expect(labels(propertySource(ctx("---\ntags:\n  - f|\n---\n")))).toEqual(["food", "fun"]);
   expect(labels(propertySource(ctx("sta|\n")))).toBeNull();
 });
+
+test("slash commands", async () => {
+  const { slashSource } = await import("../src/autocomplete");
+  const h = {
+    ...host,
+    slashCommands: (q: string) =>
+      [{ id: "x", name: "Insert template" }].filter((c) => c.name.toLowerCase().includes(q)),
+  };
+  const mk = (doc: string) => {
+    const pos = doc.indexOf("|");
+    const state = EditorState.create({
+      doc: doc.replace("|", ""),
+      extensions: [obsidianMarkdown(), editorHost.of(h)],
+    });
+    ensureSyntaxTree(state, state.doc.length, 1000);
+    return new CompletionContext(state, pos, false);
+  };
+  expect(labels(slashSource(mk("/temp|")))).toEqual(["Insert template"]);
+  expect(labels(slashSource(mk("text /temp|")))).toEqual(["Insert template"]);
+  expect(labels(slashSource(mk("a/temp|")))).toBeNull();
+  expect(labels(slashSource(mk("`/temp|`")))).toBeNull();
+});

@@ -59,6 +59,9 @@ export interface SuggestRequest {
   placeholder: string;
   items: { key: string; title: string; note?: string; run: () => void }[];
   emptyText?: string;
+  /** Offer to create something named after the typed text (shown last). */
+  onCreate?: (query: string) => void;
+  createLabel?: string;
 }
 
 /** Tessera's own layout file. Obsidian's workspace.json is never written (design 8.1). */

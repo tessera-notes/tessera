@@ -175,6 +175,65 @@ export class FileManager {
     return `${m[1]}${m[2]}${url}${m[4]}${m[5]}`;
   }
 
+  /**
+   * Point every link to `from` at `to` instead (used when merging notes). Subpaths, aliases
+   * and link style are kept.
+   */
+  async redirectLinks(from: TFile, to: TFile): Promise<number> {
+    let count = 0;
+    for (const source of this.vault.getMarkdownFiles()) {
+      if (source === from) continue;
+      const cache = this.metadataCache.getFileCache(source);
+      if (!cache) continue;
+      const refs = [...(cache.links ?? []), ...(cache.embeds ?? [])].filter((r) => {
+        const lp = getLinkpath(r.link);
+        return lp !== "" && this.metadataCache.getFirstLinkpathDest(lp, source.path) === from;
+      });
+      if (!refs.length) continue;
+      await this.vault.process(source, (text) => {
+        for (const ref of [...refs].sort(
+          (a, b) => b.position.start.offset - a.position.start.offset,
+        )) {
+          const { start, end } = ref.position;
+          if (text.slice(start.offset, end.offset) !== ref.original) continue;
+          const { subpath } = parseLinktext(ref.link);
+          let replacement: string;
+          if (ref.original.startsWith("[[") || ref.original.startsWith("![[")) {
+            const embed = ref.original.startsWith("!");
+            const inner = ref.original.slice(embed ? 3 : 2, -2);
+            const pipe = inner.search(/\\?\|/);
+            const tail = pipe >= 0 ? inner.slice(pipe) : "";
+            const target = this.metadataCache.fileToLinktext(
+              to,
+              source.path,
+              true,
+              this.settings().newLinkFormat,
+            );
+            replacement = `${embed ? "!" : ""}[[${target}${subpath}${tail}]]`;
+          } else {
+            const m = /^(!?\[[\s\S]*?\]\()(<?)[^)>]*?(>?)((?:\s+"[^"]*")?\))$/.exec(ref.original);
+            if (!m) continue;
+            const target = this.metadataCache.fileToLinktext(
+              to,
+              source.path,
+              false,
+              this.settings().newLinkFormat,
+            );
+            const url =
+              m[2] === "<"
+                ? target + subpath
+                : encodeMarkdownLinkPath(target) + subpath.replace(/ /g, "%20");
+            replacement = `${m[1]}${m[2]}${url}${m[3]}${m[4]}`;
+          }
+          text = text.slice(0, start.offset) + replacement + text.slice(end.offset);
+          count++;
+        }
+        return text;
+      });
+    }
+    return count;
+  }
+
   /** Link text for inserting a link to `file` into `sourcePath`, honouring settings. */
   generateMarkdownLink(file: TFile, sourcePath: string, subpath = "", alias = ""): string {
     const s = this.settings();

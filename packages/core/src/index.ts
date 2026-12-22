@@ -12,3 +12,4 @@ export * from "./notes";
 export * from "./frontmatter";
 export * from "./bookmarks";
 export * from "./file-recovery";
+export * from "./composer";

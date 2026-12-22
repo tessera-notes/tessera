@@ -1344,3 +1344,11 @@ select.dropdown:focus {
   display: flex;
   flex-direction: column;
 }
+.footnote-id {
+  color: var(--text-accent);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+.footnote-item .tree-item-inner {
+  white-space: normal;
+}

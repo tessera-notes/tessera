@@ -15,7 +15,15 @@
           .sort((a, b) => b.m!.score - a.m!.score)
           .map((x) => x.it)
       : req.items;
-    return list.map((it) => ({ key: it.key, value: it }));
+    const out = list.map((it) => ({ key: it.key, value: it }));
+    const create = req.onCreate;
+    if (create && q.trim() && !req.items.some((it) => it.title.toLowerCase() === q.trim().toLowerCase())) {
+      out.push({
+        key: "__create__",
+        value: { key: "__create__", title: q.trim(), note: req.createLabel ?? "Create new note", run: () => create(q.trim()) },
+      });
+    }
+    return out;
   }
 </script>
 

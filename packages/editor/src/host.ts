@@ -42,6 +42,9 @@ export interface EditorHost {
   renderProperties(yaml: string): HTMLElement | null;
   /** Called when a widget element made by the host is removed. */
   destroyWidget(el: HTMLElement): void;
+  /** Commands offered after typing "/" (empty when slash commands are off). */
+  slashCommands(query: string): { id: string; name: string; hotkey?: string }[];
+  runCommand(id: string): void;
   /** Tags used in the vault (without "#"), most used first. */
   suggestTags(query: string): string[];
   /** Property names used in the vault's frontmatter. */
@@ -82,6 +85,8 @@ export const nullHost: EditorHost = {
   canRenderProperties: () => false,
   renderProperties: () => null,
   destroyWidget: () => {},
+  slashCommands: () => [],
+  runCommand: () => {},
   suggestTags: () => [],
   suggestPropertyNames: () => [],
   suggestPropertyValues: () => [],

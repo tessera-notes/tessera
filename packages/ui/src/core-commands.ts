@@ -3,6 +3,7 @@
 import { editorCommands } from "@tessera-notes/editor";
 import type { TesseraApp } from "./app.svelte";
 import type { Hotkey } from "./commands";
+import { registerComposerCommands } from "./composer-commands";
 import { registerCorePluginCommands } from "./core-plugins";
 
 const hk = (key: string, ...modifiers: Hotkey["modifiers"]): Hotkey[] => [{ key, modifiers }];
@@ -264,6 +265,7 @@ export function registerCoreCommands(app: TesseraApp) {
   });
 
   registerCorePluginCommands(app);
+  registerComposerCommands(app);
 
   for (const [id, cmd] of Object.entries(editorCommands)) {
     c.add({

@@ -256,3 +256,57 @@ describe("split panes", () => {
     );
   });
 });
+
+describe("note composer and slash commands", () => {
+  test("extract selection into a new note leaves a link", async () => {
+    await write("Long.md", "Keep this.\nMove this line.\n");
+    await launch();
+    await open("Long.md");
+    await win.click(".workspace-leaf.mod-active .cm-content");
+    await win.keyboard.press("Control+End");
+    await win.keyboard.press("ArrowUp");
+    await win.keyboard.press("Home");
+    await win.keyboard.press("Shift+End");
+    await command("extract current selection");
+    await win.keyboard.type("Moved");
+    await win.waitForSelector(".suggestion-item:has-text('Create new note')");
+    await win.click(".suggestion-item:has-text('Create new note')");
+    await win.waitForTimeout(1500);
+    expect(await read("Moved.md")).toBe("Move this line.\n");
+    expect(await read("Long.md")).toBe("Keep this.\n[[Moved]]\n");
+  });
+
+  test("merge into another note redirects links", async () => {
+    await write("Src.md", "source text\n");
+    await write("Dst.md", "dest text\n");
+    await write("Ref.md", "see [[Src]]");
+    await launch();
+    await open("Src.md");
+    await command("merge current file");
+    await win.keyboard.type("Dst");
+    await win.keyboard.press("Enter");
+    await win.click(".mod-confirmation button:has-text('Merge')");
+    await win.waitForTimeout(1500);
+    expect(await read("Dst.md")).toBe("dest text\n\nsource text\n");
+    expect(await read("Ref.md")).toBe("see [[Dst]]");
+    expect(await exists("Src.md")).toBe(false);
+  });
+
+  test("typing / runs a command when slash commands are on", async () => {
+    await write(
+      ".obsidian/core-plugins.json",
+      JSON.stringify({ "slash-command": true, "file-explorer": true }),
+    );
+    await write("S.md", "word");
+    await launch();
+    await open("S.md");
+    await win.click(".workspace-leaf.mod-active .cm-content");
+    await win.keyboard.press("Control+End");
+    await win.keyboard.press("Control+a");
+    await win.keyboard.type("/bold");
+    await win.waitForSelector(".cm-tooltip-autocomplete li:has-text('Toggle bold')");
+    await win.keyboard.press("Enter");
+    await win.waitForTimeout(1500);
+    expect(await read("S.md")).toBe("****");
+  });
+});

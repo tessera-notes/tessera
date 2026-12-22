@@ -381,6 +381,16 @@ export class MarkdownView implements View {
         const file = await app.vault.createBinary(path, data);
         return app.fileManager.generateMarkdownLink(file, src());
       },
+      slashCommands: (q) => {
+        if (!app.corePluginEnabled("slash-command")) return [];
+        const query = q.toLowerCase();
+        return app.commands
+          .list()
+          .filter((c) => c.id !== "command-palette:open" && c.name.toLowerCase().includes(query))
+          .slice(0, 30)
+          .map((c) => ({ id: c.id, name: c.name, hotkey: app.commands.format(c.id)[0] }));
+      },
+      runCommand: (id) => void app.commands.execute(id),
       suggestTags: (q) => app.index.suggestTags(q),
       suggestPropertyNames: (q) => app.index.suggestPropertyNames(q),
       suggestPropertyValues: (name, q) => app.index.suggestPropertyValues(name, q),
