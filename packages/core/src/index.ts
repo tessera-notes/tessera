@@ -9,3 +9,4 @@ export * from "./merge";
 export * from "./search";
 export * from "./dates";
 export * from "./notes";
+export * from "./frontmatter";

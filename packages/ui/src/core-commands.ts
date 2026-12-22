@@ -218,6 +218,23 @@ export function registerCoreCommands(app: TesseraApp) {
     callback: () => ws.revealSidebar("outline"),
   });
 
+  c.add({
+    id: "properties:open",
+    name: "Properties view: Show file properties",
+    callback: () => ws.revealSidebar("properties"),
+  });
+  c.add({
+    id: "markdown:add-metadata-property",
+    name: "Add file property",
+    hotkeys: hk(";", "Mod"),
+    checkCallback: (checking) => {
+      const v = md();
+      if (!v) return false;
+      if (!checking) v.addProperty();
+      return true;
+    },
+  });
+
   registerCorePluginCommands(app);
 
   for (const [id, cmd] of Object.entries(editorCommands)) {

@@ -1,7 +1,15 @@
 // A Markdown note in a tab: editor (Live Preview or Source) and reading view, autosave,
 // and handling of changes that arrive from disk.
 
-import { mergeText, type TFile } from "@tessera-notes/core";
+import {
+  mergeText,
+  parseProperties,
+  processFrontMatter,
+  type Properties,
+  type TFile,
+} from "@tessera-notes/core";
+import { mount, unmount } from "svelte";
+import PropertiesEditor from "../components/PropertiesEditor.svelte";
 import { type EditorHost, type LinkSuggestion, MarkdownEditor } from "@tessera-notes/editor";
 import { extractMetadata } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
@@ -72,7 +80,6 @@ export class MarkdownView implements View {
       settings: this.editorSettings(),
       onChange: () => this.onEdit(),
     });
-    this.editor.view.dom.classList.add("cm-s-obsidian");
 
     this.readingEl = content.createDiv("markdown-reading-view");
     this.previewEl = this.readingEl.createDiv(
@@ -220,9 +227,12 @@ export class MarkdownView implements View {
     }
   }
 
+  private previewCleanups: (() => void)[] = [];
+
   private renderPreview() {
     const file = this.file;
     if (!file) return;
+    for (const c of this.previewCleanups.splice(0)) c();
     const text = this.editor.getValue();
     const sizer = document.createElement("div");
     sizer.className = "markdown-preview-sizer markdown-preview-section";
@@ -230,6 +240,15 @@ export class MarkdownView implements View {
     pusher.style.height = "0.1px";
     if (this.app.config.app().showInlineTitle) {
       sizer.createDiv({ cls: "inline-title", text: file.basename });
+    }
+    const mode = this.app.config.app().propertiesInDocument;
+    const props = parseProperties(text);
+    if (mode === "visible" && props && Object.keys(props).length) {
+      const pe = this.mountProperties(props);
+      sizer.append(pe);
+      this.previewCleanups.push(() =>
+        (pe as HTMLElement & { tesseraDestroy?: () => void }).tesseraDestroy?.(),
+      );
     }
     const body = sizer.createDiv();
     renderMarkdownInto(this.app, body, text, file.path, {
@@ -363,6 +382,11 @@ export class MarkdownView implements View {
       suggestTags: (q) => app.index.suggestTags(q),
       suggestPropertyNames: (q) => app.index.suggestPropertyNames(q),
       suggestPropertyValues: (name, q) => app.index.suggestPropertyValues(name, q),
+      propertiesMode: () => app.config.app().propertiesInDocument,
+      canRenderProperties: (yaml) => parseProperties(`---\n${yaml}\n---\n`) !== null,
+      renderProperties: (yaml) =>
+        this.mountProperties(parseProperties(`---\n${yaml}\n---\n`) ?? {}),
+      destroyWidget: () => {},
       linkForVaultPath: (path) => {
         const file = app.vault.getFileByPath(path);
         return file ? app.fileManager.generateMarkdownLink(file, src()) : null;
@@ -428,6 +452,55 @@ export class MarkdownView implements View {
       }
     }
     return out.sort((a, b) => b.score - a.score).slice(0, 50);
+  }
+
+  // ----- properties -----
+
+  /** Mount a properties editor; the element removes it when the editor drops the widget. */
+  mountProperties(props: Properties, focusNew = false): HTMLElement {
+    const el = document.createElement("div");
+    el.className = "metadata-container-wrapper";
+    const component = mount(PropertiesEditor, {
+      target: el,
+      props: {
+        app: this.app,
+        properties: props,
+        sourcePath: this.file?.path ?? "",
+        focusNew,
+        onChange: (fn: (p: Properties) => void) => this.updateProperties(fn),
+      },
+    });
+    (el as HTMLElement & { tesseraDestroy?: () => void }).tesseraDestroy = () =>
+      void unmount(component);
+    return el;
+  }
+
+  /** Edit this note's properties; the frontmatter block is rewritten, the body untouched. */
+  updateProperties(fn: (p: Properties) => void) {
+    const next = processFrontMatter(this.editor.getValue(), fn);
+    if (next === null) {
+      this.app.notice(
+        "The properties of this note are not valid YAML, so they cannot be edited here.",
+      );
+      return;
+    }
+    this.editor.applyExternal(next);
+    this.onEdit();
+    if (this.mode === "preview") this.renderPreview();
+    this.app.workspace.version++;
+  }
+
+  /** Show the properties editor with a new empty property focused. */
+  addProperty() {
+    if (this.mode === "preview") this.toggleMode();
+    if (!parseProperties(this.editor.getValue())) return;
+    // Make sure a (possibly empty) block exists so the widget is shown.
+    if (!/^---\r?\n/.test(this.editor.getValue())) {
+      this.editor.applyExternal("---\n---\n" + this.editor.getValue());
+    }
+    requestAnimationFrame(() => {
+      this.containerEl.querySelector<HTMLButtonElement>(".metadata-add-button")?.click();
+    });
   }
 
   // ----- lifecycle -----

@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import OutgoingPane from "./OutgoingPane.svelte";
   import OutlinePane from "./OutlinePane.svelte";
+  import PropertiesPane from "./PropertiesPane.svelte";
   import TagsPane from "./TagsPane.svelte";
 
   let { app, onSearch }: { app: TesseraApp; onSearch: (q: string) => void } = $props();
@@ -13,6 +14,7 @@
     { id: "outgoing", icon: "arrow-up-from-dot", label: "Outgoing links" },
     { id: "tags", icon: "tags", label: "Tags" },
     { id: "outline", icon: "list", label: "Outline" },
+    { id: "properties", icon: "info", label: "Properties" },
   ] as const;
 </script>
 
@@ -30,6 +32,7 @@
         {#if ws.rightTab === "backlinks"}<BacklinksPane {app} />
         {:else if ws.rightTab === "outgoing"}<OutgoingPane {app} />
         {:else if ws.rightTab === "tags"}<TagsPane {app} {onSearch} />
+        {:else if ws.rightTab === "properties"}<PropertiesPane {app} />
         {:else}<OutlinePane {app} />{/if}
       </div>
     </div>

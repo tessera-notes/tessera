@@ -233,3 +233,15 @@ describe("editor commands", () => {
     expect(ed.getValue()).toBe("go [[Home]] now");
   });
 });
+
+describe("wrapper classes", () => {
+  test("survive focus and other attribute updates", () => {
+    const { ed } = make("x", { live: true });
+    ed.addClass("custom-class");
+    ed.view.contentDOM.dispatchEvent(new FocusEvent("focus"));
+    ed.view.dispatch({ changes: { from: 0, insert: "y" } });
+    for (const c of ["markdown-source-view", "cm-s-obsidian", "is-live-preview", "custom-class"]) {
+      expect(ed.view.dom.classList.contains(c)).toBe(true);
+    }
+  });
+});

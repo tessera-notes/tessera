@@ -67,7 +67,9 @@ export class Workspace {
   leftOpen = $state(true);
   leftTab = $state<"files" | "search">("files");
   rightOpen = $state(false);
-  rightTab = $state<"backlinks" | "outgoing" | "tags" | "outline">("backlinks");
+  rightTab = $state<
+    "backlinks" | "outgoing" | "tags" | "outline" | "properties" | "bookmarks" | "footnotes"
+  >("backlinks");
   /** Recently opened files, most recent first (for the quick switcher). */
   recentFiles = $state.raw<TFile[]>([]);
   /** Bumped when the active file or its title changes. */

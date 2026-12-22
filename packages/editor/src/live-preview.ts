@@ -150,6 +150,28 @@ class MathWidget extends HostWidget {
   }
 }
 
+class PropertiesWidget extends WidgetType {
+  constructor(readonly yaml: string) {
+    super();
+  }
+  override eq(o: PropertiesWidget) {
+    return o.yaml === this.yaml;
+  }
+  override toDOM(view: EditorView) {
+    const host = view.state.facet(editorHost);
+    const el = host.renderProperties(this.yaml) ?? document.createElement("div");
+    el.classList.add("cm-properties-widget");
+    return el;
+  }
+  override destroy(dom: HTMLElement) {
+    // The facet is gone once the view is destroyed, so the element carries its own cleanup.
+    (dom as HTMLElement & { tesseraDestroy?: () => void }).tesseraDestroy?.();
+  }
+  override ignoreEvent() {
+    return true;
+  }
+}
+
 class MarkdownBlockWidget extends HostWidget {
   constructor(
     source: string,
@@ -504,7 +526,24 @@ function blockDecorations(state: EditorState): DecorationSet {
         }
         return false;
       }
-      if (name === "Frontmatter") return false;
+      if (name === "Frontmatter") {
+        const mode = state.facet(editorHost).propertiesMode();
+        if (mode === "source") return false;
+        const content = node.getChild("FrontmatterContent");
+        const yaml = content ? doc.sliceString(content.from, content.to) : "";
+        const to = doc.lineAt(node.to).to;
+        if (mode === "hidden") {
+          out.push(Decoration.replace({ block: true }).range(node.from, to));
+        } else if (state.facet(editorHost).canRenderProperties(yaml)) {
+          out.push(
+            Decoration.replace({ widget: new PropertiesWidget(yaml), block: true }).range(
+              node.from,
+              to,
+            ),
+          );
+        }
+        return false;
+      }
       return;
     },
   });

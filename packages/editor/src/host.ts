@@ -34,6 +34,14 @@ export interface EditorHost {
   saveAttachment(name: string, data: ArrayBuffer): Promise<string | null>;
   /** Link text to insert when a vault file is dragged in (for example from the file explorer). */
   linkForVaultPath(path: string): string | null;
+  /** How frontmatter shows in Live Preview (Obsidian's "Properties in document" setting). */
+  propertiesMode(): "visible" | "hidden" | "source";
+  /** False for YAML the properties editor cannot show (it is then left as source). */
+  canRenderProperties(yaml: string): boolean;
+  /** Render the properties editor for this YAML. */
+  renderProperties(yaml: string): HTMLElement | null;
+  /** Called when a widget element made by the host is removed. */
+  destroyWidget(el: HTMLElement): void;
   /** Tags used in the vault (without "#"), most used first. */
   suggestTags(query: string): string[];
   /** Property names used in the vault's frontmatter. */
@@ -70,6 +78,10 @@ export const nullHost: EditorHost = {
   suggestLinks: () => [],
   saveAttachment: async () => null,
   linkForVaultPath: () => null,
+  propertiesMode: () => "source",
+  canRenderProperties: () => false,
+  renderProperties: () => null,
+  destroyWidget: () => {},
   suggestTags: () => [],
   suggestPropertyNames: () => [],
   suggestPropertyValues: () => [],

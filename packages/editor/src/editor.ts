@@ -187,6 +187,8 @@ export class MarkdownEditor {
   private mode = new Compartment();
   private behaviour = new Compartment();
   private hostSlot = new Compartment();
+  private wrapper = new Compartment();
+  private extraClasses: string[] = [];
   private settings: EditorSettings;
   private silent = false;
   private readonly extensions: Extension[];
@@ -216,6 +218,7 @@ export class MarkdownEditor {
       ]),
       this.mode.of(this.modeExtensions()),
       this.behaviour.of(this.behaviourExtensions()),
+      this.wrapper.of([]),
       EditorView.updateListener.of((u) => {
         if (u.docChanged && !this.silent && onChange) onChange(u.state.doc.toString());
       }),
@@ -247,11 +250,25 @@ export class MarkdownEditor {
     return ext;
   }
 
+  /**
+   * Classes on the editor element go through CodeMirror's attribute facet: classes added by
+   * hand are dropped whenever CodeMirror updates the element (for example on focus).
+   */
+  private wrapperClasses(): Extension {
+    const cls = ["markdown-source-view", "mod-cm6", "cm-s-obsidian", ...this.extraClasses];
+    if (this.settings.livePreview) cls.push("is-live-preview");
+    if (this.settings.readableLineLength) cls.push("is-readable-line-width");
+    return EditorView.editorAttributes.of({ class: cls.join(" ") });
+  }
+
   private applyWrapperClasses() {
-    const dom = this.view.dom;
-    dom.classList.add("markdown-source-view", "mod-cm6");
-    dom.classList.toggle("is-live-preview", this.settings.livePreview);
-    dom.classList.toggle("is-readable-line-width", this.settings.readableLineLength);
+    this.view.dispatch({ effects: this.wrapper.reconfigure(this.wrapperClasses()) });
+  }
+
+  /** Add classes to the editor element (kept across CodeMirror updates). */
+  addClass(...cls: string[]) {
+    this.extraClasses.push(...cls);
+    this.applyWrapperClasses();
   }
 
   get isLivePreview() {
@@ -289,6 +306,7 @@ export class MarkdownEditor {
           this.hostSlot.reconfigure(editorHost.of(host)),
           this.mode.reconfigure(this.modeExtensions()),
           this.behaviour.reconfigure(this.behaviourExtensions()),
+          this.wrapper.reconfigure(this.wrapperClasses()),
         ],
       });
     } finally {
