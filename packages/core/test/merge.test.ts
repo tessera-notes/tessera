@@ -36,3 +36,24 @@ test("line diff", async () => {
     { op: 0, text: "c\n" },
   ]);
 });
+
+test("similar-looking lines are never matched fuzzily", () => {
+  // Both sides replaced the same line with different text: a conflict, even
+  // though the lines look alike. A fuzzy patch used to replace ours silently.
+  const r = mergeText("token-15-9\n", "token-15-12\ntoken-15-13\n", "token-15-3\ntoken-15-4\ntoken-15-8\n");
+  expect(r.clean).toBe(false);
+  expect(r.text).toContain("token-15-12\ntoken-15-13\n");
+});
+
+test("edits to different lines merge; inserts at the same spot conflict", () => {
+  expect(mergeText("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n")).toEqual({ text: "A\nb\nC\n", clean: true });
+  expect(mergeText("a\nb\n", "A\nb\n", "a\nB\n")).toEqual({ text: "A\nB\n", clean: true });
+  expect(mergeText("a\nb\n", "A\nb\n", "a2\nb\n").clean).toBe(false);
+  expect(mergeText("x\n", "x\nours\n", "x\ntheirs\n").clean).toBe(false);
+  expect(mergeText("one\ntwo\n", "zero\none\ntwo\n", "one\ntwo\nthree\n")).toEqual({ text: "zero\none\ntwo\nthree\n", clean: true });
+});
+
+test("a deletion on one side and an edit elsewhere merge", () => {
+  expect(mergeText("a\nb\nc\nd\n", "a\nc\nd\n", "a\nb\nc\nD\n")).toEqual({ text: "a\nc\nD\n", clean: true });
+  expect(mergeText("a\nb\nc", "a\nB\nc", "a\nb\nc\nd")).toEqual({ text: "a\nB\nc\nd", clean: true });
+});
