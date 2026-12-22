@@ -36,3 +36,9 @@ Status: early development (milestone 1: open and edit, Linux and Android).
 | `apps/desktop` | Electron shell for Linux |
 | `apps/android` | Capacitor shell for Android |
 | `fixtures` | Test vaults covering Obsidian syntax and link rules |
+
+## Licence
+
+Copyright (C) 2026 retransmit
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
