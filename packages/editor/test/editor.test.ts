@@ -257,3 +257,19 @@ describe("vim mode", () => {
     expect(getCM(ed.view)).toBeNull();
   });
 });
+
+describe("list commands", () => {
+  test("toggle bullet and numbered lists", async () => {
+    const { toggleListMarker } = await import("../src/commands");
+    const { ed } = make("one\ntwo");
+    ed.view.dispatch({ selection: EditorSelection.range(0, 7) });
+    toggleListMarker(false)(ed.view);
+    expect(ed.getValue()).toBe("- one\n- two");
+    ed.view.dispatch({ selection: EditorSelection.range(0, ed.getValue().length) });
+    toggleListMarker(true)(ed.view);
+    expect(ed.getValue()).toBe("1. one\n2. two");
+    ed.view.dispatch({ selection: EditorSelection.range(0, ed.getValue().length) });
+    toggleListMarker(true)(ed.view);
+    expect(ed.getValue()).toBe("one\ntwo");
+  });
+});

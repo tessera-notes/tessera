@@ -19,6 +19,44 @@ import java.nio.file.StandardCopyOption;
 @CapacitorPlugin(name = "TesseraStorage")
 public class TesseraStoragePlugin extends Plugin {
 
+    /** Text shared into the app that the web side has not picked up yet. */
+    private JSObject pendingShare = null;
+
+    @Override
+    public void load() {
+        if (getActivity() != null) readShare(getActivity().getIntent());
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        readShare(intent);
+    }
+
+    private void readShare(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text == null) return;
+        JSObject share = new JSObject();
+        share.put("text", text);
+        String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if (subject != null) share.put("subject", subject);
+        // Handle each share once, even if the activity is recreated.
+        intent.setAction(Intent.ACTION_MAIN);
+        pendingShare = share;
+        notifyListeners("shareReceived", share, true);
+    }
+
+    @PluginMethod
+    public void takePendingShare(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (pendingShare != null) {
+            ret.put("share", pendingShare);
+            pendingShare = null;
+        }
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void hasAllFilesAccess(PluginCall call) {
         boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();

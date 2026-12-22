@@ -7,6 +7,10 @@ const config: CapacitorConfig = {
   android: {
     allowMixedContent: false,
   },
+  plugins: {
+    // Edge-to-edge Android: expose the system bar sizes as --safe-area-inset-* CSS variables.
+    SystemBars: { insetsHandling: "css", initialViewportFitValueHint: "cover" },
+  },
 };
 
 export default config;

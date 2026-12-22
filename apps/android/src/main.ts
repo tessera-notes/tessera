@@ -74,6 +74,14 @@ startTessera(document.getElementById("app")!, {
   onBeforeClose: (save) => {
     void CapApp.addListener("pause", () => void save());
   },
+  onShare: (cb) => {
+    // Shares arrive while running (listener) or launched the app (pending).
+    void TesseraStorage.addListener("shareReceived", (s) => {
+      void TesseraStorage.takePendingShare();
+      cb(s);
+    });
+    void TesseraStorage.takePendingShare().then((r) => r.share && cb(r.share));
+  },
   onResume: (cb) => {
     resumeCallbacks.add(cb);
     return () => resumeCallbacks.delete(cb);

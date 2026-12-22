@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { TesseraApp } from "../app.svelte";
   import type { Platform } from "../platform";
+  import { askWhereToSave } from "../share";
   import VaultPicker from "./VaultPicker.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
@@ -36,7 +37,18 @@
     app = null;
   }
 
+  // Shares can arrive before a vault is open; keep them until it is.
+  let pendingShare = $state<{ text: string; subject?: string } | null>(null);
+  $effect(() => {
+    if (app && pendingShare) {
+      const s = pendingShare;
+      pendingShare = null;
+      askWhereToSave(app, s);
+    }
+  });
+
   onMount(() => {
+    platform.onShare?.((s) => (pendingShare = s));
     const initial = platform.initialVault?.();
     if (initial) void open(initial);
     platform.onBeforeClose?.(async () => {

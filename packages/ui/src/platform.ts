@@ -35,6 +35,8 @@ export interface Platform {
   print?(): Promise<boolean>;
   /** Register the function that saves everything before the window or app closes. */
   onBeforeClose?(save: () => Promise<void>): void;
+  /** Text or links shared into the app from elsewhere (Android share sheet). */
+  onShare?(cb: (s: { text: string; subject?: string }) => void): void;
   /** Called when the app comes back to the foreground (mobile). Returns an unsubscribe function. */
   onResume?(cb: () => void): () => void;
 }

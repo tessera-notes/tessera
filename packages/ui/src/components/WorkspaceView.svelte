@@ -15,6 +15,7 @@
   import FileExplorer from "./FileExplorer.svelte";
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
+  import MobileToolbar from "./MobileToolbar.svelte";
   import Notices from "./Notices.svelte";
   import SettingsModal from "./SettingsModal.svelte";
 
@@ -139,7 +140,7 @@
 
       <div class="workspace-split mod-vertical mod-root">
         {#if mobile}
-          <div class="workspace-tabs mod-top mod-active">
+          <div class="workspace-tabs mod-top mod-active mobile-main">
             <div class="view-header mobile-top-bar">
               <button class="clickable-icon" aria-label="Open sidebar" onclick={() => (ws.leftOpen = true)}><Icon name="menu" /></button>
               <div class="view-header-title">{ws.activeLeaf?.title ?? ""}</div>
@@ -150,6 +151,7 @@
               <button class="clickable-icon" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             </div>
             <TabGroupView {app} group={ws.activeGroup} mobile />
+            <MobileToolbar {app} />
           </div>
         {:else}
           <SplitView {app} node={ws.root} />

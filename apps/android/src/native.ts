@@ -1,6 +1,11 @@
 // Bridge to the app's own native plugin (android/app/src/main/java/.../TesseraStoragePlugin.java).
 
-import { registerPlugin } from "@capacitor/core";
+import { type PluginListenerHandle, registerPlugin } from "@capacitor/core";
+
+export interface SharedText {
+  text: string;
+  subject?: string;
+}
 
 export interface TesseraStoragePlugin {
   /** True when the app may read and write shared storage ("all files access"). */
@@ -9,6 +14,9 @@ export interface TesseraStoragePlugin {
   requestAllFilesAccess(): Promise<void>;
   /** Atomically move `from` over `to` (absolute paths), replacing it. */
   moveReplace(opts: { from: string; to: string }): Promise<void>;
+  /** Text shared from another app that has not been handled yet. */
+  takePendingShare(): Promise<{ share?: SharedText }>;
+  addListener(event: "shareReceived", cb: (s: SharedText) => void): Promise<PluginListenerHandle>;
   /** Absolute path of the shared Documents folder. */
   documentsPath(): Promise<{ path: string }>;
 }

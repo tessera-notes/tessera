@@ -1,5 +1,6 @@
 // Editor commands the app binds to hotkeys and the command palette (Obsidian command ids).
 
+import { indentLess, indentMore, redo, undo } from "@codemirror/commands";
 import { foldAll, unfoldAll } from "@codemirror/language";
 import { openSearchPanel } from "@codemirror/search";
 import { EditorSelection } from "@codemirror/state";
@@ -51,6 +52,42 @@ export function insertWikilink(view: EditorView): boolean {
   return true;
 }
 
+/** Toggle a list marker ("- " or "1. ") on each selected line. */
+export function toggleListMarker(numbered: boolean) {
+  return (view: EditorView): boolean => {
+    const { state } = view;
+    const changes = [];
+    const seen = new Set<number>();
+    let n = 1;
+    for (const r of state.selection.ranges) {
+      for (let pos = r.from; pos <= r.to;) {
+        const line = state.doc.lineAt(pos);
+        pos = line.to + 1;
+        if (seen.has(line.from)) continue;
+        seen.add(line.from);
+        const m = /^(\s*)((?:[-*+]|\d+[.)])\s+)?/.exec(line.text)!;
+        const indent = m[1]!.length;
+        const marker = m[2] ?? "";
+        const isNumbered = /^\d/.test(marker);
+        const from = line.from + indent;
+        if (marker && isNumbered === numbered)
+          changes.push({ from, to: from + marker.length, insert: "" });
+        else changes.push({ from, to: from + marker.length, insert: numbered ? `${n++}. ` : "- " });
+      }
+    }
+    view.dispatch({ changes });
+    return true;
+  };
+}
+
+/** Insert text at the cursor (for toolbar buttons such as "#"). */
+export function insertText(text: string) {
+  return (view: EditorView): boolean => {
+    view.dispatch(view.state.replaceSelection(text));
+    return true;
+  };
+}
+
 export const editorCommands: Record<string, { name: string; run: (view: EditorView) => boolean }> =
   {
     "editor:toggle-bold": { name: "Toggle bold", run: toggleWrap("**") },
@@ -67,5 +104,12 @@ export const editorCommands: Record<string, { name: string; run: (view: EditorVi
       run: openSearchPanel,
     },
     "editor:fold-all": { name: "Fold all headings and lists", run: foldAll },
+    "editor:toggle-bullet-list": { name: "Toggle bullet list", run: toggleListMarker(false) },
+    "editor:toggle-numbered-list": { name: "Toggle numbered list", run: toggleListMarker(true) },
+    "editor:indent-list": { name: "Indent", run: indentMore },
+    "editor:unindent-list": { name: "Unindent", run: indentLess },
+    "editor:undo": { name: "Undo", run: undo },
+    "editor:redo": { name: "Redo", run: redo },
+    "editor:insert-tag": { name: "Add tag", run: insertText("#") },
     "editor:unfold-all": { name: "Unfold all headings and lists", run: unfoldAll },
   };
