@@ -1,0 +1,206 @@
+// HTTP and WebSocket client for the sync server.
+
+import { b64u, type KdfParams } from "./crypto";
+import type {
+  ChangeInput,
+  ChangesResponse,
+  CommitResult,
+  CreateVaultRequest,
+  DeviceInfo,
+  DeviceInput,
+  KeysResponse,
+  LoginResponse,
+  Me,
+  PasswordRequest,
+  SignupRequest,
+  SignupResponse,
+  VaultSummary,
+} from "./protocol";
+
+/** A failed request. `code` is the server's error code, or "network" when
+ * the server could not be reached. */
+export class SyncApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(`Sync server error ${status} ${code}`);
+    this.name = "SyncApiError";
+  }
+}
+
+export type SocketState = "open" | "closed" | "revoked";
+
+export class SyncApi {
+  token: string | null = null;
+  readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(baseUrl: string, fetchImpl?: typeof fetch) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.fetchImpl = fetchImpl ?? ((...args) => fetch(...args));
+  }
+
+  private async request(method: string, path: string, body?: unknown, raw?: Uint8Array): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    let payload: BodyInit | undefined;
+    if (raw) {
+      headers["Content-Type"] = "application/octet-stream";
+      payload = raw as unknown as BodyInit;
+    } else if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify(body);
+    }
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/api/v1${path}`, { method, headers, body: payload });
+    } catch {
+      throw new SyncApiError(0, "network");
+    }
+    if (!res.ok) {
+      let code = "http_" + res.status;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) code = j.error;
+      } catch {
+        // not JSON
+      }
+      throw new SyncApiError(res.status, code);
+    }
+    return res;
+  }
+
+  private async json<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.request(method, path, body);
+    return (await res.json()) as T;
+  }
+
+  private async empty(method: string, path: string, body?: unknown): Promise<void> {
+    await this.request(method, path, body);
+  }
+
+  prelogin(email: string): Promise<{ kdfSalt: string; kdf: KdfParams }> {
+    return this.json("POST", "/auth/prelogin", { email });
+  }
+
+  async signup(req: SignupRequest): Promise<SignupResponse> {
+    const res = await this.json<SignupResponse>("POST", "/auth/signup", req);
+    this.token = res.token;
+    return res;
+  }
+
+  async login(email: string, authKey: Uint8Array, device: DeviceInput): Promise<LoginResponse> {
+    const res = await this.json<LoginResponse>("POST", "/auth/login", { email, authKey: b64u(authKey), device });
+    this.token = res.token;
+    return res;
+  }
+
+  async logout(): Promise<void> {
+    await this.empty("POST", "/auth/logout");
+    this.token = null;
+  }
+
+  changePassword(req: PasswordRequest): Promise<void> {
+    return this.empty("POST", "/auth/password", req);
+  }
+
+  me(): Promise<Me> {
+    return this.json("GET", "/me");
+  }
+
+  devices(): Promise<DeviceInfo[]> {
+    return this.json("GET", "/devices");
+  }
+
+  deleteDevice(id: string): Promise<void> {
+    return this.empty("DELETE", `/devices/${encodeURIComponent(id)}`);
+  }
+
+  vaults(): Promise<VaultSummary[]> {
+    return this.json("GET", "/vaults");
+  }
+
+  createVault(req: CreateVaultRequest): Promise<{ id: string }> {
+    return this.json("POST", "/vaults", req);
+  }
+
+  keys(vaultId: string): Promise<KeysResponse> {
+    return this.json("GET", `/vaults/${vaultId}/keys`);
+  }
+
+  async putBlob(vaultId: string, blobId: string, bytes: Uint8Array): Promise<number> {
+    const res = await this.request("PUT", `/vaults/${vaultId}/blobs/${blobId}`, undefined, bytes);
+    return ((await res.json()) as { size: number }).size;
+  }
+
+  async getBlob(vaultId: string, blobId: string): Promise<Uint8Array> {
+    const res = await this.request("GET", `/vaults/${vaultId}/blobs/${blobId}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async commit(vaultId: string, changes: ChangeInput[]): Promise<CommitResult[]> {
+    const res = await this.json<{ results: CommitResult[] }>("POST", `/vaults/${vaultId}/commit`, { changes });
+    return res.results;
+  }
+
+  changes(vaultId: string, since: number, limit = 500): Promise<ChangesResponse> {
+    return this.json("GET", `/vaults/${vaultId}/changes?since=${since}&limit=${limit}`);
+  }
+
+  /** Open the push socket and keep it open (reconnecting with backoff up to
+   * 30 s) until the returned function is called. A revoked session stops
+   * reconnecting. */
+  subscribe(
+    vaultIds: string[],
+    onSeq: (vaultId: string, seq: number) => void,
+    onState: (state: SocketState) => void = () => {},
+  ): () => void {
+    let stopped = false;
+    let socket: WebSocket | null = null;
+    let delay = 500;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + `/api/v1/ws?token=${encodeURIComponent(this.token ?? "")}`;
+    const connect = () => {
+      if (stopped) return;
+      const ws = new WebSocket(wsUrl);
+      socket = ws;
+      ws.onopen = () => {
+        delay = 500;
+        ws.send(JSON.stringify({ subscribe: vaultIds }));
+        onState("open");
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as { vaultId: string; seq: number };
+          onSeq(msg.vaultId, msg.seq);
+        } catch {
+          // ignore malformed notices
+        }
+      };
+      ws.onclose = (ev) => {
+        if (socket !== ws) return;
+        socket = null;
+        if (stopped) return;
+        if (ev.code === 4001) {
+          onState("revoked");
+          return;
+        }
+        onState("closed");
+        timer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30_000);
+      };
+      ws.onerror = () => {
+        // onclose follows
+      };
+    };
+    connect();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      const ws = socket;
+      socket = null;
+      ws?.close();
+    };
+  }
+}

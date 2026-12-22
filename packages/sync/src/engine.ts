@@ -1,0 +1,909 @@
+// The sync engine (design 8): pull remote changes after the cursor, verify
+// and apply them, then compare the vault on disk with the synced state and
+// upload the differences. The vault on disk stays the source of truth.
+
+import { mergeText, TFile, TFolder, type EventRef, type TAbstractFile, type Vault } from "@tessera-notes/core";
+import type { SyncAccount } from "./account";
+import { SyncApi, SyncApiError } from "./api";
+import { b64u, canonicalJson, decrypt, encrypt, fromB64u, randomId, sha256, sign, verify } from "./crypto";
+import {
+  conflictCopyPath,
+  isMergeable,
+  isSafePath,
+  numberedPath,
+  shouldSync,
+  type SyncOptions,
+} from "./paths";
+import type { ChangeInput, RemoteChange } from "./protocol";
+import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
+import type { SyncedFile, SyncState, VaultSyncState } from "./state";
+import { createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
+
+export type { SyncOptions } from "./paths";
+
+export interface SyncStatus {
+  state: "idle" | "syncing" | "offline" | "error" | "signed-out";
+  pending: number;
+  lastSync: number | null;
+  errors: { path: string; message: string }[];
+}
+
+export interface RejectedChange {
+  seq: number;
+  fileId: string;
+  reason: string;
+}
+
+export interface ConflictCopy {
+  path: string;
+  copyPath: string;
+  time: number;
+}
+
+export interface Activity {
+  kind: "upload" | "download" | "delete" | "rename" | "conflict";
+  path: string;
+  time: number;
+}
+
+export interface EngineOptions {
+  vault: Vault;
+  api: SyncApi;
+  account: SyncAccount;
+  keys: VaultKeys;
+  state: SyncState;
+  deviceName: string;
+  options: SyncOptions;
+  now?: () => number;
+  /** Wait this long after the last edit of a file before uploading it. */
+  debounceMs?: number;
+  /** Check for remote and settings changes this often. */
+  pollMs?: number;
+}
+
+type EngineEvent = "status" | "activity" | "error";
+
+interface LocalEntry {
+  path: string;
+  kind: "file" | "folder";
+  sha: string;
+  mtime: number;
+  size: number;
+}
+
+interface Op {
+  fileId: string;
+  path: string;
+  kind: "file" | "folder";
+  deleted: boolean;
+  baseVersion: number;
+  local?: LocalEntry;
+}
+
+const td = new TextDecoder("utf-8", { fatal: true });
+const te = new TextEncoder();
+
+function asText(bytes: Uint8Array): string | null {
+  try {
+    return td.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function isNetwork(e: unknown): boolean {
+  return e instanceof SyncApiError && e.code === "network";
+}
+
+export class SyncEngine {
+  status: SyncStatus = { state: "idle", pending: 0, lastSync: null, errors: [] };
+  readonly rejected: RejectedChange[] = [];
+  readonly conflicts: ConflictCopy[] = [];
+  readonly activity: Activity[] = [];
+
+  private readonly vault: Vault;
+  private readonly api: SyncApi;
+  private readonly account: SyncAccount;
+  private keys: VaultKeys;
+  private readonly store: SyncState;
+  private readonly deviceName: string;
+  private readonly options: SyncOptions;
+  private readonly now: () => number;
+  private readonly debounceMs: number;
+  private readonly pollMs: number;
+  private readonly configDir: string;
+
+  private st!: VaultSyncState;
+  private chain: Promise<void> = Promise.resolve();
+  private listeners = new Map<EngineEvent, Set<(...a: unknown[]) => void>>();
+  private refs: EventRef[] = [];
+  private lastEdit = new Map<string, number>();
+  private hashCache = new Map<string, { mtime: number; size: number; sha: string }>();
+  private oversized = new Map<string, string>();
+  private fileErrors = new Map<string, string>();
+  private applying = false;
+  private started = false;
+  private stopped = false;
+  private socketOpen = false;
+  private running = false;
+  private noticeSeq = 0;
+  private unsubscribe: (() => void) | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(opts: EngineOptions) {
+    this.vault = opts.vault;
+    this.api = opts.api;
+    this.account = opts.account;
+    this.keys = opts.keys;
+    this.store = opts.state;
+    this.deviceName = opts.deviceName;
+    this.options = opts.options;
+    this.now = opts.now ?? Date.now;
+    this.debounceMs = opts.debounceMs ?? 2000;
+    this.pollMs = opts.pollMs ?? 60_000;
+    this.configDir = opts.vault.configDir;
+  }
+
+  get vaultId(): string {
+    return this.keys.vaultId;
+  }
+
+  on(event: EngineEvent, cb: (...args: unknown[]) => void): () => void {
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(cb);
+    return () => set.delete(cb);
+  }
+
+  private emit(event: EngineEvent, ...args: unknown[]) {
+    for (const cb of this.listeners.get(event) ?? []) {
+      try {
+        cb(...args);
+      } catch (e) {
+        console.error("sync listener failed", e);
+      }
+    }
+  }
+
+  private setStatus(patch: Partial<SyncStatus>) {
+    this.status = { ...this.status, ...patch };
+    this.emit("status", this.status);
+  }
+
+  private log(kind: Activity["kind"], path: string) {
+    const a = { kind, path, time: this.now() };
+    this.activity.unshift(a);
+    if (this.activity.length > 200) this.activity.length = 200;
+    this.emit("activity", a);
+  }
+
+  // ----- lifecycle -----
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    this.st = (await this.store.load(this.vaultId)) ?? {
+      vaultId: this.vaultId,
+      serverUrl: this.api.baseUrl,
+      cursor: 0,
+      files: {},
+      pending: [],
+    };
+    const v = this.vault;
+    this.refs.push(
+      v.on("create", (f) => this.onLocalEvent(f.path)),
+      v.on("modify", (f, info) => {
+        if (!info.fromSync) this.onLocalEvent(f.path);
+      }),
+      v.on("delete", (f) => this.onLocalEvent(f.path)),
+      v.on("rename", (f, old) => this.onLocalRename(f, old)),
+    );
+    this.unsubscribe = this.api.subscribe(
+      [this.vaultId],
+      (_vault, seq) => {
+        this.noticeSeq = Math.max(this.noticeSeq, seq);
+        if (seq > this.st.cursor && !this.running) void this.enqueue(false);
+      },
+      (state) => {
+        const wasOpen = this.socketOpen;
+        this.socketOpen = state === "open";
+        // Reconnected: catch up. Dropped: find out whether the server is
+        // reachable, so the status shows offline without waiting for a poll.
+        if (state === "open" || (state === "closed" && wasOpen)) void this.enqueue(false);
+        if (state === "revoked") {
+          this.account.state = "signed-out";
+          this.setStatus({ state: "signed-out" });
+        }
+      },
+    );
+    this.pollTimer = setInterval(() => void this.enqueue(false), this.pollMs);
+    await this.syncNow();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    for (const r of this.refs) this.vault.offref(r);
+    this.refs = [];
+    this.unsubscribe?.();
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    await this.chain.catch(() => {});
+    if (this.st) await this.store.save(this.st);
+  }
+
+  /** Run a full sync now, uploading every change without waiting for the
+   * edit debounce (also used when the app closes). */
+  syncNow(): Promise<void> {
+    return this.enqueue(true);
+  }
+
+  private enqueue(flush: boolean): Promise<void> {
+    if (this.stopped && !flush) return this.chain;
+    this.chain = this.chain.then(() => this.cycle(flush)).catch((e) => console.error("sync cycle failed", e));
+    return this.chain;
+  }
+
+  private onLocalEvent(path: string) {
+    if (this.applying) return;
+    this.lastEdit.set(path, this.now());
+    this.schedule();
+  }
+
+  private onLocalRename(file: TAbstractFile, oldPath: string) {
+    if (this.applying || !this.st) return;
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (e.deleted) continue;
+      const lp = this.localPathOf(id);
+      if (lp === oldPath) this.setPendingPath(id, file.path);
+      else if (lp.startsWith(oldPath + "/")) this.setPendingPath(id, file.path + lp.slice(oldPath.length));
+    }
+    this.lastEdit.set(file.path, this.now());
+    void this.store.save(this.st);
+    this.schedule();
+  }
+
+  private schedule(delay = this.debounceMs) {
+    if (this.stopped) return;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.enqueue(false);
+    }, delay + 10);
+  }
+
+  // ----- state helpers -----
+
+  private pendingPathOf(fileId: string): string | undefined {
+    return this.st.pending.find((p) => p.fileId === fileId)?.path;
+  }
+
+  private localPathOf(fileId: string): string {
+    return this.pendingPathOf(fileId) ?? this.st.files[fileId]!.path;
+  }
+
+  private setPendingPath(fileId: string, path: string) {
+    this.st.pending = this.st.pending.filter((p) => p.fileId !== fileId);
+    const entry = this.st.files[fileId];
+    if (entry && entry.path === path) return;
+    this.st.pending.push({ fileId, path, op: "upsert", queuedAt: this.now() });
+  }
+
+  private clearPending(fileId: string) {
+    this.st.pending = this.st.pending.filter((p) => p.fileId !== fileId);
+  }
+
+  private isConfigPath(path: string) {
+    return path.startsWith(this.configDir + "/");
+  }
+
+  private syncable(path: string, kind: "file" | "folder") {
+    return shouldSync(path, kind, this.options, this.configDir);
+  }
+
+  // ----- the cycle -----
+
+  private async cycle(flush: boolean): Promise<void> {
+    if (this.account.state === "signed-out") {
+      this.setStatus({ state: "signed-out" });
+      return;
+    }
+    this.running = true;
+    let ok = false;
+    this.setStatus({ state: "syncing" });
+    try {
+      await this.pull();
+      for (let round = 0; round < 6; round++) {
+        const { stale, deferred, committed } = await this.push(flush);
+        if (deferred) this.schedule();
+        // Pull again to move the cursor past our own commits (and anything
+        // that raced them), so their push notices need no extra cycle.
+        if (stale || committed) await this.pull();
+        if (!stale) break;
+      }
+      this.status.errors = [...this.fileErrors].map(([path, message]) => ({ path, message }));
+      this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
+      ok = true;
+    } catch (e) {
+      if (isNetwork(e)) {
+        this.setStatus({ state: "offline" });
+      } else if (e instanceof SyncApiError && e.status === 401) {
+        this.account.noteError(e);
+        this.setStatus({ state: "signed-out" });
+      } else {
+        this.emit("error", e);
+        const message = e instanceof Error ? e.message : String(e);
+        this.setStatus({ state: "error", errors: [...this.status.errors.filter((x) => x.path !== ""), { path: "", message }] });
+      }
+    } finally {
+      this.running = false;
+      await this.store.save(this.st);
+      // Only after a successful cycle: a failing one (offline) retries on
+      // the poll timer, never in a tight loop.
+      if (ok && this.noticeSeq > this.st.cursor && !this.stopped) void this.enqueue(false);
+    }
+  }
+
+  // ----- pulling -----
+
+  private async pull(): Promise<void> {
+    for (;;) {
+      const res = await this.api.changes(this.vaultId, this.st.cursor, 500);
+      const staleFolders = new Set<string>();
+      for (const ch of res.changes) {
+        await this.applyRemote(ch, staleFolders);
+        this.st.cursor = ch.seq;
+      }
+      await this.removeEmptyFolders(staleFolders);
+      await this.store.save(this.st);
+      if (res.changes.length === 0 || this.st.cursor >= res.headSeq) return;
+    }
+  }
+
+  private reject(ch: RemoteChange, reason: string) {
+    if (this.rejected.some((r) => r.seq === ch.seq)) return;
+    this.rejected.push({ seq: ch.seq, fileId: ch.fileId, reason });
+    this.emit("error", new TrustError(`Rejected change ${ch.seq}: ${reason}`));
+  }
+
+  /** Check a change's signature, author role, epoch and hashes (design
+   * 6.3a). Returns its decrypted meta and content, or null if rejected. */
+  private async verifyChange(ch: RemoteChange): Promise<{ meta: FileMeta; content: Uint8Array | null } | null> {
+    if (!this.keys.membersAt.has(ch.membershipVersion) || !this.keys.epochs.has(ch.epoch)) {
+      try {
+        this.keys = await loadVaultKeys(this.api, this.account, this.vaultId);
+      } catch (e) {
+        if (!(e instanceof TrustError)) throw e;
+        this.reject(ch, e.message);
+        return null;
+      }
+    }
+    const members = this.keys.membersAt.get(ch.membershipVersion);
+    const author = members?.get(ch.userId);
+    if (!author) return this.reject(ch, "author is not a member"), null;
+    if (author.role !== "owner" && author.role !== "editor") return this.reject(ch, "author cannot write"), null;
+    const key = this.keys.epochs.get(ch.epoch);
+    if (!key) return this.reject(ch, "unknown key epoch"), null;
+    if (ch.version !== ch.baseVersion + 1) return this.reject(ch, "bad version"), null;
+    const metaCt = fromB64u(ch.meta);
+    let contentCt: Uint8Array | null = null;
+    if (ch.contentBlobId) contentCt = await this.api.getBlob(this.vaultId, ch.contentBlobId);
+    const record: ChangeRecord = {
+      vaultId: this.vaultId,
+      fileId: ch.fileId,
+      version: ch.version,
+      baseVersion: ch.baseVersion,
+      epoch: ch.epoch,
+      deleted: ch.deleted,
+      metaHash: b64u(sha256(metaCt)),
+      contentHash: contentCt ? b64u(sha256(contentCt)) : null,
+      userId: ch.userId,
+      membershipVersion: ch.membershipVersion,
+    };
+    if (!verify(CHANGE_DOMAIN, record, fromB64u(ch.signature), author.signPublic)) {
+      return this.reject(ch, "bad signature"), null;
+    }
+    let meta: FileMeta;
+    try {
+      meta = JSON.parse(new TextDecoder().decode(decrypt(key, metaCt, `${this.vaultId}|${ch.fileId}|${ch.version}`))) as FileMeta;
+    } catch {
+      return this.reject(ch, "metadata does not decrypt"), null;
+    }
+    if (!isSafePath(meta.path) || (meta.kind !== "file" && meta.kind !== "folder")) return this.reject(ch, "bad path"), null;
+    if (ch.deleted || meta.kind === "folder") return { meta, content: null };
+    if (!contentCt || meta.blobId !== ch.contentBlobId) return this.reject(ch, "content missing"), null;
+    let content: Uint8Array;
+    try {
+      content = decrypt(key, contentCt, `${this.vaultId}|${ch.fileId}|${meta.blobId}`);
+    } catch {
+      return this.reject(ch, "content does not decrypt"), null;
+    }
+    if (b64u(sha256(content)) !== meta.sha256) return this.reject(ch, "content hash mismatch"), null;
+    return { meta, content };
+  }
+
+  private async applyRemote(ch: RemoteChange, staleFolders: Set<string>): Promise<void> {
+    const prev = this.st.files[ch.fileId];
+    if (prev && prev.version >= ch.version) return;
+    const verified = await this.verifyChange(ch);
+    if (!verified) return;
+    const { meta, content } = verified;
+    this.applying = true;
+    try {
+      if (!this.syncable(meta.path, meta.kind) && !(prev && this.syncable(prev.path, prev.kind))) {
+        // A category switched off on this device: track it, never touch it.
+        this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: meta.sha256 ?? "", kind: meta.kind, deleted: ch.deleted };
+        return;
+      }
+      if (ch.deleted) await this.applyDelete(ch, meta, prev, staleFolders);
+      else if (meta.kind === "folder") await this.applyFolder(ch, meta, prev, staleFolders);
+      else await this.applyFile(ch, meta, content!, prev);
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  private async applyDelete(ch: RemoteChange, meta: FileMeta, prev: SyncedFile | undefined, staleFolders: Set<string>) {
+    if (!prev || prev.deleted) {
+      this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: "", kind: meta.kind, deleted: true };
+      return;
+    }
+    const lp = this.localPathOf(ch.fileId);
+    const local = await this.readLocal(lp);
+    const changedHere = lp !== prev.path || (local && local.kind === "file" && local.sha !== prev.sha256);
+    if (local && changedHere) {
+      // Local edit wins over a remote delete: keep the file, upload it again.
+      this.st.files[ch.fileId] = { ...prev, version: ch.version, deleted: true };
+      return;
+    }
+    if (local) {
+      if (local.kind === "folder") staleFolders.add(lp);
+      else {
+        await this.deleteLocal(lp);
+        this.log("delete", lp);
+      }
+    }
+    this.clearPending(ch.fileId);
+    this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: "", kind: meta.kind, deleted: true };
+  }
+
+  private async applyFolder(ch: RemoteChange, meta: FileMeta, prev: SyncedFile | undefined, staleFolders: Set<string>) {
+    const renamedHere = prev && !prev.deleted && this.pendingPathOf(ch.fileId) !== undefined;
+    const out = renamedHere ? this.localPathOf(ch.fileId) : meta.path;
+    if (prev && !prev.deleted && prev.path !== out) staleFolders.add(this.localPathOf(ch.fileId));
+    await this.ensureLocalFolder(out);
+    this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: "", kind: "folder" };
+    if (out === meta.path) this.clearPending(ch.fileId);
+    else this.setPendingPath(ch.fileId, out);
+  }
+
+  private async applyFile(ch: RemoteChange, meta: FileMeta, content: Uint8Array, prev: SyncedFile | undefined) {
+    const remoteSha = meta.sha256!;
+    const mergeable = isMergeable(meta.path);
+    const remoteText = mergeable ? asText(content) : null;
+    const record = (out: string) => {
+      const entry: SyncedFile = { path: meta.path, version: ch.version, sha256: remoteSha, kind: "file", mtime: meta.mtime };
+      if (remoteText !== null) entry.base = remoteText;
+      this.st.files[ch.fileId] = entry;
+      if (out === meta.path) this.clearPending(ch.fileId);
+      else this.setPendingPath(ch.fileId, out);
+    };
+
+    if (!prev) {
+      let out = meta.path;
+      const occupant = this.trackedAt(out);
+      if (occupant && occupant !== ch.fileId) {
+        // Two files claim one path: the larger file id moves aside, on every
+        // device the same way.
+        if (ch.fileId > occupant) {
+          out = numberedPath(meta.path, (p) => this.pathTaken(p));
+        } else {
+          const aside = numberedPath(meta.path, (p) => this.pathTaken(p));
+          await this.moveLocal(out, aside);
+          this.setPendingPath(occupant, aside);
+        }
+      }
+      const local = out === meta.path && !occupant ? await this.readLocal(out) : null;
+      if (local && local.kind === "file") {
+        if (local.sha !== remoteSha) await this.resolveBoth(out, local, "", content, remoteText, meta);
+      } else {
+        await this.writeLocal(out, content, remoteText);
+        this.log("download", out);
+      }
+      record(out);
+      return;
+    }
+
+    const lp = prev.deleted ? prev.path : this.localPathOf(ch.fileId);
+    const local = await this.readLocal(lp);
+    if (!local || local.kind !== "file") {
+      // Deleted here (or never had it): the remote edit wins.
+      const out = this.pathTaken(meta.path) && this.trackedAt(meta.path) !== ch.fileId ? numberedPath(meta.path, (p) => this.pathTaken(p)) : meta.path;
+      await this.writeLocal(out, content, remoteText);
+      this.log("download", out);
+      record(out);
+      return;
+    }
+    const renamedHere = !prev.deleted && lp !== prev.path;
+    let out = renamedHere ? lp : meta.path;
+    if (out !== lp) {
+      if (this.pathTaken(out)) out = numberedPath(out, (p) => this.pathTaken(p));
+      await this.moveLocal(lp, out);
+      this.log("rename", out);
+    }
+    const changedHere = prev.deleted || local.sha !== prev.sha256;
+    if (!changedHere) {
+      if (local.sha !== remoteSha) {
+        await this.writeLocal(out, content, remoteText);
+        this.log("download", out);
+      }
+    } else if (local.sha !== remoteSha) {
+      await this.resolveBoth(out, local, prev.deleted ? "" : (prev.base ?? ""), content, remoteText, meta);
+    }
+    record(out);
+  }
+
+  /** Both sides changed the file at `path` (design 8.3). */
+  private async resolveBoth(path: string, local: LocalEntry, base: string, content: Uint8Array, remoteText: string | null, meta: FileMeta) {
+    const localBytes = new Uint8Array(await this.vault.adapter.readBinary(path));
+    const localText = remoteText !== null ? asText(localBytes) : null;
+    if (remoteText !== null && localText !== null) {
+      const merged = mergeText(base, localText, remoteText);
+      if (merged.clean) {
+        if (merged.text !== localText) await this.writeLocal(path, te.encode(merged.text), merged.text);
+        this.log("download", path);
+        return;
+      }
+      const copy = conflictCopyPath(path, this.deviceName, new Date(this.now()), (p) => this.pathTaken(p));
+      await this.writeLocal(copy, content, remoteText);
+      this.noteConflict(path, copy);
+      return;
+    }
+    const copy = conflictCopyPath(path, this.deviceName, new Date(this.now()), (p) => this.pathTaken(p));
+    if (meta.mtime > local.mtime) {
+      await this.writeLocal(copy, localBytes, null);
+      await this.writeLocal(path, content, null);
+    } else {
+      await this.writeLocal(copy, content, null);
+    }
+    this.noteConflict(path, copy);
+  }
+
+  private noteConflict(path: string, copyPath: string) {
+    this.conflicts.unshift({ path, copyPath, time: this.now() });
+    this.log("conflict", copyPath);
+  }
+
+  private trackedAt(path: string): string | undefined {
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (!e.deleted && this.localPathOf(id) === path) return id;
+    }
+    return undefined;
+  }
+
+  private pathTaken(path: string): boolean {
+    if (this.vault.getAbstractFileByPath(path)) return true;
+    return this.trackedAt(path) !== undefined;
+  }
+
+  private async removeEmptyFolders(paths: Set<string>) {
+    const sorted = [...paths].sort((a, b) => b.length - a.length);
+    this.applying = true;
+    try {
+      for (const p of sorted) {
+        if (this.trackedAt(p)) continue;
+        const f = this.vault.getAbstractFileByPath(p);
+        if (f instanceof TFolder && f.children.length === 0) await this.vault.delete(f);
+      }
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  // ----- local file access -----
+
+  private async readLocal(path: string): Promise<LocalEntry | null> {
+    const st = await this.vault.adapter.stat(path);
+    if (!st) return null;
+    if (st.type === "folder") return { path, kind: "folder", sha: "", mtime: st.mtime, size: 0 };
+    return { path, kind: "file", sha: await this.hashOf(path, st.mtime, st.size), mtime: st.mtime, size: st.size };
+  }
+
+  private async hashOf(path: string, mtime: number, size: number): Promise<string> {
+    const c = this.hashCache.get(path);
+    if (c && c.mtime === mtime && c.size === size) return c.sha;
+    const bytes = new Uint8Array(await this.vault.adapter.readBinary(path));
+    const sha = b64u(sha256(bytes));
+    this.hashCache.set(path, { mtime, size: bytes.length, sha });
+    return sha;
+  }
+
+  private async ensureAdapterParents(path: string) {
+    const dir = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    if (dir && !(await this.vault.adapter.exists(dir))) await this.vault.adapter.mkdir(dir);
+  }
+
+  private async ensureLocalFolder(path: string) {
+    if (this.isConfigPath(path)) {
+      if (!(await this.vault.adapter.exists(path))) await this.vault.adapter.mkdir(path);
+      return;
+    }
+    if (!this.vault.getAbstractFileByPath(path)) await this.vault.createFolder(path);
+  }
+
+  /** Write bytes received from sync. Text goes through the vault as a string
+   * only when it round-trips exactly, so bytes on disk match the sender's. */
+  private async writeLocal(path: string, bytes: Uint8Array, text: string | null) {
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    if (this.isConfigPath(path)) {
+      await this.ensureAdapterParents(path);
+      if (text !== null) await this.vault.adapter.write(path, text);
+      else await this.vault.adapter.writeBinary(path, buf);
+    } else {
+      await this.vault.writeFromSync(path, text ?? buf);
+    }
+    this.hashCache.delete(path);
+  }
+
+  private async moveLocal(from: string, to: string) {
+    const f = this.vault.getAbstractFileByPath(from);
+    if (f && !this.isConfigPath(from) && !this.isConfigPath(to)) {
+      await this.vault.rename(f, to);
+    } else {
+      await this.ensureAdapterParents(to);
+      await this.vault.adapter.rename(from, to);
+    }
+    this.hashCache.delete(from);
+  }
+
+  private async deleteLocal(path: string) {
+    const f = this.vault.getAbstractFileByPath(path);
+    if (f instanceof TFile) await this.vault.delete(f);
+    else if (await this.vault.adapter.exists(path)) await this.vault.adapter.remove(path);
+    this.hashCache.delete(path);
+  }
+
+  /** Every syncable file and folder on disk, with content hashes. */
+  private async scanLocal(): Promise<Map<string, LocalEntry>> {
+    const out = new Map<string, LocalEntry>();
+    for (const f of this.vault.getAllLoadedFiles()) {
+      if (f.path === "/" || f.path === "") continue;
+      if (f instanceof TFolder) {
+        if (this.syncable(f.path, "folder")) out.set(f.path, { path: f.path, kind: "folder", sha: "", mtime: 0, size: 0 });
+      } else if (f instanceof TFile && this.syncable(f.path, "file")) {
+        const entry = await this.readLocal(f.path);
+        if (entry) out.set(f.path, entry);
+      }
+    }
+    const walk = async (dir: string) => {
+      if (!(await this.vault.adapter.exists(dir))) return;
+      const listed = await this.vault.adapter.list(dir);
+      for (const p of listed.files) {
+        if (!this.syncable(p, "file")) continue;
+        const entry = await this.readLocal(p);
+        if (entry) out.set(p, entry);
+      }
+      for (const sub of listed.folders) {
+        const rest = sub.slice(this.configDir.length + 1);
+        if (rest.startsWith("themes") || rest.startsWith("snippets")) await walk(sub);
+      }
+    };
+    await walk(this.configDir);
+    return out;
+  }
+
+  // ----- pushing -----
+
+  /** Compare disk with the synced state and decide what to upload. */
+  private reconcile(local: Map<string, LocalEntry>): Op[] {
+    const ops: Op[] = [];
+    const claimed = new Set<string>();
+    const missing: string[] = [];
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (!this.syncable(e.path, e.kind)) continue;
+      const lp = this.localPathOf(id);
+      const l = local.get(lp);
+      if (e.deleted) {
+        if (l && l.kind === e.kind && !claimed.has(lp) && this.trackedAt(lp) === undefined) {
+          claimed.add(lp);
+          ops.push({ fileId: id, path: lp, kind: l.kind, deleted: false, baseVersion: e.version, local: l });
+        }
+        continue;
+      }
+      if (l && l.kind === e.kind && !claimed.has(lp)) {
+        claimed.add(lp);
+        if (lp !== e.path || (l.kind === "file" && l.sha !== e.sha256)) {
+          ops.push({ fileId: id, path: lp, kind: l.kind, deleted: false, baseVersion: e.version, local: l });
+        }
+      } else {
+        missing.push(id);
+      }
+    }
+    for (const [p, l] of local) {
+      if (claimed.has(p)) continue;
+      const i = missing.findIndex((id) => {
+        const e = this.st.files[id]!;
+        return e.kind === l.kind && (l.kind === "file" ? e.sha256 === l.sha : e.path.split("/").pop() === p.split("/").pop());
+      });
+      if (i >= 0) {
+        const id = missing.splice(i, 1)[0]!;
+        ops.push({ fileId: id, path: p, kind: l.kind, deleted: false, baseVersion: this.st.files[id]!.version, local: l });
+      } else {
+        ops.push({ fileId: randomId(), path: p, kind: l.kind, deleted: false, baseVersion: 0, local: l });
+      }
+    }
+    for (const id of missing) {
+      const e = this.st.files[id]!;
+      ops.push({ fileId: id, path: this.localPathOf(id), kind: e.kind, deleted: true, baseVersion: e.version });
+    }
+    // Folders first so parents exist on other devices before their files;
+    // deletions of files before their folders.
+    return ops.sort((a, b) => {
+      if (a.deleted !== b.deleted) return a.deleted ? 1 : -1;
+      if (a.kind !== b.kind) return (a.kind === "folder") !== a.deleted ? -1 : 1;
+      return a.path.localeCompare(b.path);
+    });
+  }
+
+  private async push(flush: boolean): Promise<{ stale: boolean; deferred: boolean; committed: boolean }> {
+    const local = await this.scanLocal();
+    let ops = this.reconcile(local);
+    let deferred = false;
+    if (!flush) {
+      const now = this.now();
+      ops = ops.filter((op) => {
+        const t = this.lastEdit.get(op.path);
+        const settled = t === undefined || now - t >= this.debounceMs;
+        if (!settled) deferred = true;
+        return settled;
+      });
+    }
+    ops = ops.filter((op) => !(op.local && this.oversized.get(op.path) === op.local.sha));
+    for (const path of [...this.fileErrors.keys()]) {
+      if (!this.oversized.has(path)) this.fileErrors.delete(path);
+      else if (!local.has(path) || local.get(path)!.sha !== this.oversized.get(path)) {
+        this.oversized.delete(path);
+        this.fileErrors.delete(path);
+      }
+    }
+    this.setStatus({ pending: ops.length });
+    if (ops.length === 0) return { stale: false, deferred, committed: false };
+
+    const epoch = this.keys.currentEpoch;
+    const key = this.keys.epochs.get(epoch)!;
+    let stale = false;
+    let committed = false;
+    const batch: { op: Op; change: ChangeInput; entry: SyncedFile }[] = [];
+    const flushBatch = async () => {
+      if (batch.length === 0) return;
+      const results = await this.api.commit(this.vaultId, batch.map((b) => b.change));
+      results.forEach((r, i) => {
+        const { op, entry } = batch[i]!;
+        if (r.ok) {
+          committed = true;
+          this.st.files[op.fileId] = { ...entry, version: r.version! };
+          if (this.pendingPathOf(op.fileId) === op.path || op.deleted) this.clearPending(op.fileId);
+          this.lastEdit.delete(op.path);
+          this.log(op.deleted ? "delete" : "upload", op.path);
+          this.status.pending = Math.max(0, this.status.pending - 1);
+        } else if (r.error === "stale") {
+          stale = true;
+        } else {
+          this.fileErrors.set(op.path, `The server refused this file (${r.error})`);
+        }
+      });
+      batch.length = 0;
+      await this.store.save(this.st);
+      this.setStatus({});
+    };
+
+    for (const op of ops) {
+      const version = op.baseVersion + 1;
+      let meta: FileMeta;
+      let blobId: string | null = null;
+      let contentHash: string | null = null;
+      let base: string | undefined;
+      if (op.deleted) {
+        meta = { path: op.path, kind: op.kind, size: 0, mtime: this.now(), sha256: null, blobId: null };
+      } else if (op.kind === "folder") {
+        meta = { path: op.path, kind: "folder", size: 0, mtime: op.local!.mtime, sha256: null, blobId: null };
+      } else {
+        const bytes = new Uint8Array(await this.vault.adapter.readBinary(op.path));
+        const sha = b64u(sha256(bytes));
+        blobId = randomId();
+        const ct = encrypt(key, bytes, `${this.vaultId}|${op.fileId}|${blobId}`);
+        try {
+          await this.api.putBlob(this.vaultId, blobId, ct);
+        } catch (e) {
+          if (e instanceof SyncApiError && e.code === "too_large") {
+            this.oversized.set(op.path, sha);
+            this.fileErrors.set(op.path, "This file is larger than the server allows");
+            continue;
+          }
+          throw e;
+        }
+        contentHash = b64u(sha256(ct));
+        meta = { path: op.path, kind: "file", size: bytes.length, mtime: op.local!.mtime, sha256: sha, blobId };
+        if (isMergeable(op.path)) {
+          const t = asText(bytes);
+          if (t !== null) base = t;
+        }
+      }
+      const metaCt = encrypt(key, te.encode(canonicalJson(meta)), `${this.vaultId}|${op.fileId}|${version}`);
+      const record: ChangeRecord = {
+        vaultId: this.vaultId,
+        fileId: op.fileId,
+        version,
+        baseVersion: op.baseVersion,
+        epoch,
+        deleted: op.deleted,
+        metaHash: b64u(sha256(metaCt)),
+        contentHash,
+        userId: this.account.userId,
+        membershipVersion: this.keys.membershipVersion,
+      };
+      const entry: SyncedFile = {
+        path: op.path,
+        version,
+        sha256: meta.sha256 ?? "",
+        kind: op.kind,
+        mtime: meta.mtime,
+        ...(op.deleted ? { deleted: true } : {}),
+        ...(base !== undefined ? { base } : {}),
+      };
+      batch.push({
+        op,
+        entry,
+        change: {
+          fileId: op.fileId,
+          baseVersion: op.baseVersion,
+          epoch,
+          deleted: op.deleted,
+          meta: b64u(metaCt),
+          contentBlobId: blobId,
+          membershipVersion: this.keys.membershipVersion,
+          signature: b64u(sign(CHANGE_DOMAIN, record, this.account.keys.signPrivate)),
+        },
+      });
+      if (batch.length >= 100) await flushBatch();
+    }
+    await flushBatch();
+    return { stale, deferred, committed };
+  }
+}
+
+// ----- connecting a vault (design 8.5) -----
+
+interface ConnectBase {
+  vault: Vault;
+  api: SyncApi;
+  account: SyncAccount;
+  state: SyncState;
+  deviceName: string;
+  options: SyncOptions;
+  debounceMs?: number;
+  pollMs?: number;
+  now?: () => number;
+}
+
+/** Create a remote vault from this folder and upload everything. */
+export async function connectNewVault(opts: ConnectBase & { name: string }): Promise<{ engine: SyncEngine; vaultId: string }> {
+  const { vaultId, keys } = await createRemoteVault(opts.api, opts.account, opts.name);
+  await opts.state.save({ vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
+  const engine = new SyncEngine({ ...opts, keys });
+  await engine.start();
+  return { engine, vaultId };
+}
+
+/** Download a remote vault into this folder. Files already here are merged
+ * with the remote ones (identical files match), never overwritten. */
+export async function connectExistingVault(opts: ConnectBase & { vaultId: string }): Promise<SyncEngine> {
+  const keys = await loadVaultKeys(opts.api, opts.account, opts.vaultId);
+  if (!(await opts.state.load(opts.vaultId))) {
+    await opts.state.save({ vaultId: opts.vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
+  }
+  const engine = new SyncEngine({ ...opts, keys });
+  await engine.start();
+  return engine;
+}

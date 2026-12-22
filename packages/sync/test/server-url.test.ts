@@ -1,0 +1,25 @@
+import { describe, expect, it } from "vitest";
+import { normalizeServerUrl } from "../src/server-url";
+
+describe("normalizeServerUrl", () => {
+  it("accepts https and trims trailing slashes", () => {
+    expect(normalizeServerUrl(" https://sync.example.com/ ")).toBe("https://sync.example.com");
+    expect(normalizeServerUrl("https://example.com/tessera/")).toBe("https://example.com/tessera");
+    expect(normalizeServerUrl("sync.example.com")).toBe("https://sync.example.com");
+  });
+
+  it("allows plain http only on this machine and private networks", () => {
+    for (const ok of ["http://localhost:8484", "http://127.0.0.1:8484", "http://10.0.2.2:8484", "http://192.168.1.20", "http://10.1.2.3", "http://172.16.0.5", "http://172.31.255.1", "http://[::1]:8484", "http://nas.local"]) {
+      expect(normalizeServerUrl(ok), ok).toBe(ok.replace(/\/$/, ""));
+    }
+    for (const bad of ["http://sync.example.com", "http://8.8.8.8", "http://172.32.0.1", "http://11.0.0.1"]) {
+      expect(() => normalizeServerUrl(bad), bad).toThrow(/https/);
+    }
+  });
+
+  it("rejects other schemes and junk", () => {
+    expect(() => normalizeServerUrl("ftp://x.example")).toThrow();
+    expect(() => normalizeServerUrl("")).toThrow();
+    expect(() => normalizeServerUrl("https://")).toThrow();
+  });
+});

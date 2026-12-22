@@ -1,0 +1,20 @@
+{
+  "name": "@tessera-notes/sync",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tessera-notes/core": "workspace:*",
+    "@tessera-notes/markdown": "workspace:*",
+    "libsodium-wrappers-sumo": "^0.8.4"
+  },
+  "devDependencies": {
+    "@types/libsodium-wrappers-sumo": "^0.8.2"
+  }
+}
