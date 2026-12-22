@@ -10,6 +10,8 @@ import {
   Vault,
 } from "@tessera-notes/core";
 import { getLinkpath, parseLinktext } from "@tessera-notes/markdown";
+import { IdbMetadataStore } from "./cache/idb-store";
+import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
 import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
@@ -74,7 +76,10 @@ export class TesseraApp {
     const adapter = platform.createAdapter(vaultPath);
     this.vault = new Vault(adapter);
     this.config = new ConfigStore(adapter);
-    this.metadataCache = new MetadataCache(this.vault);
+    this.metadataCache = new MetadataCache(this.vault, {
+      store: typeof indexedDB !== "undefined" ? new IdbMetadataStore(vaultPath) : undefined,
+      parseMany: typeof Worker !== "undefined" ? parseManyInWorker : undefined,
+    });
     this.fileManager = new FileManager(
       this.vault,
       this.metadataCache,
@@ -121,6 +126,7 @@ export class TesseraApp {
   }
 
   close() {
+    void this.metadataCache.flush();
     for (const c of this.cleanups) c();
     this.workspace.closeAll();
     this.vault.close();

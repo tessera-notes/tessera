@@ -41,4 +41,9 @@ startTessera(document.getElementById("app")!, {
     await fsp.writeFile(await recentFile(), JSON.stringify(list, null, 2));
   },
   initialVault: () => env("TESSERA_OPEN_VAULT") ?? null,
+  onBeforeClose: (save) => {
+    ipcRenderer.on("app:before-close", () => {
+      void save().finally(() => ipcRenderer.send("app:ready-to-close"));
+    });
+  },
 });

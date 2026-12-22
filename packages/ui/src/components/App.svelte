@@ -39,6 +39,11 @@
   onMount(() => {
     const initial = platform.initialVault?.();
     if (initial) void open(initial);
+    platform.onBeforeClose?.(async () => {
+      if (!app) return;
+      await app.workspace.flushAll();
+      await app.metadataCache.flush();
+    });
   });
 
   // Body classes and appearance settings, as Obsidian applies them.

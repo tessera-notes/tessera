@@ -89,3 +89,49 @@ describe("fileToLinktext", () => {
     expect(cache.fileToLinktext(vault.getFileByPath("Img/pic.png")!, "Home.md")).toBe("pic.png");
   });
 });
+
+describe("persisted cache", () => {
+  class MemStore {
+    data = new Map<string, import("../src/index").StoredMetadata>();
+    async load() {
+      return new Map(this.data);
+    }
+    async save(entries: Map<string, import("../src/index").StoredMetadata | null>) {
+      for (const [k, v] of entries) {
+        if (v) this.data.set(k, v);
+        else this.data.delete(k);
+      }
+    }
+  }
+
+  test("unchanged files are not read again; changed and removed ones are handled", async () => {
+    const adapter = new MemoryAdapter({ "a.md": "[[b]]", "b.md": "#x", "c.md": "gone soon" });
+    const store = new MemStore();
+    const v1 = new Vault(adapter);
+    await v1.load();
+    const c1 = new MetadataCache(v1, { store });
+    await c1.initialize();
+    await c1.flush();
+    expect([...store.data.keys()].sort()).toEqual(["a.md", "b.md", "c.md"]);
+
+    await adapter.write("b.md", "#y");
+    await adapter.remove("c.md");
+    const v2 = new Vault(adapter);
+    await v2.load();
+    let parsed: string[] = [];
+    const c2 = new MetadataCache(v2, {
+      store,
+      parseMany: async (texts) => {
+        parsed = texts;
+        const { extractMetadata } = await import("@tessera-notes/markdown");
+        return texts.map((t) => extractMetadata(t));
+      },
+    });
+    await c2.initialize();
+    await c2.flush();
+    expect(parsed).toEqual(["#y"]);
+    expect(c2.getCache("b.md")?.tags?.[0]?.tag).toBe("#y");
+    expect(c2.resolvedLinks["a.md"]).toEqual({ "b.md": 1 });
+    expect([...store.data.keys()].sort()).toEqual(["a.md", "b.md"]);
+  });
+});

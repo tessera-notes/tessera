@@ -42,6 +42,24 @@ function createWindow(): BrowserWindow {
   });
 
   win.once("ready-to-show", () => win.show());
+
+  // Let the renderer save unsaved edits before the window closes.
+  let readyToClose = false;
+  win.on("close", (e) => {
+    if (readyToClose || win.webContents.isDestroyed()) return;
+    e.preventDefault();
+    win.webContents.send("app:before-close");
+    // Never hang on a broken renderer.
+    setTimeout(() => {
+      readyToClose = true;
+      if (!win.isDestroyed()) win.close();
+    }, 5000);
+  });
+  ipcMain.on("app:ready-to-close", (event) => {
+    if (event.sender !== win.webContents) return;
+    readyToClose = true;
+    if (!win.isDestroyed()) win.close();
+  });
   if (process.env["TESSERA_LOG_RENDERER"]) {
     win.webContents.on("console-message", (e) => console.log(`[renderer] ${e.message}`));
   }

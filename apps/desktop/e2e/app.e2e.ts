@@ -85,7 +85,9 @@ describe("desktop app", () => {
     await win.keyboard.press("Control+e");
     await win.click(".markdown-preview-view a.internal-link");
     await win.waitForFunction(() =>
-      document.querySelector(".workspace-tab-header.is-active")?.textContent?.includes("Other"),
+      document
+        .querySelector(".mod-root .workspace-tab-header.is-active")
+        ?.textContent?.includes("Other"),
     );
   });
 
@@ -116,5 +118,17 @@ describe("desktop app", () => {
       undefined,
       { timeout: 5000 },
     );
+  });
+});
+
+describe("closing", () => {
+  test("edits typed just before closing the window are saved", async () => {
+    await launch();
+    await open("Other.md");
+    await win.click(".workspace-leaf.mod-active .cm-content");
+    await win.keyboard.press("Control+End");
+    await win.keyboard.type("last words");
+    await app.close();
+    expect(await read("Other.md")).toBe("Other note\nlast words");
   });
 });

@@ -10,6 +10,26 @@ import { Events } from "./events";
 import { dirname, extname, joinPath, normalizePath } from "./path";
 import { type TAbstractFile, TFile, type Vault } from "./vault";
 
+/** Metadata as stored between sessions, keyed by path. */
+export interface StoredMetadata {
+  mtime: number;
+  size: number;
+  meta: CachedMetadata;
+}
+
+/** Where the cache is kept between sessions (IndexedDB in the app). */
+export interface MetadataStore {
+  load(): Promise<Map<string, StoredMetadata>>;
+  /** Save entries; a null value removes that path. */
+  save(entries: Map<string, StoredMetadata | null>): Promise<void>;
+}
+
+export interface MetadataCacheOptions {
+  store?: MetadataStore;
+  /** Parse many notes at once, for example in a worker. Defaults to parsing in place. */
+  parseMany?: (texts: string[]) => Promise<CachedMetadata[]>;
+}
+
 export type LinkCounts = Record<string, Record<string, number>>;
 
 export type NewLinkFormat = "shortest" | "relative" | "absolute";
@@ -41,23 +61,46 @@ export class MetadataCache extends Events<CacheEvents> {
   unresolvedLinks: LinkCounts = {};
   private initialized = false;
 
-  constructor(readonly vault: Vault) {
+  private readonly store: MetadataStore | null;
+  private readonly parseMany: (texts: string[]) => Promise<CachedMetadata[]>;
+  private pendingSaves = new Map<string, StoredMetadata | null>();
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    readonly vault: Vault,
+    opts: MetadataCacheOptions = {},
+  ) {
     super();
+    this.store = opts.store ?? null;
+    this.parseMany = opts.parseMany ?? (async (texts) => texts.map((t) => extractMetadata(t)));
   }
 
-  /** Parse every Markdown file and resolve all links. */
+  /**
+   * Build metadata for every Markdown file and resolve all links. Files unchanged since the
+   * last session (same mtime and size) come from the store without being read.
+   */
   async initialize(): Promise<void> {
     this.rebuildIndex();
     const files = this.vault.getMarkdownFiles();
-    const BATCH = 64;
-    for (let i = 0; i < files.length; i += BATCH) {
-      await Promise.all(
-        files.slice(i, i + BATCH).map(async (f) => {
-          const data = await this.vault.cachedRead(f);
-          this.caches.set(f.path, extractMetadata(data));
-        }),
-      );
+    const stored = this.store ? await this.store.load().catch(() => new Map()) : new Map();
+    const stale: TFile[] = [];
+    for (const f of files) {
+      const s = stored.get(f.path);
+      if (s && s.mtime === f.stat.mtime && s.size === f.stat.size) this.caches.set(f.path, s.meta);
+      else stale.push(f);
     }
+    const BATCH = 200;
+    for (let i = 0; i < stale.length; i += BATCH) {
+      const batch = stale.slice(i, i + BATCH);
+      const texts = await Promise.all(batch.map((f) => this.vault.cachedRead(f)));
+      const metas = await this.parseMany(texts);
+      batch.forEach((f, j) => {
+        this.caches.set(f.path, metas[j]!);
+        this.queueSave(f);
+      });
+    }
+    // Forget files that no longer exist.
+    for (const path of stored.keys()) if (!this.caches.has(path)) this.queueRemove(path);
     this.resolveAll();
     this.initialized = true;
     this.vault.on("create", (f) => this.onCreate(f));
@@ -80,6 +123,7 @@ export class MetadataCache extends Events<CacheEvents> {
     const text = data ?? (await this.vault.cachedRead(file));
     const cache = extractMetadata(text);
     this.caches.set(file.path, cache);
+    this.queueSave(file);
     this.resolveFile(file.path);
     this.trigger("changed", file, text, cache);
     this.trigger("resolve", file);
@@ -238,6 +282,7 @@ export class MetadataCache extends Events<CacheEvents> {
     for (const path of paths) {
       const prev = this.caches.get(path) ?? null;
       this.caches.delete(path);
+      this.queueRemove(path);
       delete this.resolvedLinks[path];
       delete this.unresolvedLinks[path];
       if (f instanceof TFile) this.trigger("deleted", f, prev);
@@ -260,11 +305,44 @@ export class MetadataCache extends Events<CacheEvents> {
       if (c) {
         this.caches.delete(from);
         this.caches.set(to, c);
+        this.queueRemove(from);
+        const file = this.vault.getFileByPath(to);
+        if (file) this.queueSave(file);
       }
     }
     this.rebuildIndex();
     this.resolveAll();
     this.trigger("resolved");
+  }
+
+  // ----- persistence -----
+
+  private queueSave(file: TFile) {
+    const meta = this.caches.get(file.path);
+    if (!this.store || !meta) return;
+    this.pendingSaves.set(file.path, { mtime: file.stat.mtime, size: file.stat.size, meta });
+    this.scheduleFlush();
+  }
+
+  private queueRemove(path: string) {
+    if (!this.store) return;
+    this.pendingSaves.set(path, null);
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => void this.flush(), 1000);
+  }
+
+  /** Write pending cache changes to the store now. */
+  async flush(): Promise<void> {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    if (!this.store || this.pendingSaves.size === 0) return;
+    const batch = this.pendingSaves;
+    this.pendingSaves = new Map();
+    await this.store.save(batch).catch(() => {});
   }
 
   get isInitialized() {

@@ -200,6 +200,13 @@ export class Workspace {
     this.version++;
   }
 
+  /** Save unsaved edits in every open note. */
+  async flushAll() {
+    await Promise.all(
+      this.leaves.map((l) => (l.view instanceof MarkdownView ? l.view.flush() : Promise.resolve())),
+    );
+  }
+
   closeAll() {
     for (const l of this.leaves) void l.view.onClose();
     this.leaves = [];
