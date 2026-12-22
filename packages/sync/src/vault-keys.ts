@@ -133,11 +133,16 @@ export async function loadVaultKeys(
     if (i === 0) {
       if (r.op !== "create" || r.role !== "owner") throw new TrustError("The first membership record must create the vault");
       if (!verify(MEMBERSHIP_DOMAIN, r, sig, recordKeys.signPublic)) throw new TrustError("Bad signature on the vault's first record");
+      if (pinnedOwnerSignPublic) {
+        if (!eq(recordKeys.signPublic, pinnedOwnerSignPublic)) throw new TrustError("The vault owner's key changed");
+      } else if (r.userId !== account.userId) {
+        // Without a pinned owner key (invites bring one in milestone 2) only
+        // the user's own vaults are trusted; the server cannot be allowed to
+        // name some other owner.
+        throw new TrustError("The vault's owner is not you and no owner key was pinned for it");
+      }
       if (r.userId === account.userId && !(eq(recordKeys.signPublic, account.keys.signPublic) && eq(recordKeys.boxPublic, account.keys.boxPublic))) {
         throw new TrustError("The vault claims to be yours with keys that are not yours");
-      }
-      if (pinnedOwnerSignPublic && !eq(recordKeys.signPublic, pinnedOwnerSignPublic)) {
-        throw new TrustError("The vault owner's key changed");
       }
       ownerId = r.userId;
       members.set(r.userId, { role: "owner", ...recordKeys });

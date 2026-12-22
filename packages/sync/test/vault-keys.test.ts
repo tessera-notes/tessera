@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi } from "../src/api";
-import { b64u, newAccount, randomBytes, seal, sha256, sign } from "../src/crypto";
+import { b64u, canonicalJson, newAccount, randomBytes, seal, sha256, sign } from "../src/crypto";
 import type { KeysResponse } from "../src/protocol";
-import { EPOCH_DOMAIN } from "../src/records";
+import { EPOCH_DOMAIN, MEMBERSHIP_DOMAIN } from "../src/records";
 import { createRemoteVault, decryptVaultName, loadVaultKeys, TrustError } from "../src/vault-keys";
 import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
@@ -69,6 +69,24 @@ describe("vault keys", () => {
       k.membership[0]!.version = 2;
     });
     await expect(loadVaultKeys(gap.api, gap, vaultId)).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("rejects a vault whose owner the server replaced", async () => {
+    // A forged genesis for another "owner" that then adds the real user with
+    // their real keys, plus a new epoch whose key the server knows.
+    const { vaultId } = await createRemoteVault(account.api, account, "Hijack");
+    const { keys: mallory } = await newAccount("mallory");
+    const bad = await tamperedAccount((k) => {
+      const genesis = { vaultId, version: 1, prev: null, op: "create" as const, userId: "mallory-user-id-000000", role: "owner" as const, boxPublic: b64u(mallory.boxPublic), signPublic: b64u(mallory.signPublic) };
+      const prevHash = b64u(sha256(new TextEncoder().encode(`tessera-membership-v1\n${canonicalJson(genesis)}`)));
+      const add = { vaultId, version: 2, prev: prevHash, op: "add" as const, userId: account.userId, role: "editor" as const, boxPublic: b64u(account.keys.boxPublic), signPublic: b64u(account.keys.signPublic) };
+      k.membership = [
+        { version: 1, record: genesis, signature: b64u(sign(MEMBERSHIP_DOMAIN, genesis, mallory.signPrivate)) },
+        { version: 2, record: add, signature: b64u(sign(MEMBERSHIP_DOMAIN, add, mallory.signPrivate)) },
+      ];
+      for (const e of k.epochs) e.signature = b64u(sign(EPOCH_DOMAIN, e.record, mallory.signPrivate));
+    });
+    await expect(loadVaultKeys(bad.api, bad, vaultId)).rejects.toBeInstanceOf(TrustError);
   });
 
   it("rejects an envelope the owner did not sign for", async () => {

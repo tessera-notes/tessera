@@ -81,7 +81,17 @@ export async function deriveAccountKeys(
   kdf: KdfParams = KDF,
 ): Promise<{ masterKey: Uint8Array; authKey: Uint8Array }> {
   await sodiumReady();
+  // The server tells us these on login; never accept weaker ones (a hostile
+  // server could then crack the password cheaply) or huge ones (exhausting
+  // a phone's memory).
   if (kdf.alg !== "argon2id13") throw new Error(`Unsupported key derivation: ${kdf.alg}`);
+  if (
+    !(kdf.memKiB >= KDF.memKiB && kdf.memKiB <= 1024 * 1024) ||
+    !(kdf.ops >= KDF.ops && kdf.ops <= 10) ||
+    !(kdf.par >= 1 && kdf.par <= 8)
+  ) {
+    throw new Error("The server asked for unsafe key derivation settings");
+  }
   const out = sodium.crypto_pwhash(
     64,
     password,

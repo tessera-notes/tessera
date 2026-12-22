@@ -49,6 +49,21 @@ describe("account keys", () => {
   });
 });
 
+describe("key derivation parameters", () => {
+  it("refuses parameters weaker than the defaults or absurdly large ones", async () => {
+    const salt = new Uint8Array(16);
+    for (const kdf of [
+      { alg: "argon2id13", memKiB: 8, ops: 1, par: 1 },
+      { alg: "argon2id13", memKiB: 65536, ops: 2, par: 1 },
+      { alg: "argon2id13", memKiB: 4 * 1024 * 1024, ops: 3, par: 1 },
+      { alg: "argon2id13", memKiB: 65536, ops: 100, par: 1 },
+    ]) {
+      await expect(deriveAccountKeys("pw", salt, kdf), JSON.stringify(kdf)).rejects.toThrow(/key derivation/i);
+    }
+    await expect(deriveAccountKeys("pw", salt, { alg: "argon2id13", memKiB: 131072, ops: 4, par: 1 })).resolves.toBeDefined();
+  });
+});
+
 describe("encryption", () => {
   const key = new Uint8Array(32).fill(7);
   it("round trips and binds the associated data", async () => {
