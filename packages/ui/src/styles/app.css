@@ -1049,3 +1049,23 @@ select.dropdown:focus {
   box-shadow: var(--shadow-l);
   padding-top: env(safe-area-inset-top);
 }
+
+/* ---------- page previews ---------- */
+
+.popover.hover-popover {
+  position: fixed;
+  z-index: 35;
+  overflow: auto;
+  max-height: 400px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-l);
+}
+.popover.hover-popover .markdown-preview-view {
+  padding: 12px 20px;
+  font-size: calc(var(--font-text-size) * 0.9);
+}
+.popover-unresolved {
+  color: var(--text-muted);
+}

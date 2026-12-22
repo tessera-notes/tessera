@@ -15,6 +15,7 @@ import { parseManyInWorker } from "./cache/worker-parser";
 import { CommandManager, parseHotkeyOverrides } from "./commands";
 import { registerCoreCommands } from "./core-commands";
 import type { Platform } from "./platform";
+import { VaultIndex } from "./vault-index";
 import { Workspace } from "./workspace.svelte";
 
 export interface Notice {
@@ -49,6 +50,7 @@ export class TesseraApp {
   readonly config: ConfigStore;
   readonly workspace: Workspace;
   readonly commands: CommandManager;
+  readonly index: VaultIndex;
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
   /** The search pane's query. */
@@ -91,6 +93,7 @@ export class TesseraApp {
           "Update",
         ),
     );
+    this.index = new VaultIndex(this.vault, this.metadataCache);
     this.workspace = new Workspace(this);
     this.commands = new CommandManager(platform.os === "mac");
   }

@@ -34,6 +34,12 @@ export interface EditorHost {
   saveAttachment(name: string, data: ArrayBuffer): Promise<string | null>;
   /** Link text to insert when a vault file is dragged in (for example from the file explorer). */
   linkForVaultPath(path: string): string | null;
+  /** Tags used in the vault (without "#"), most used first. */
+  suggestTags(query: string): string[];
+  /** Property names used in the vault's frontmatter. */
+  suggestPropertyNames(query: string): string[];
+  /** Values used for a property across the vault. */
+  suggestPropertyValues(name: string, query: string): string[];
 }
 
 /** Drag data type used when dragging vault files inside the app. */
@@ -64,6 +70,9 @@ export const nullHost: EditorHost = {
   suggestLinks: () => [],
   saveAttachment: async () => null,
   linkForVaultPath: () => null,
+  suggestTags: () => [],
+  suggestPropertyNames: () => [],
+  suggestPropertyValues: () => [],
 };
 
 export const editorHost = Facet.define<EditorHost, EditorHost>({

@@ -70,6 +70,10 @@ startTessera(document.getElementById("app")!, {
       data: JSON.stringify(list),
     });
   },
+  // Android may stop the app at any time after it goes to the background, so save then.
+  onBeforeClose: (save) => {
+    void CapApp.addListener("pause", () => void save());
+  },
   onResume: (cb) => {
     resumeCallbacks.add(cb);
     return () => resumeCallbacks.delete(cb);

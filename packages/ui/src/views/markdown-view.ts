@@ -289,6 +289,7 @@ export class MarkdownView implements View {
   // ----- title -----
 
   private updateTitle() {
+    if (this.file) this.containerEl.dataset["sourcePath"] = this.file.path;
     const name = this.getDisplayText();
     this.titleEl.textContent = name;
     if (document.activeElement !== this.inlineTitleEl) this.inlineTitleEl.textContent = name;
@@ -359,6 +360,9 @@ export class MarkdownView implements View {
         const file = await app.vault.createBinary(path, data);
         return app.fileManager.generateMarkdownLink(file, src());
       },
+      suggestTags: (q) => app.index.suggestTags(q),
+      suggestPropertyNames: (q) => app.index.suggestPropertyNames(q),
+      suggestPropertyValues: (name, q) => app.index.suggestPropertyValues(name, q),
       linkForVaultPath: (path) => {
         const file = app.vault.getFileByPath(path);
         return file ? app.fileManager.generateMarkdownLink(file, src()) : null;

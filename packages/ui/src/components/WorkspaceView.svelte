@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
+  import { installHoverPreview } from "../hover-preview";
   import type { Leaf, View } from "../workspace.svelte";
   import { MarkdownView } from "../views/markdown-view";
   import CommandPalette from "./CommandPalette.svelte";
@@ -47,6 +48,8 @@
     const id = setInterval(() => tick++, 1500);
     return () => clearInterval(id);
   });
+
+  $effect(() => installHoverPreview(app, document.body));
 
   // Hotkeys run before the editor sees the key, so user bindings from hotkeys.json win.
   $effect(() => {
