@@ -713,7 +713,8 @@ select.dropdown:focus {
   width: min(85vw, 340px);
   z-index: 20;
   box-shadow: var(--shadow-l);
-  padding-top: env(safe-area-inset-top);
+  padding-top: var(--tessera-inset-top);
+  padding-bottom: var(--tessera-inset-bottom);
 }
 .mobile-drawer-backdrop {
   position: fixed;
@@ -733,8 +734,7 @@ select.dropdown:focus {
   font-size: var(--font-ui-medium);
 }
 .is-mobile .mobile-top-bar {
-  padding-top: env(safe-area-inset-top);
-  height: calc(var(--header-height) + 8px + env(safe-area-inset-top));
+  height: calc(var(--header-height) + 8px);
   background: var(--background-primary);
   border-bottom: 1px solid var(--divider-color);
 }
@@ -1047,7 +1047,8 @@ select.dropdown:focus {
   width: min(85vw, 340px);
   z-index: 20;
   box-shadow: var(--shadow-l);
-  padding-top: env(safe-area-inset-top);
+  padding-top: var(--tessera-inset-top);
+  padding-bottom: var(--tessera-inset-bottom);
 }
 
 /* ---------- page previews ---------- */
@@ -1408,7 +1409,7 @@ select.dropdown:focus {
   align-items: center;
   border-top: 1px solid var(--divider-color);
   background: var(--background-secondary);
-  padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+  padding: 4px 6px;
 }
 .mobile-toolbar-options-container {
   flex: 1;
@@ -1417,6 +1418,9 @@ select.dropdown:focus {
   gap: 2px;
   scrollbar-width: none;
 }
+.mobile-toolbar-options-container::-webkit-scrollbar {
+  display: none;
+}
 .mobile-toolbar-option {
   flex: none;
   min-width: 40px;
@@ -1424,7 +1428,11 @@ select.dropdown:focus {
 }
 
 /* Keep the app clear of Android's system bars (values injected by Capacitor). */
+.is-mobile {
+  --tessera-inset-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --tessera-inset-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+}
 .is-mobile .app-container {
-  padding-top: var(--safe-area-inset-top, 0px);
-  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+  padding-top: var(--tessera-inset-top);
+  padding-bottom: var(--tessera-inset-bottom);
 }
