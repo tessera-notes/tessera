@@ -543,6 +543,13 @@ export async function activatePending(
     // Record the verified keys first, so any owner device can finish.
     keyring.invites.set(id, { ...stored, accepted: invitee });
     await saveKeyring();
+    // The save merged in what other devices wrote: one may be revoking it,
+    // or have dropped it (revoked, withdrawn or finished there).
+    const merged = keyring.invites.get(id);
+    if (!merged || merged.revoking) {
+      await deleteInvite(id);
+      continue;
+    }
     let outcome: Awaited<ReturnType<typeof append>>;
     try {
       outcome = await append(invitee, stored.role);
@@ -792,10 +799,11 @@ export async function revokeInvite(
   if (stored && stored.vaultId !== vaultId) throw new Error("That invite is for another vault.");
   const fresh = await reloadOwnerKeys(api, account, vaultId, keyring.pinFor(vaultId), keys);
   await checkPins(account, keyring, fresh.members);
-  // Marked first, so that no owner device activates it meanwhile and the
-  // entry stays to retry from until the new epoch exists.
-  if (stored && !stored.revoking) {
-    keyring.invites.set(inviteId, { ...stored, revoking: true });
+  // Marked and stored first, so that no owner device activates it meanwhile
+  // and the entry stays to retry from until the new epoch exists. Saved even
+  // when already marked: an earlier save of the mark may have failed.
+  if (stored) {
+    if (!stored.revoking) keyring.invites.set(inviteId, { ...stored, revoking: true });
     await keyring.save();
   }
   try {

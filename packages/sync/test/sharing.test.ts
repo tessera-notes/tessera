@@ -124,6 +124,18 @@ function hostile(
   return out;
 }
 
+/** The same session, running `before` ahead of each request; a response it
+ * returns answers the request instead. */
+function hooked(api: SyncApi, before: (method: string, path: string) => Promise<Response | undefined>): SyncApi {
+  const f: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname.replace(/^\/api\/v1/, "");
+    return (await before(init?.method ?? "GET", path)) ?? fetch(input, init);
+  };
+  const out = new SyncApi(api.baseUrl, f);
+  out.token = api.token;
+  return out;
+}
+
 const isInviteList = (method: string, path: string) => method === "GET" && /^\/vaults\/[^/]+\/invites$/.test(path);
 const writes = (log: string[]) => log.filter((l) => /^POST .*\/(membership|grants)$/.test(l));
 const head = async (api: SyncApi, vaultId: string) => Math.max(...(await api.keys(vaultId)).membership.map((m) => m.version));
@@ -1287,6 +1299,86 @@ describe("roles, removal and transfer", () => {
     expect(ring.invites.has(inviteId)).toBe(false);
     expect((await Keyring.load(owner.api, owner)).invites.has(inviteId)).toBe(false);
     await expect(memberKeys(eve, eveRing, o.vaultId)).rejects.toThrow();
+  });
+
+  it("a revocation mark whose save failed is stored by the retry", async () => {
+    const o = await ownerVault();
+    const owner = o.owner.account;
+    const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+    const link = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+    const inviteId = parseInviteLink(link).inviteId;
+    const eve = await memberDevice("Eve");
+    const eveRing = await Keyring.load(eve.account.api, eve.account);
+    await acceptInvite(eve.account.api, eve.account, eveRing, link);
+
+    // The first keyring write fails; then the server ignores the delete and fails the epoch.
+    let failPut = true;
+    const log: string[] = [];
+    const evil = hostile(owner.api, {
+      log,
+      intercept: (method, path) => {
+        if (method === "PUT" && path.endsWith("/keyring") && failPut) {
+          failPut = false;
+          return json({ error: "internal" }, 500);
+        }
+        if (method === "DELETE" && path.includes("/invites/")) return new Response(null, { status: 204 });
+        if (method === "POST" && path.endsWith("/epochs")) return json({ error: "internal" }, 500);
+        return undefined;
+      },
+    });
+    const ring = await Keyring.load(evil, owner);
+    await expect(revokeInvite(evil, owner, ring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    // Nothing was deleted before the mark was stored.
+    expect(log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+    expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBeUndefined();
+    await expect(revokeInvite(evil, owner, ring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    expect(log.filter((l) => l.startsWith("DELETE"))).toHaveLength(1);
+
+    // Every device now sees the mark, and none activates Eve.
+    const other = await Keyring.load(owner.api, owner);
+    expect(other.invites.get(inviteId)?.revoking).toBe(true);
+    expect(await activatePending(owner.api, owner, other, await memberKeys(o.owner, other, o.vaultId))).toEqual({
+      activated: 0,
+      warnings: [],
+    });
+    expect(await head(owner.api, o.vaultId)).toBe(1);
+    expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
+    expect((await revokeInvite(owner.api, owner, other, keys, inviteId)).currentEpoch).toBe(2);
+    expect(other.invites.has(inviteId)).toBe(false);
+  });
+
+  it("an invite marked while its acceptance is recorded is not activated", async () => {
+    const o = await ownerVault();
+    const owner = o.owner.account;
+    const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+    const link = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+    const inviteId = parseInviteLink(link).inviteId;
+    const eve = await memberDevice("Eve");
+    const eveRing = await Keyring.load(eve.account.api, eve.account);
+    await acceptInvite(eve.account.api, eve.account, eveRing, link);
+
+    // Another owner device marks the invite just before this one records the acceptance.
+    let marked = false;
+    const racing = hooked(owner.api, async (method, path) => {
+      if (marked || method !== "PUT" || !path.endsWith("/keyring")) return;
+      marked = true;
+      const phone = await Keyring.load(owner.api, owner);
+      phone.invites.set(inviteId, { ...phone.invites.get(inviteId)!, revoking: true });
+      await phone.save();
+    });
+    const ring = await Keyring.load(racing, owner);
+    const log: string[] = [];
+    const watched = hostile(racing, { log });
+    expect(await activatePending(watched, owner, ring, await memberKeys(o.owner, ring, o.vaultId))).toEqual({
+      activated: 0,
+      warnings: [],
+    });
+    expect(marked).toBe(true);
+    expect(writes(log)).toEqual([]);
+    expect(await head(owner.api, o.vaultId)).toBe(1);
+    expect(await owner.api.listInvites(o.vaultId)).toEqual([]);
+    expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
+    expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBe(true);
   });
 
   it("revoking with stale keys never rotates below them", async () => {
