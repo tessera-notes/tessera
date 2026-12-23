@@ -1,0 +1,262 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SyncAccount } from "../src/account";
+import { SyncApi, SyncApiError } from "../src/api";
+import { b64u, canonicalJson, decrypt, DecryptError, encrypt, fromB64u, randomBytes, sha256 } from "../src/crypto";
+import { KeyChangedError, Keyring, safetyCode } from "../src/keyring";
+import type { KeyringBlob } from "../src/protocol";
+import { startServer, type TestServer } from "./helpers/server";
+import { newUser } from "./helpers/sharing";
+
+let server: TestServer;
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+beforeAll(async () => {
+  server = await startServer();
+  await SyncAccount.signUp(new SyncApi(server.url), "admin@example.com", "admin pw", server.setupCode, {
+    name: "setup",
+    platform: "test",
+  });
+});
+afterAll(() => server.stop());
+
+/** Another logged-in session of the same user. */
+const session = (account: SyncAccount, fetchImpl?: typeof fetch) =>
+  SyncAccount.logIn(new SyncApi(server.url, fetchImpl), account.email, "sharing test password", {
+    name: "second",
+    platform: "test",
+  });
+
+async function twoDevices(): Promise<[SyncAccount, SyncAccount]> {
+  const a = await newUser(server, "keyring");
+  return [a, await session(a)];
+}
+
+const someKeys = () => ({ boxPublic: randomBytes(32), signPublic: randomBytes(32) });
+const invite = (vaultId: string) => ({ secret: randomBytes(32), vaultId, role: "editor" as const, expiresAt: 1767004800000 });
+
+/** The same session, with keyring answers rewritten as a hostile server would. */
+function hostile(account: SyncAccount, edit: (k: KeyringBlob) => void): SyncAccount {
+  const f: typeof fetch = async (input, init) => {
+    const res = await fetch(input, init);
+    const body = (await res.json()) as KeyringBlob;
+    edit(body);
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const api = new SyncApi(server.url, f);
+  api.token = account.api.token;
+  return { userId: account.userId, keys: account.keys, api } as SyncAccount;
+}
+
+describe("keyring", () => {
+  it("round trips across devices", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    expect([ring.pins.size, ring.vaults.size, ring.invites.size]).toEqual([0, 0, 0]);
+
+    const friend = someKeys();
+    expect(ring.pin("friend", friend, "invite")).toBe("new");
+    expect(ring.pin("friend", friend, "chain")).toBe("same");
+    const owner = { ownerId: "friend", ownerSignPublic: friend.signPublic };
+    ring.vaults.set("vault1", owner);
+    const inv = invite("vault1");
+    ring.invites.set("inv1", inv);
+    expect(await ring.save()).toEqual({ conflicts: [] });
+
+    const other = await Keyring.load(b.api, b);
+    expect(other.pins.get("friend")).toEqual({ ...friend, via: "invite", at: ring.pins.get("friend")!.at });
+    expect(other.pinFor("vault1")).toEqual(owner);
+    expect(other.pinFor("unknown")).toBeUndefined();
+    expect(other.invites.get("inv1")).toEqual(inv);
+  });
+
+  it("stores canonical JSON bound to the user and version", async () => {
+    const [a] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const friend = someKeys();
+    ring.pin("friend", friend, "safety-code");
+    await ring.save();
+    await ring.save();
+
+    const blob = await a.api.getKeyring();
+    expect(blob.version).toBe(2);
+    const key = (await import("libsodium-wrappers-sumo")).default.crypto_generichash(
+      32,
+      te.encode("tessera-keyring-v1"),
+      a.keys.boxPrivate,
+    );
+    const plain = td.decode(decrypt(key, fromB64u(blob.data!), `keyring|${a.userId}|2`));
+    expect(plain).toBe(
+      canonicalJson({
+        invites: {},
+        pins: {
+          friend: {
+            at: ring.pins.get("friend")!.at,
+            boxPublic: b64u(friend.boxPublic),
+            signPublic: b64u(friend.signPublic),
+            via: "safety-code",
+          },
+        },
+        vaults: {},
+      }),
+    );
+  });
+
+  it("concurrent saves merge", async () => {
+    const [a, b] = await twoDevices();
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    first.pin("one", someKeys(), "invite");
+    first.vaults.set("v1", { ownerId: "one", ownerSignPublic: randomBytes(32) });
+    first.invites.set("i1", invite("v1"));
+    second.pin("two", someKeys(), "chain");
+    second.vaults.set("v2", { ownerId: "two", ownerSignPublic: randomBytes(32) });
+    second.invites.set("i2", invite("v2"));
+    await first.save();
+    expect(await second.save()).toEqual({ conflicts: [] });
+
+    const merged = await Keyring.load(a.api, a);
+    expect([...merged.pins.keys()].sort()).toEqual(["one", "two"]);
+    expect([...merged.vaults.keys()].sort()).toEqual(["v1", "v2"]);
+    expect([...merged.invites.keys()].sort()).toEqual(["i1", "i2"]);
+    // The merging device now holds the other's entries too.
+    expect(second.pins.has("one")).toBe(true);
+  });
+
+  it("keeps the remote pin on a conflict and reports it", async () => {
+    const [a, b] = await twoDevices();
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    const remote = someKeys();
+    first.pin("friend", remote, "invite");
+    second.pin("friend", someKeys(), "invite");
+    await first.save();
+    expect(await second.save()).toEqual({ conflicts: ["friend"] });
+    expect(second.pins.get("friend")!.boxPublic).toEqual(remote.boxPublic);
+    expect((await Keyring.load(a.api, a)).pins.get("friend")!.signPublic).toEqual(remote.signPublic);
+  });
+
+  it("lets the local vault entry win", async () => {
+    const [a, b] = await twoDevices();
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    first.vaults.set("v", { ownerId: "old", ownerSignPublic: randomBytes(32) });
+    const mine = { ownerId: "new", ownerSignPublic: randomBytes(32) };
+    second.vaults.set("v", mine);
+    await first.save();
+    await second.save();
+    expect((await Keyring.load(a.api, a)).pinFor("v")).toEqual(mine);
+  });
+
+  it("keeps removed invites removed, whichever device removed them", async () => {
+    const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.invites.set("mine", invite("v"));
+    setup.invites.set("theirs", invite("v"));
+    await setup.save();
+
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    first.invites.delete("theirs");
+    await first.save();
+    second.invites.delete("mine");
+    await second.save();
+    expect([...second.invites.keys()]).toEqual([]);
+    expect((await Keyring.load(a.api, a)).invites.size).toBe(0);
+
+    // The first device still holds "mine" in memory; saving again must not
+    // bring it back.
+    await first.save();
+    expect((await Keyring.load(a.api, a)).invites.size).toBe(0);
+  });
+
+  it("keeps an invite removed after it was saved by this instance", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    ring.invites.set("i", invite("v"));
+    await ring.save();
+    const other = await Keyring.load(b.api, b);
+    other.pin("friend", someKeys(), "invite");
+    await other.save();
+    ring.invites.delete("i");
+    await ring.save();
+    expect((await Keyring.load(a.api, a)).invites.size).toBe(0);
+  });
+
+  it("gives up after 5 stale writes", async () => {
+    const [a] = await twoDevices();
+    let puts = 0;
+    const f: typeof fetch = async (input, init) => {
+      if (init?.method !== "PUT") return fetch(input, init);
+      puts++;
+      return new Response(JSON.stringify({ error: "stale" }), { status: 409 });
+    };
+    const b = await session(a, f);
+    const ring = await Keyring.load(b.api, b);
+    const error = await ring.save().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SyncApiError);
+    expect((error as SyncApiError).code).toBe("stale");
+    expect(puts).toBe(5);
+  });
+
+  it("a changed key is reported", async () => {
+    const [a] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const keys = someKeys();
+    const next = someKeys();
+    ring.pin("friend", keys, "invite");
+    expect(ring.pin("friend", { ...keys, boxPublic: next.boxPublic }, "chain")).toBe("changed");
+    expect(ring.pin("friend", { ...keys, signPublic: next.signPublic }, "chain")).toBe("changed");
+    expect(ring.pins.get("friend")).toMatchObject({ ...keys, via: "invite" });
+
+    ring.replacePin("friend", next, "safety-code");
+    expect(ring.pins.get("friend")).toMatchObject({ ...next, via: "safety-code" });
+    expect(ring.pin("friend", next, "chain")).toBe("same");
+
+    const error = new KeyChangedError("friend");
+    expect(error.name).toBe("KeyChangedError");
+    expect(error.userId).toBe("friend");
+  });
+
+  it("server cannot read or alter the keyring", async () => {
+    const [a] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const friend = someKeys();
+    ring.pin("friend-user-id", friend, "invite");
+    await ring.save();
+
+    const stored = Buffer.from(fromB64u((await a.api.getKeyring()).data!)).toString("latin1");
+    expect(stored).not.toContain("friend-user-id");
+    expect(stored).not.toContain(b64u(friend.boxPublic));
+
+    const flipped = hostile(a, (k) => {
+      const bytes = fromB64u(k.data!);
+      bytes[bytes.length - 1]! ^= 1;
+      k.data = b64u(bytes);
+    });
+    await expect(Keyring.load(flipped.api, flipped)).rejects.toThrow(DecryptError);
+    const garbled = hostile(a, (k) => (k.data = "not base64 !"));
+    await expect(Keyring.load(garbled.api, garbled)).rejects.toThrow(DecryptError);
+    const missing = hostile(a, (k) => (k.data = null));
+    await expect(Keyring.load(missing.api, missing)).rejects.toThrow(DecryptError);
+    const relabelled = hostile(a, (k) => (k.version += 1));
+    await expect(Keyring.load(relabelled.api, relabelled)).rejects.toThrow(DecryptError);
+
+    // Data made with another key.
+    await a.api.putKeyring(1, b64u(encrypt(randomBytes(32), te.encode("{}"), `keyring|${a.userId}|2`)));
+    await expect(Keyring.load(a.api, a)).rejects.toThrow(DecryptError);
+  });
+
+  it("safety code is stable and short", () => {
+    const box = new Uint8Array(32).fill(1);
+    const sign = new Uint8Array(32).fill(2);
+    const code = safetyCode(box, sign);
+    expect(code).toMatch(/^\d{4} \d{4} \d{4}$/);
+    expect(safetyCode(box, sign)).toBe(code);
+    expect(safetyCode(sign, box)).not.toBe(code);
+
+    const digest = sha256(new Uint8Array([...box, ...sign]));
+    const first40 = BigInt(`0x${Buffer.from(digest.slice(0, 5)).toString("hex")}`);
+    expect(code.replaceAll(" ", "")).toBe((first40 % 10n ** 12n).toString().padStart(12, "0"));
+  });
+});

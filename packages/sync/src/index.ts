@@ -4,6 +4,7 @@ export * from "./protocol";
 export * from "./api";
 export * from "./account";
 export * from "./vault-keys";
+export * from "./keyring";
 export * from "./state";
 export * from "./paths";
 export * from "./engine";
