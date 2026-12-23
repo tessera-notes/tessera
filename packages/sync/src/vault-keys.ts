@@ -59,8 +59,9 @@ export interface VaultKeys {
    * covered by an owner-signed epoch or grant: read with them, never write. */
   pendingKeys: boolean;
   /** The newest epoch was not made by the current owner since taking over
-   * (or does not name its chain record), as after a transfer: nobody may
-   * encrypt or write until the current owner creates a new epoch. */
+   * (or does not name its chain record), as after a transfer, or a member
+   * was removed after it: nobody may encrypt or write until the current
+   * owner creates a new epoch. */
   needsRotation: boolean;
   ownerSignPublic: Uint8Array;
   /** The chain version at which the current owner became owner. */
@@ -169,6 +170,8 @@ interface Chain {
   ownerAt: Map<number, { userId: string; signPublic: Uint8Array }>;
   /** b64u SHA-256 of each version's signing input. */
   hashAt: Map<number, string>;
+  /** The version of the last `remove` record, or 0. */
+  lastRemoval: number;
 }
 
 /** Walk the membership chain from genesis: each record follows the previous
@@ -184,6 +187,7 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
   const hashAt = new Map<number, string>();
   let ownerId = "";
   let takeoverVersion = 1;
+  let lastRemoval = 0;
   let prevHash: string | null = null;
   for (let i = 0; i < chain.length; i++) {
     const version = i + 1;
@@ -225,6 +229,7 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
         if (!current || current.role === "owner") throw new TrustError(`Membership record ${version} removes a non-member or the owner`);
         if (!sameKeys) throw new TrustError(`Membership record ${version} changes a member's keys`);
         members.delete(r.userId);
+        lastRemoval = version;
       } else if (r.op === "transfer") {
         if (!current || current.role !== "editor") throw new TrustError(`Membership record ${version} hands the vault to someone who is not an editor`);
         if (r.role !== "owner") throw new TrustError(`Membership record ${version} is a transfer without the owner role`);
@@ -242,7 +247,7 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
     prevHash = recordHash(MEMBERSHIP_DOMAIN, r);
     hashAt.set(version, prevHash);
   }
-  return { ownerId, takeoverVersion, members, membersAt, ownerAt, hashAt };
+  return { ownerId, takeoverVersion, members, membersAt, ownerAt, hashAt, lastRemoval };
 }
 
 /** Fetch and verify the vault's keys.
@@ -263,7 +268,7 @@ export async function loadVaultKeys(
   pin?: OwnerPin,
 ): Promise<VaultKeys> {
   const res = await api.keys(vaultId);
-  const { ownerId, takeoverVersion, members, membersAt, ownerAt, hashAt } = walkChain(res.membership, vaultId);
+  const { ownerId, takeoverVersion, members, membersAt, ownerAt, hashAt, lastRemoval } = walkChain(res.membership, vaultId);
   const head = membersAt.size;
   const owner = members.get(ownerId)!;
   const ownKeys = (m: VaultMember | undefined) =>
@@ -331,7 +336,10 @@ export async function loadVaultKeys(
   }
 
   // Grants: signed by the owner at their membershipVersion, for this account
-  // while it was a member there.
+  // while it was a member there. An entry for epoch n counts only when that
+  // version is at or after the one epoch n was signed at: the signer owned
+  // the vault when or after the epoch existed. Otherwise a former owner could
+  // vouch for a key of its choosing under an epoch made after it left.
   const granted = new Map<number, Set<string>>();
   for (const g of res.grants ?? []) {
     const r = g.record;
@@ -346,6 +354,8 @@ export async function loadVaultKeys(
     for (const [n, hash] of Object.entries(r.envelopeHashes)) {
       if (!/^[1-9][0-9]*$/.test(n) || typeof hash !== "string") throw new TrustError("A key grant is malformed");
       const epoch = Number(n);
+      const epochVersion = epochSigners.get(epoch);
+      if (epochVersion === undefined || mv < epochVersion) continue;
       if (!granted.has(epoch)) granted.set(epoch, new Set());
       granted.get(epoch)!.add(hash);
     }
@@ -377,7 +387,11 @@ export async function loadVaultKeys(
   const newestVersion = epochSigners.get(newest)!;
   const legacy =
     newest === 1 && takeoverVersion === 1 && newestRecord.membershipVersion === undefined && newestRecord.membershipHash === undefined;
-  const needsRotation = newestVersion < takeoverVersion || !(legacy || namesChain(newestRecord, newestVersion));
+  // A removal after the newest epoch means the removed member still holds
+  // that key: the rotation is missing (withheld by the server, or the
+  // owner's device stopped between the two steps).
+  const needsRotation =
+    newestVersion < takeoverVersion || lastRemoval > newestVersion || !(legacy || namesChain(newestRecord, newestVersion));
   let currentEpoch: number;
   if (role === "pending" || needsRotation) {
     // Reading only.
@@ -402,6 +416,12 @@ export async function loadVaultKeys(
     takeoverVersion,
     epochSigners,
   };
+}
+
+/** Whether this device may encrypt and upload with these keys: a writing
+ * role, an epoch fit for encrypting, and only owner-issued keys. */
+export function canWrite(keys: VaultKeys): boolean {
+  return (keys.role === "owner" || keys.role === "editor") && !keys.needsRotation && !keys.pendingKeys;
 }
 
 export function decryptVaultName(keys: VaultKeys, encName: string): string {

@@ -4,7 +4,7 @@ import { SyncApi } from "../src/api";
 import { b64u, canonicalJson, newAccount, randomBytes, seal, sha256, sign, type UserKeys } from "../src/crypto";
 import type { KeysResponse } from "../src/protocol";
 import { EPOCH_DOMAIN, GRANT_DOMAIN, MEMBERSHIP_DOMAIN, type GrantRecord, type MembershipRecord } from "../src/records";
-import { createRemoteVault, decryptVaultName, loadVaultKeys, TrustError } from "../src/vault-keys";
+import { canWrite, createRemoteVault, decryptVaultName, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
 import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
 import {
@@ -391,6 +391,70 @@ describe("vault keys with sharing", () => {
       },
     });
     await expect(loadVaultKeys(forgedKey, bob, vaultId, pinOf(account))).rejects.toBeInstanceOf(TrustError);
+
+    // A former owner's grant cannot reach epochs made after its time. The
+    // owner adds carol, hands her the vault, she removes the old owner and
+    // rotates; the old owner, with the server, then signs a grant at a
+    // version where it owned the vault, covering the new epoch with a key
+    // of its own choosing.
+    await addMember(account, vaultId, keys.epochs, carol, "editor");
+    await appendRecord(account, vaultId, "transfer", memberOf(carol), "owner");
+    const removed = await appendRecord(carol, vaultId, "remove", memberOf(account), "editor");
+    const realKey = await rotate(carol, vaultId, 2, removed, [memberOf(carol), memberOf(bob)]);
+    const honest = await loadVaultKeys(bob.api, bob, vaultId, pinOf(carol));
+    expect(hex(honest.epochs.get(2)!)).toBe(hex(realKey));
+    expect(honest.pendingKeys).toBe(false);
+    const formerKey = randomBytes(32);
+    const formerSealed = seal(formerKey, bob.keys.boxPublic);
+    const former = tamperedApi(bob, {
+      keys: (k) => {
+        k.envelopes = k.envelopes.map((e) => (e.epoch === 2 ? { epoch: 2, sealed: b64u(formerSealed) } : e));
+        k.grants = [...(k.grants ?? []), grantRecord(vaultId, bob.userId, added, new Map([[2, formerSealed]]), account.keys)];
+      },
+    });
+    const got = await loadVaultKeys(former, bob, vaultId, pinOf(carol));
+    // The grant's entry for epoch 2 does not count, so the swapped key is an
+    // unsigned one: readable at most, never used to write.
+    expect(got.pendingKeys).toBe(true);
+    expect(got.needsRotation).toBe(false);
+  });
+
+  it("needs rotation when the epoch after a removal is missing", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Withheld");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    const removed = await appendRecord(account, vaultId, "remove", memberOf(bob), "editor");
+    // Removed but not yet rotated (say the device stopped in between): the
+    // removed member still holds epoch 1, so nobody writes with it.
+    const between = await loadVaultKeys(account.api, account, vaultId);
+    expect(between.needsRotation).toBe(true);
+    expect(between.currentEpoch).toBe(1);
+
+    await rotate(account, vaultId, 2, removed, [memberOf(account)]);
+    const rotated = await loadVaultKeys(account.api, account, vaultId);
+    expect(rotated.needsRotation).toBe(false);
+    expect(rotated.currentEpoch).toBe(2);
+    // A server that withholds epoch 2 while serving the chain with the
+    // removal gets the same answer, not epoch 1 as the key to write with.
+    const withheld = tamperedApi(account, {
+      keys: (k) => {
+        k.epochs = k.epochs.filter((e) => e.epoch === 1);
+        k.envelopes = k.envelopes.filter((e) => e.epoch === 1);
+      },
+    });
+    const got = await loadVaultKeys(withheld, account, vaultId);
+    expect(got.members.has(bob.userId)).toBe(false);
+    expect(got.needsRotation).toBe(true);
+  });
+
+  it("canWrite needs a writing role and keys fit for encrypting", async () => {
+    const { keys } = await createRemoteVault(account.api, account, "Writable");
+    const with_ = (over: Partial<VaultKeys>): VaultKeys => ({ ...keys, ...over });
+    expect(canWrite(keys)).toBe(true);
+    expect(canWrite(with_({ role: "editor" }))).toBe(true);
+    expect(canWrite(with_({ role: "reader" }))).toBe(false);
+    expect(canWrite(with_({ role: "pending" }))).toBe(false);
+    expect(canWrite(with_({ needsRotation: true }))).toBe(false);
+    expect(canWrite(with_({ role: "editor", pendingKeys: true }))).toBe(false);
   });
 
   it("pending member reads with pinned owner only", async () => {
