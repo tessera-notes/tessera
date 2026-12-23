@@ -46,6 +46,9 @@ export interface VaultKeys {
   vaultId: string;
   ownerId: string;
   membershipVersion: number;
+  /** b64u SHA-256 of the verified head record's signing input: the `prev`
+   * of the next membership record. */
+  headHash: string;
   /** Members at each verified membership version (index = version). */
   membersAt: Map<number, Map<string, VaultMember>>;
   members: Map<string, VaultMember>;
@@ -118,6 +121,7 @@ export async function createRemoteVault(
       vaultId,
       ownerId: account.userId,
       membershipVersion: 1,
+      headHash: epoch.membershipHash!,
       membersAt: new Map([[1, members]]),
       members,
       epochs: new Map([[1, epochKey]]),
@@ -404,6 +408,7 @@ export async function loadVaultKeys(
     vaultId,
     ownerId,
     membershipVersion: head,
+    headHash: hashAt.get(head)!,
     membersAt,
     members,
     epochs,

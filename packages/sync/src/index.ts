@@ -5,6 +5,7 @@ export * from "./api";
 export * from "./account";
 export * from "./vault-keys";
 export * from "./keyring";
+export * from "./sharing";
 export * from "./state";
 export * from "./paths";
 export * from "./engine";
