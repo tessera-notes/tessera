@@ -1,5 +1,7 @@
-// Sharing a vault: invite links, accepting an invite, and the owner's
-// activation of accepted invites (protocol doc, "Milestone 2").
+// Sharing a vault: invite links, accepting an invite, the owner's activation
+// of accepted invites, and the owner's changes to membership: roles,
+// removals, revoked invites and transfers, with the key rotations they need
+// (protocol doc, "Milestone 2").
 //
 // The server relays everything here but is never trusted with it: the invite
 // payload is encrypted under a key derived from the link secret, the
@@ -25,9 +27,16 @@ import {
 } from "./crypto";
 import { KeyChangedError, type AcceptedKeys, type Keyring, type PublicKeys } from "./keyring";
 import type { InviteAcceptance, InviteRole, InviteSummary } from "./protocol";
-import { GRANT_DOMAIN, MEMBERSHIP_DOMAIN, type GrantRecord, type MembershipRecord } from "./records";
+import {
+  EPOCH_DOMAIN,
+  GRANT_DOMAIN,
+  MEMBERSHIP_DOMAIN,
+  type EpochRecord,
+  type GrantRecord,
+  type MembershipRecord,
+} from "./records";
 import { normalizeServerUrl } from "./server-url";
-import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
+import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys, type VaultMember } from "./vault-keys";
 
 export type InviteErrorCode = "used" | "expired" | "not_found" | "already_member" | "bad_link";
 
@@ -539,4 +548,227 @@ export async function activatePending(
     else await finish(id, invitee);
   }
   return { activated, warnings };
+}
+
+
+// ----- changing membership -----
+
+const isStale = (e: unknown) => e instanceof SyncApiError && e.code === "stale";
+
+/** Refuse unless this account owns the vault by the verified chain and holds
+ * only owner-issued keys. `settled` also refuses a vault that waits for a
+ * rotation. */
+function requireOwner(account: SyncAccount, keys: VaultKeys, settled: boolean): void {
+  if (keys.role !== "owner" || keys.ownerId !== account.userId) {
+    throw new Error("Only the vault's owner can change who is in it.");
+  }
+  if (keys.pendingKeys) throw new Error("This vault's keys are not all issued by its owner yet. Sync first.");
+  if (settled && keys.needsRotation) {
+    throw new Error("This vault needs a new key before its members can change. Let the owner's device sync first.");
+  }
+}
+
+/** A member other than the owner, from the verified chain. */
+function otherMember(account: SyncAccount, keys: VaultKeys, userId: string): VaultMember {
+  const m = keys.members.get(userId);
+  if (!m || userId === account.userId || userId === keys.ownerId || m.role === "owner") {
+    throw new Error("That person is not a member of this vault other than its owner.");
+  }
+  return m;
+}
+
+/** Sign and append the record after the verified head, naming the keys the
+ * verified chain holds for the user, never ones from the server. Returns the
+ * record. A stale head throws: the caller reloads and decides again. */
+async function appendChange(
+  api: SyncApi,
+  account: SyncAccount,
+  keys: VaultKeys,
+  op: "role" | "remove" | "transfer",
+  userId: string,
+  member: VaultMember,
+  role: MembershipRecord["role"],
+): Promise<MembershipRecord> {
+  const record: MembershipRecord = {
+    vaultId: keys.vaultId,
+    version: keys.membershipVersion + 1,
+    prev: keys.headHash,
+    op,
+    userId,
+    role,
+    boxPublic: b64u(member.boxPublic),
+    signPublic: b64u(member.signPublic),
+  };
+  const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
+  await api.appendMembership(keys.vaultId, { version: record.version, record, signature });
+  return record;
+}
+
+/** Check each member's chain keys against the keyring's pins: a pin that
+ * differs throws `KeyChangedError` before anything changes; members not
+ * pinned yet are pinned from the chain and the keyring saved. */
+async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<string, VaultMember>): Promise<void> {
+  const others = [...members].filter(([userId]) => userId !== account.userId);
+  const same = (userId: string, m: VaultMember) => {
+    const p = keyring.pins.get(userId);
+    return !p || (equalBytes(p.boxPublic, m.boxPublic) && equalBytes(p.signPublic, m.signPublic));
+  };
+  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
+  let pinned = false;
+  for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") pinned = true;
+  if (!pinned) return;
+  await keyring.save();
+  // The merge keeps a pin another device made meanwhile: check again.
+  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
+}
+
+/** Create the next epoch with a fresh key, signed by this account as owner
+ * at the verified head (naming its record) and sealed to every member of the
+ * verified chain there, each cross-checked against the keyring's pins. A
+ * member whose pinned keys differ throws `KeyChangedError` and nothing is
+ * posted. Pending invitees get nothing: activation grants them every epoch.
+ * On a stale epoch number the keys are reloaded and it is tried once more.
+ * Returns the reloaded keys, fit for writing. Allowed while `needsRotation`,
+ * which it clears. */
+export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: Keyring, keys: VaultKeys): Promise<VaultKeys> {
+  await sodiumReady();
+  requireOwner(account, keys, false);
+  const vaultId = keys.vaultId;
+  const pin = keyring.pinFor(vaultId);
+  let current = keys;
+  let epoch: number;
+  for (let attempt = 1; ; attempt++) {
+    epoch = Math.max(0, ...current.epochSigners.keys()) + 1;
+    await checkPins(account, keyring, current.members);
+    const key = randomBytes(32);
+    const sealed = [...current.members]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([userId, m]) => ({ userId, sealed: seal(key, m.boxPublic) }));
+    const record: EpochRecord = {
+      vaultId,
+      epoch,
+      members: sealed.map((s) => s.userId),
+      envelopeHashes: Object.fromEntries(sealed.map((s) => [s.userId, b64u(sha256(s.sealed))])),
+      membershipVersion: current.membershipVersion,
+      membershipHash: current.headHash,
+    };
+    try {
+      await api.appendEpoch(vaultId, {
+        epoch,
+        record,
+        signature: b64u(sign(EPOCH_DOMAIN, record, account.keys.signPrivate)),
+        envelopes: sealed.map((s) => ({ userId: s.userId, sealed: b64u(s.sealed) })),
+      });
+      break;
+    } catch (e) {
+      if (!isStale(e) || attempt === 2) throw e;
+    }
+    // Another owner device made an epoch or changed the chain meanwhile.
+    const reloaded = await loadVaultKeys(api, account, vaultId, pin);
+    requireOwner(account, reloaded, false);
+    // A chain that went back could bring back a removed member.
+    if (reloaded.membershipVersion < current.membershipVersion) {
+      throw new TrustError("The vault's membership went back to an older version");
+    }
+    current = reloaded;
+  }
+  const fresh = await loadVaultKeys(api, account, vaultId, pin);
+  if (fresh.needsRotation || fresh.membershipVersion < current.membershipVersion || fresh.currentEpoch < epoch) {
+    throw new TrustError("The server does not show the vault's new key");
+  }
+  return fresh;
+}
+
+/** Change a member's role to editor or reader, with an owner-signed `role`
+ * record naming the member's keys from the verified chain. No new epoch: a
+ * reader still reads. */
+export async function changeRole(
+  api: SyncApi,
+  account: SyncAccount,
+  keys: VaultKeys,
+  userId: string,
+  role: "editor" | "reader",
+): Promise<void> {
+  await sodiumReady();
+  requireOwner(account, keys, true);
+  if (role !== "editor" && role !== "reader") throw new Error("A member is an editor or a reader.");
+  const member = otherMember(account, keys, userId);
+  if (member.role === role) return;
+  await appendChange(api, account, keys, "role", userId, member, role);
+}
+
+/** Remove a member: append an owner-signed `remove` record naming the keys
+ * the verified chain holds for them, then rotate to a new epoch sealed only
+ * to the remaining members. Returns the keys after the rotation. */
+export async function removeMember(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+  userId: string,
+): Promise<VaultKeys> {
+  await sodiumReady();
+  // A vault already waiting for a rotation may still lose members: the
+  // rotation below clears it.
+  requireOwner(account, keys, false);
+  const member = otherMember(account, keys, userId);
+  const record = await appendChange(api, account, keys, "remove", userId, member, member.role);
+  // If anything below fails, the removal stands without its rotation. The
+  // removed member still holds the newest key, so every load reports
+  // `needsRotation` (a removal newer than the newest epoch), nobody encrypts
+  // with that key, and the owner's next `rotateEpoch` completes it.
+  const reloaded = await loadVaultKeys(api, account, keys.vaultId, keyring.pinFor(keys.vaultId));
+  if (reloaded.membershipVersion < record.version || reloaded.members.has(userId)) {
+    throw new TrustError("The server does not show the removal that was just made");
+  }
+  return rotateEpoch(api, account, keyring, reloaded);
+}
+
+/** Revoke an invite: delete it on the server (which drops a pending member
+ * who accepted it, with their envelopes), drop its secret from the keyring,
+ * then always rotate, since whoever read the link holds the epoch keys it
+ * carried. Returns the keys after the rotation. */
+export async function revokeInvite(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+  inviteId: string,
+): Promise<VaultKeys> {
+  await sodiumReady();
+  requireOwner(account, keys, true);
+  const stored = keyring.invites.get(inviteId);
+  if (stored && stored.vaultId !== keys.vaultId) throw new Error("That invite is for another vault.");
+  try {
+    await api.deleteInvite(keys.vaultId, inviteId);
+  } catch (e) {
+    if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
+  }
+  if (stored) {
+    keyring.invites.delete(inviteId);
+    await keyring.save();
+  }
+  return rotateEpoch(api, account, keyring, keys);
+}
+
+/** Hand the vault to an active editor with an owner-signed `transfer` record
+ * naming the editor's keys from the verified chain (cross-checked against the
+ * keyring's pin for them), then record the new owner as this vault's owner in
+ * the keyring. No rotation: the new owner's device must make one before
+ * anyone writes again (`needsRotation`). */
+export async function transferOwnership(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+  toUserId: string,
+): Promise<void> {
+  await sodiumReady();
+  requireOwner(account, keys, true);
+  const member = otherMember(account, keys, toUserId);
+  if (member.role !== "editor") throw new Error("Only an editor can become the vault's owner.");
+  await checkPins(account, keyring, new Map([[toUserId, member]]));
+  await appendChange(api, account, keys, "transfer", toUserId, member, "owner");
+  keyring.vaults.set(keys.vaultId, { ownerId: toUserId, ownerSignPublic: member.signPublic });
+  await keyring.save();
 }

@@ -2,13 +2,37 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import sodium from "libsodium-wrappers-sumo";
-import { b64u, canonicalJson, encrypt, fromB64u, randomBytes, randomId, sodiumReady } from "../src/crypto";
+import { DatabaseSync } from "node:sqlite";
+import { join as join_ } from "node:path";
+import {
+  b64u,
+  canonicalJson,
+  decrypt,
+  encrypt,
+  equalBytes,
+  fromB64u,
+  openSealed,
+  randomBytes,
+  randomId,
+  sodiumReady,
+} from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
 import { KeyChangedError, Keyring } from "../src/keyring";
 import type { InviteSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
-import { acceptInvite, activatePending, createInvite, InviteError, parseInviteLink } from "../src/sharing";
-import { canWrite, loadVaultKeys, type VaultKeys } from "../src/vault-keys";
+import {
+  acceptInvite,
+  activatePending,
+  changeRole,
+  createInvite,
+  InviteError,
+  parseInviteLink,
+  removeMember,
+  revokeInvite,
+  rotateEpoch,
+  transferOwnership,
+} from "../src/sharing";
+import { canWrite, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
 import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
@@ -740,5 +764,411 @@ describe("own vaults and interrupted activations", () => {
     await expect(acceptInvite(laptop.account.api, laptop.account, ring, link)).rejects.toBeInstanceOf(KeyChangedError);
     expect((await owner.account.api.listInvites(vaultId)).map((i) => i.status)).toEqual(["open"]);
     expect((await Keyring.load(laptop.account.api, laptop.account)).pinFor(vaultId)).toEqual(elsewhere);
+  });
+});
+
+/** Add a member through the real flows: invite, accept, activate. */
+async function join(owner: Device, ownerRing: Keyring, vaultId: string, role: "editor" | "reader", name: string) {
+  const keys = await memberKeys(owner, ownerRing, vaultId);
+  const link = await createInvite(owner.account.api, owner.account, ownerRing, keys, "Team notes", role);
+  const d = await memberDevice(name);
+  const ring = await Keyring.load(d.account.api, d.account);
+  await acceptInvite(d.account.api, d.account, ring, link);
+  const fresh = await memberKeys(owner, ownerRing, vaultId);
+  expect(await activatePending(owner.account.api, owner.account, ownerRing, fresh)).toEqual({ activated: 1, warnings: [] });
+  return { d, ring, userId: d.account.userId };
+}
+
+/** An owner with an editor (Alice) and a reader (Bob). */
+async function team() {
+  const o = await ownerVault();
+  const alice = await join(o.owner, o.keyring, o.vaultId, "editor", "Alice");
+  const bob = await join(o.owner, o.keyring, o.vaultId, "reader", "Bob");
+  return { ...o, alice, bob, ownerKeys: () => memberKeys(o.owner, o.keyring, o.vaultId) };
+}
+
+const notGets = (log: string[]) => log.filter((l) => !l.startsWith("GET"));
+const epochRecords = async (api: SyncApi, vaultId: string) =>
+  [...(await api.keys(vaultId)).epochs].sort((a, b) => a.epoch - b.epoch).map((e) => e.record);
+const sorted = (ids: string[]) => [...ids].sort();
+const memberKeysOf = (a: SyncAccount) => ({ boxPublic: a.keys.boxPublic, signPublic: a.keys.signPublic });
+
+/** Every envelope the server stores for a vault, read from its database: what
+ * a server colluding with a removed member could hand out. */
+function storedEnvelopes(vaultId: string): { epoch: number; userId: string; sealed: string }[] {
+  const db = new DatabaseSync(join_(server.dataDir, "tessera.db"), { readOnly: true });
+  try {
+    return db.prepare("SELECT epoch, user_id AS userId, sealed FROM envelopes WHERE vault_id = ?").all(vaultId) as {
+      epoch: number;
+      userId: string;
+      sealed: string;
+    }[];
+  } finally {
+    db.close();
+  }
+}
+
+/** The epoch keys `account` can open from these sealed envelopes. */
+function openable(account: SyncAccount, sealed: string[]): Uint8Array[] {
+  return sealed.flatMap((s) => {
+    try {
+      return [openSealed(fromB64u(s), account.keys)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+describe("roles, removal and transfer", () => {
+  it("role change takes effect for writes", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const alice = t.alice;
+    const log: string[] = [];
+    await changeRole(hostile(owner.api, { log }), owner, await t.ownerKeys(), alice.userId, "reader");
+    expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`]);
+    const chain = (await owner.api.keys(t.vaultId)).membership.sort((a, b) => a.version - b.version);
+    expect(chain.at(-1)!.record).toMatchObject({
+      version: 4,
+      op: "role",
+      role: "reader",
+      userId: alice.userId,
+      boxPublic: b64u(alice.d.account.keys.boxPublic),
+      signPublic: b64u(alice.d.account.keys.signPublic),
+    });
+
+    // A reader still reads, so no new epoch is needed.
+    const reader = await memberKeys(alice.d, alice.ring, t.vaultId);
+    expect(reader).toMatchObject({ role: "reader", needsRotation: false, pendingKeys: false, currentEpoch: 1 });
+    expect(canWrite(reader)).toBe(false);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+    await startMemberEngine(alice.d, reader);
+    expect(await alice.d.adapter.read("hello.md")).toBe("hi from the owner\n");
+    const refused = await alice.d.account.api.putBlob(t.vaultId, randomId(), randomBytes(64)).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(SyncApiError);
+    expect((refused as SyncApiError).status).toBe(403);
+
+    // Back to editor: the member's writes reach the owner.
+    await changeRole(owner.api, owner, await t.ownerKeys(), alice.userId, "editor");
+    const editor = await memberKeys(alice.d, alice.ring, t.vaultId);
+    expect(editor).toMatchObject({ role: "editor", needsRotation: false, membershipVersion: 5 });
+    expect(canWrite(editor)).toBe(true);
+    await alice.d.engine!.stop();
+    await alice.d.vault.create("from-alice.md", "written by Alice\n");
+    await startMemberEngine(alice.d, editor);
+    expect(alice.d.engine!.status.errors).toEqual([]);
+    await startMemberEngine(t.owner, await t.ownerKeys());
+    expect(await t.owner.adapter.read("from-alice.md")).toBe("written by Alice\n");
+  });
+
+  it("removal rotates the key and the removed member cannot decrypt new content", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice, bob } = t;
+    // Everything Alice was ever given.
+    const held = await alice.d.account.api.keys(t.vaultId);
+
+    const log: string[] = [];
+    const keys = await removeMember(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId);
+    expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`, `POST /vaults/${t.vaultId}/epochs`]);
+    expect(keys).toMatchObject({ role: "owner", needsRotation: false, pendingKeys: false, currentEpoch: 2, membershipVersion: 4 });
+    expect(canWrite(keys)).toBe(true);
+    expect(sorted([...keys.members.keys()])).toEqual(sorted([owner.userId, bob.userId]));
+    const records = await epochRecords(owner.api, t.vaultId);
+    expect(records).toHaveLength(2);
+    expect(records[1]).toMatchObject({ epoch: 2, membershipVersion: 4, membershipHash: keys.headHash });
+    expect(sorted(records[1]!.members)).toEqual(sorted([owner.userId, bob.userId]));
+    expect(sorted(Object.keys(records[1]!.envelopeHashes))).toEqual(sorted([owner.userId, bob.userId]));
+    const oldKey = keys.epochs.get(1)!;
+    const newKey = keys.epochs.get(2)!;
+    expect(newKey).toHaveLength(32);
+    expect(equalBytes(newKey, oldKey)).toBe(false);
+
+    // New content, encrypted under the new epoch.
+    await t.owner.engine!.stop();
+    await t.owner.vault.create("after.md", "written after the removal\n");
+    await startMemberEngine(t.owner, keys);
+    expect(t.owner.engine!.status.errors).toEqual([]);
+    const after = (await owner.api.changes(t.vaultId, 0)).changes.filter((c) => c.epoch === 2);
+    expect(after.length).toBeGreaterThan(0);
+    const ad = (c: (typeof after)[number]) => `${t.vaultId}|${c.fileId}|${c.version}`;
+
+    // Bob, who stays, reads it.
+    const bobKeys = await memberKeys(bob.d, bob.ring, t.vaultId);
+    expect(bobKeys).toMatchObject({ role: "reader", needsRotation: false, currentEpoch: 2 });
+    expect(equalBytes(bobKeys.epochs.get(2)!, newKey)).toBe(true);
+    await startMemberEngine(bob.d, bobKeys);
+    expect(await bob.d.adapter.read("after.md")).toBe("written after the removal\n");
+
+    // Alice gets nothing from the server any more.
+    const refused = await alice.d.account.api.keys(t.vaultId).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(SyncApiError);
+    expect((refused as SyncApiError).status).toBe(404);
+    await expect(memberKeys(alice.d, alice.ring, t.vaultId)).rejects.toThrow();
+    const stored = storedEnvelopes(t.vaultId);
+    expect(stored.filter((e) => e.userId === alice.userId)).toEqual([]);
+    expect(stored.some((e) => e.epoch === 2)).toBe(true);
+
+    // Try every envelope she ever got and every one the server stores.
+    const opened = openable(alice.d.account, [...held.envelopes.map((e) => e.sealed), ...stored.map((e) => e.sealed)]);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((k) => equalBytes(k, oldKey))).toBe(true);
+    expect(opened.some((k) => equalBytes(k, newKey))).toBe(false);
+    for (const c of after) {
+      for (const k of opened) expect(() => decrypt(k, fromB64u(c.meta), ad(c))).toThrow();
+      expect(() => decrypt(newKey, fromB64u(c.meta), ad(c))).not.toThrow();
+    }
+  });
+
+  it("rotation refuses a member whose pinned key changed", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice, bob } = t;
+    // Another of the owner's devices holds other keys for Bob.
+    const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    t.keyring.replacePin(bob.userId, other, "safety-code");
+    await t.keyring.save();
+
+    const log: string[] = [];
+    const api = hostile(owner.api, { log });
+    const ring = await Keyring.load(owner.api, owner);
+    await expect(rotateEpoch(api, owner, ring, await t.ownerKeys())).rejects.toBeInstanceOf(KeyChangedError);
+    expect(notGets(log)).toEqual([]);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+    expect(ring.pins.get(bob.userId)).toMatchObject(other);
+
+    // The removal goes through, but nothing is sealed: the vault waits.
+    await expect(removeMember(api, owner, ring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(KeyChangedError);
+    expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`]);
+    const waiting = await memberKeys(t.owner, ring, t.vaultId);
+    expect(waiting).toMatchObject({ needsRotation: true, membershipVersion: 4 });
+    expect(waiting.members.has(alice.userId)).toBe(false);
+    expect(canWrite(waiting)).toBe(false);
+
+    // Once the owner confirms Bob's real keys, the rotation goes through.
+    ring.replacePin(bob.userId, bob.d.account.keys, "safety-code");
+    const rotated = await rotateEpoch(owner.api, owner, ring, waiting);
+    expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+    expect(sorted(Object.keys((await epochRecords(owner.api, t.vaultId))[1]!.envelopeHashes))).toEqual(
+      sorted([owner.userId, bob.userId]),
+    );
+  });
+
+  it("a removal whose rotation failed is completed by the next rotation", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice, bob } = t;
+    let failures = 0;
+    const flaky = hostile(owner.api, {
+      intercept: (method, path) => {
+        if (method !== "POST" || !path.endsWith("/epochs") || failures > 0) return undefined;
+        failures++;
+        return json({ error: "internal" }, 500);
+      },
+    });
+    await expect(removeMember(flaky, owner, t.keyring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(SyncApiError);
+    expect(failures).toBe(1);
+
+    // The removal stands; nobody writes until the rotation is made.
+    const waiting = await t.ownerKeys();
+    expect(waiting).toMatchObject({ needsRotation: true, membershipVersion: 4, currentEpoch: 1 });
+    expect(waiting.members.has(alice.userId)).toBe(false);
+    expect(canWrite(waiting)).toBe(false);
+    expect((await memberKeys(bob.d, bob.ring, t.vaultId)).needsRotation).toBe(true);
+    expect((await alice.d.account.api.keys(t.vaultId).catch((e: unknown) => e)) as SyncApiError).toMatchObject({ status: 404 });
+
+    const rotated = await rotateEpoch(flaky, owner, t.keyring, waiting);
+    expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2, membershipVersion: 4 });
+    expect(canWrite(rotated)).toBe(true);
+    const records = await epochRecords(owner.api, t.vaultId);
+    expect(sorted(records[1]!.members)).toEqual(sorted([owner.userId, bob.userId]));
+    const bobKeys = await memberKeys(bob.d, bob.ring, t.vaultId);
+    expect(bobKeys).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+    const newKey = rotated.epochs.get(2)!;
+    expect(openable(alice.d.account, storedEnvelopes(t.vaultId).map((e) => e.sealed)).some((k) => equalBytes(k, newKey))).toBe(
+      false,
+    );
+  });
+
+  it("a server that rolls the chain back gets no epoch", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice } = t;
+    const before = await owner.api.keys(t.vaultId);
+
+    // After the remove, the server serves the chain from before it.
+    const log: string[] = [];
+    const removed = () => log.some((l) => l.startsWith("POST") && l.endsWith("/membership"));
+    const hiding = hostile(owner.api, {
+      log,
+      edit: (method, path) => (method === "GET" && path.endsWith("/keys") && removed() ? before : undefined),
+    });
+    await expect(removeMember(hiding, owner, t.keyring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(TrustError);
+    expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`]);
+
+    // A rotation the server calls stale, then answers with the old chain.
+    const waiting = await t.ownerKeys();
+    expect(waiting.needsRotation).toBe(true);
+    const log2: string[] = [];
+    const rollback = hostile(owner.api, {
+      log: log2,
+      intercept: (method, path) => (method === "POST" && path.endsWith("/epochs") ? json({ error: "stale" }, 409) : undefined),
+      edit: (method, path) => (method === "GET" && path.endsWith("/keys") ? before : undefined),
+    });
+    await expect(rotateEpoch(rollback, owner, t.keyring, waiting)).rejects.toBeInstanceOf(TrustError);
+    // One refused attempt, sealed to Bob and the owner only; none to Alice.
+    expect(notGets(log2)).toEqual([`POST /vaults/${t.vaultId}/epochs`]);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+    expect(await t.ownerKeys()).toMatchObject({ needsRotation: true });
+  });
+
+  it("revoking an invite always rotates the key", async () => {
+    const o = await ownerVault();
+    const owner = o.owner.account;
+    const alice = await join(o.owner, o.keyring, o.vaultId, "editor", "Alice");
+    // One invite accepted and waiting for activation, one still open.
+    const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+    const acceptedLink = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "reader");
+    const openLink = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+    const pending = await memberDevice("Pending");
+    const pendingRing = await Keyring.load(pending.account.api, pending.account);
+    await acceptInvite(pending.account.api, pending.account, pendingRing, acceptedLink);
+    expect((await pending.account.api.vaults()).find((v) => v.id === o.vaultId)?.status).toBe("pending");
+
+    const accepted = parseInviteLink(acceptedLink).inviteId;
+    const log: string[] = [];
+    const rotated = await revokeInvite(hostile(owner.api, { log }), owner, o.keyring, keys, accepted);
+    expect(notGets(log)).toEqual([`DELETE /vaults/${o.vaultId}/invites/${accepted}`, `POST /vaults/${o.vaultId}/epochs`]);
+    expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+    expect(o.keyring.invites.has(accepted)).toBe(false);
+    expect((await Keyring.load(owner.api, owner)).invites.has(accepted)).toBe(false);
+    expect((await owner.api.listInvites(o.vaultId)).map((i) => i.id)).toEqual([parseInviteLink(openLink).inviteId]);
+    // The pending member and its envelopes are gone; the new key went to members only.
+    expect((await pending.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
+    expect(storedEnvelopes(o.vaultId).filter((e) => e.userId === pending.account.userId)).toEqual([]);
+    const records = await epochRecords(owner.api, o.vaultId);
+    expect(sorted(records[1]!.members)).toEqual(sorted([owner.userId, alice.userId]));
+    expect((await memberKeys(alice.d, alice.ring, o.vaultId)).currentEpoch).toBe(2);
+
+    // An open invite too, and one already gone (404) still rotates.
+    const open = parseInviteLink(openLink).inviteId;
+    expect((await revokeInvite(owner.api, owner, o.keyring, rotated, open)).currentEpoch).toBe(3);
+    expect(await owner.api.listInvites(o.vaultId)).toEqual([]);
+    const again = await revokeInvite(owner.api, owner, o.keyring, await memberKeys(o.owner, o.keyring, o.vaultId), open);
+    expect(again).toMatchObject({ currentEpoch: 4, needsRotation: false });
+    expect(o.keyring.invites.size).toBe(0);
+  });
+
+  it("transfer lets the new owner invite and remove", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice, bob } = t;
+    const log: string[] = [];
+    await transferOwnership(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId);
+    expect(notGets(log).filter((l) => !l.endsWith("/me/keyring"))).toEqual([`POST /vaults/${t.vaultId}/membership`]);
+    const chain = (await owner.api.keys(t.vaultId)).membership.sort((a, b) => a.version - b.version);
+    expect(chain.at(-1)!.record).toMatchObject({
+      version: 4,
+      op: "transfer",
+      role: "owner",
+      userId: alice.userId,
+      boxPublic: b64u(alice.d.account.keys.boxPublic),
+      signPublic: b64u(alice.d.account.keys.signPublic),
+    });
+    const newPin = { ownerId: alice.userId, ownerSignPublic: alice.d.account.keys.signPublic };
+    expect(t.keyring.pinFor(t.vaultId)).toEqual(newPin);
+    expect((await Keyring.load(owner.api, owner)).pinFor(t.vaultId)).toEqual(newPin);
+    // No rotation: that is the new owner's to make.
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+
+    // The new owner's device must rotate before anyone writes.
+    const handed = await memberKeys(alice.d, alice.ring, t.vaultId);
+    expect(handed).toMatchObject({ role: "owner", ownerId: alice.userId, needsRotation: true, takeoverVersion: 4 });
+    expect(canWrite(handed)).toBe(false);
+    expect(alice.ring.pins.has(bob.userId)).toBe(false);
+    const rotated = await rotateEpoch(alice.d.account.api, alice.d.account, alice.ring, handed);
+    expect(rotated).toMatchObject({ role: "owner", needsRotation: false, currentEpoch: 2 });
+    expect(canWrite(rotated)).toBe(true);
+    const records = await epochRecords(owner.api, t.vaultId);
+    expect(records[1]).toMatchObject({ membershipVersion: 4, membershipHash: rotated.headHash });
+    expect(sorted(records[1]!.members)).toEqual(sorted([owner.userId, alice.userId, bob.userId]));
+    // Members it had not pinned are pinned from the verified chain.
+    expect(alice.ring.pins.get(bob.userId)).toMatchObject({ ...memberKeysOf(bob.d.account), via: "chain" });
+    expect((await Keyring.load(alice.d.account.api, alice.d.account)).pins.get(bob.userId)?.via).toBe("chain");
+
+    // Both sides, and Bob, load without waiting; the old owner with its new pin.
+    const former = await memberKeys(t.owner, t.keyring, t.vaultId);
+    expect(former).toMatchObject({ role: "editor", needsRotation: false, currentEpoch: 2 });
+    expect(canWrite(former)).toBe(true);
+    expect(await memberKeys(alice.d, alice.ring, t.vaultId)).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+    expect(await memberKeys(bob.d, bob.ring, t.vaultId)).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+
+    // The new owner invites Carol, then removes the former owner.
+    const carol = await join(alice.d, alice.ring, t.vaultId, "editor", "Carol");
+    expect(carol.ring.pinFor(t.vaultId)).toEqual(newPin);
+    const after = await removeMember(
+      alice.d.account.api,
+      alice.d.account,
+      alice.ring,
+      await memberKeys(alice.d, alice.ring, t.vaultId),
+      owner.userId,
+    );
+    expect(after).toMatchObject({ needsRotation: false, currentEpoch: 3 });
+    expect(sorted([...after.members.keys()])).toEqual(sorted([alice.userId, bob.userId, carol.userId]));
+    expect((await owner.api.keys(t.vaultId).catch((e: unknown) => e)) as SyncApiError).toMatchObject({ status: 404 });
+    expect(await memberKeys(carol.d, carol.ring, t.vaultId)).toMatchObject({ role: "editor", currentEpoch: 3, needsRotation: false });
+    expect(await memberKeys(bob.d, bob.ring, t.vaultId)).toMatchObject({ currentEpoch: 3, needsRotation: false });
+    const newest = after.epochs.get(3)!;
+    expect(openable(owner, storedEnvelopes(t.vaultId).map((e) => e.sealed)).some((k) => equalBytes(k, newest))).toBe(false);
+  });
+
+  it("only the owner, with usable keys, changes membership", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const { alice, bob } = t;
+    const keys = await t.ownerKeys();
+    const inviteId = parseInviteLink(await createInvite(owner.api, owner, t.keyring, keys, "Team notes", "reader")).inviteId;
+    const log: string[] = [];
+    const watched = hostile(owner.api, { log });
+    const all = (api: SyncApi, account: SyncAccount, ring: Keyring, k: VaultKeys) => [
+      () => changeRole(api, account, k, bob.userId, "editor"),
+      () => removeMember(api, account, ring, k, bob.userId),
+      () => transferOwnership(api, account, ring, k, alice.userId),
+      () => revokeInvite(api, account, ring, k, inviteId),
+      () => rotateEpoch(api, account, ring, k),
+    ];
+    const refuses = async (fns: (() => Promise<unknown>)[]) => {
+      for (const f of fns) await expect(f()).rejects.toThrow(Error);
+    };
+
+    // An editor, even one told by the server it is the owner.
+    const editor = await memberKeys(alice.d, alice.ring, t.vaultId);
+    await refuses(all(hostile(alice.d.account.api, { log }), alice.d.account, alice.ring, editor));
+    await refuses(all(watched, alice.d.account, alice.ring, { ...editor, role: "owner" }));
+    // Keys that are not all owner-issued.
+    await refuses(all(watched, owner, t.keyring, { ...keys, pendingKeys: true }));
+    // A vault waiting for a rotation: only removal and the rotation itself go on.
+    await refuses(all(watched, owner, t.keyring, { ...keys, needsRotation: true }).slice(0, 1));
+    await refuses(all(watched, owner, t.keyring, { ...keys, needsRotation: true }).slice(2, 4));
+    // Targets the rules forbid.
+    await refuses([
+      () => changeRole(watched, owner, keys, owner.userId, "reader"),
+      () => changeRole(watched, owner, keys, randomId(), "reader"),
+      () => changeRole(watched, owner, keys, bob.userId, "owner" as "editor"),
+      () => removeMember(watched, owner, t.keyring, keys, owner.userId),
+      () => removeMember(watched, owner, t.keyring, keys, randomId()),
+      () => transferOwnership(watched, owner, t.keyring, keys, bob.userId),
+      () => transferOwnership(watched, owner, t.keyring, keys, owner.userId),
+      () => transferOwnership(watched, owner, t.keyring, keys, randomId()),
+    ]);
+    // A transfer to keys other than the pinned ones.
+    t.keyring.replacePin(alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
+    await expect(transferOwnership(watched, owner, t.keyring, keys, alice.userId)).rejects.toBeInstanceOf(KeyChangedError);
+    expect(t.keyring.pinFor(t.vaultId)).toBeUndefined();
+
+    expect(notGets(log)).toEqual([]);
+    expect(await head(owner.api, t.vaultId)).toBe(3);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+    expect((await owner.api.listInvites(t.vaultId)).map((i) => i.id)).toEqual([inviteId]);
   });
 });
