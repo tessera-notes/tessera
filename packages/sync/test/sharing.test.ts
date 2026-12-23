@@ -1075,11 +1075,17 @@ describe("roles, removal and transfer", () => {
       boxPublic: b64u(alice.d.account.keys.boxPublic),
       signPublic: b64u(alice.d.account.keys.signPublic),
     });
-    const newPin = { ownerId: alice.userId, ownerSignPublic: alice.d.account.keys.signPublic };
-    expect(t.keyring.pinFor(t.vaultId)).toEqual(newPin);
-    expect((await Keyring.load(owner.api, owner)).pinFor(t.vaultId)).toEqual(newPin);
+    // The keyring keeps the old owner pinned (here its own entry, made now):
+    // the transfer is signed by that key, so the chain still verifies.
+    expect(t.keyring.pinFor(t.vaultId)).toEqual(self(owner));
+    expect((await Keyring.load(owner.api, owner)).pinFor(t.vaultId)).toEqual(self(owner));
     // No rotation: that is the new owner's to make.
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+    // The old owner still loads with its pin, now as an editor who waits.
+    const waiting = await memberKeys(t.owner, t.keyring, t.vaultId);
+    expect(waiting).toMatchObject({ role: "editor", ownerId: alice.userId, needsRotation: true, currentEpoch: 1 });
+    expect(canWrite(waiting)).toBe(false);
+    expect(await memberKeys(bob.d, bob.ring, t.vaultId)).toMatchObject({ needsRotation: true });
 
     // The new owner's device must rotate before anyone writes.
     const handed = await memberKeys(alice.d, alice.ring, t.vaultId);
@@ -1096,7 +1102,8 @@ describe("roles, removal and transfer", () => {
     expect(alice.ring.pins.get(bob.userId)).toMatchObject({ ...memberKeysOf(bob.d.account), via: "chain" });
     expect((await Keyring.load(alice.d.account.api, alice.d.account)).pins.get(bob.userId)?.via).toBe("chain");
 
-    // Both sides, and Bob, load without waiting; the old owner with its new pin.
+    // Both sides, and Bob, load without waiting; the old owner with its old pin.
+    expect(t.keyring.pinFor(t.vaultId)).toEqual(self(owner));
     const former = await memberKeys(t.owner, t.keyring, t.vaultId);
     expect(former).toMatchObject({ role: "editor", needsRotation: false, currentEpoch: 2 });
     expect(canWrite(former)).toBe(true);
@@ -1105,7 +1112,7 @@ describe("roles, removal and transfer", () => {
 
     // The new owner invites Carol, then removes the former owner.
     const carol = await join(alice.d, alice.ring, t.vaultId, "editor", "Carol");
-    expect(carol.ring.pinFor(t.vaultId)).toEqual(newPin);
+    expect(carol.ring.pinFor(t.vaultId)).toEqual({ ownerId: alice.userId, ownerSignPublic: alice.d.account.keys.signPublic });
     const after = await removeMember(
       alice.d.account.api,
       alice.d.account,

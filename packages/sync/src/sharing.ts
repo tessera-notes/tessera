@@ -753,9 +753,15 @@ export async function revokeInvite(
 
 /** Hand the vault to an active editor with an owner-signed `transfer` record
  * naming the editor's keys from the verified chain (cross-checked against the
- * keyring's pin for them), then record the new owner as this vault's owner in
- * the keyring. No rotation: the new owner's device must make one before
- * anyone writes again (`needsRotation`). */
+ * keyring's pin for them). No rotation: the new owner's device must make one
+ * before anyone writes again (`needsRotation`).
+ *
+ * The keyring keeps this account as the vault's pinned owner: the transfer is
+ * signed by that key, so the chain still verifies against it, while a pin on
+ * the new owner would anchor nothing until the new owner signs an epoch. The
+ * pin advances once such an epoch anchors the chain. A vault with no keyring
+ * entry gets this account's own entry first, since without a pin a vault
+ * owned by someone else does not load. */
 export async function transferOwnership(
   api: SyncApi,
   account: SyncAccount,
@@ -768,7 +774,9 @@ export async function transferOwnership(
   const member = otherMember(account, keys, toUserId);
   if (member.role !== "editor") throw new Error("Only an editor can become the vault's owner.");
   await checkPins(account, keyring, new Map([[toUserId, member]]));
+  if (!keyring.pinFor(keys.vaultId)) {
+    keyring.pinOwnVault(keys.vaultId, account);
+    await keyring.save();
+  }
   await appendChange(api, account, keys, "transfer", toUserId, member, "owner");
-  keyring.vaults.set(keys.vaultId, { ownerId: toUserId, ownerSignPublic: member.signPublic });
-  await keyring.save();
 }
