@@ -32,11 +32,18 @@ export interface Pin extends PublicKeys {
   at: number;
 }
 
+/** An invitee's keys whose MAC an owner device verified, recorded before
+ * it appends their `add` record so that any owner device can finish. */
+export interface AcceptedKeys extends PublicKeys {
+  userId: string;
+}
+
 export interface InviteSecret {
   secret: Uint8Array;
   vaultId: string;
   role: Exclude<Role, "owner">;
   expiresAt: number;
+  accepted?: AcceptedKeys;
 }
 
 /** A user's keys differ from the pinned ones. */
@@ -90,7 +97,16 @@ interface Contents {
 interface Encoded {
   pins: Record<string, { at: number; boxPublic: string; signPublic: string; via: PinSource }>;
   vaults: Record<string, { ownerId: string; ownerSignPublic: string }>;
-  invites: Record<string, { expiresAt: number; role: InviteSecret["role"]; secret: string; vaultId: string }>;
+  invites: Record<
+    string,
+    {
+      accepted?: { boxPublic: string; signPublic: string; userId: string };
+      expiresAt: number;
+      role: InviteSecret["role"];
+      secret: string;
+      vaultId: string;
+    }
+  >;
 }
 
 function mapValues<A, B>(map: Map<string, A>, f: (a: A) => B): Record<string, B> {
@@ -105,7 +121,15 @@ function encode(c: Contents): Encoded {
   return {
     pins: mapValues(c.pins, (p) => ({ at: p.at, boxPublic: b64u(p.boxPublic), signPublic: b64u(p.signPublic), via: p.via })),
     vaults: mapValues(c.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
-    invites: mapValues(c.invites, (i) => ({ expiresAt: i.expiresAt, role: i.role, secret: b64u(i.secret), vaultId: i.vaultId })),
+    invites: mapValues(c.invites, (i) => ({
+      ...(i.accepted && {
+        accepted: { boxPublic: b64u(i.accepted.boxPublic), signPublic: b64u(i.accepted.signPublic), userId: i.accepted.userId },
+      }),
+      expiresAt: i.expiresAt,
+      role: i.role,
+      secret: b64u(i.secret),
+      vaultId: i.vaultId,
+    })),
   };
 }
 
@@ -113,7 +137,13 @@ function decode(e: Encoded): Contents {
   return {
     pins: fromRecord(e.pins, (p) => ({ ...p, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
     vaults: fromRecord(e.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
-    invites: fromRecord(e.invites, (i) => ({ ...i, secret: fromB64u(i.secret) })),
+    invites: fromRecord(e.invites, ({ accepted, ...i }) => ({
+      ...i,
+      secret: fromB64u(i.secret),
+      ...(accepted && {
+        accepted: { userId: accepted.userId, boxPublic: fromB64u(accepted.boxPublic), signPublic: fromB64u(accepted.signPublic) },
+      }),
+    })),
   };
 }
 
@@ -220,6 +250,12 @@ export class Keyring {
     this.pins.set(userId, { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via, at: Date.now() });
   }
 
+  /** Record a vault this account owns, so that no invite can name another
+ * owner for it. */
+  pinOwnVault(vaultId: string, account: SyncAccount): void {
+    this.vaults.set(vaultId, { ownerId: account.userId, ownerSignPublic: account.keys.signPublic });
+  }
+
   /** The `pin` argument of `loadVaultKeys` for this vault. */
   pinFor(vaultId: string): OwnerPin | undefined {
     return this.vaults.get(vaultId);
@@ -279,11 +315,14 @@ export class Keyring {
       keep: "mine",
       conflicts: this.vaultConflicts,
     });
-    // Removals win for invites, whichever side made them.
+    // Removals win for invites, whichever side made them. An entry changed
+    // only remotely (a recorded acceptance) takes the remote version.
     this.noteRemovedInvites();
     for (const id of Object.keys(this.base.invites)) if (!remote.invites.has(id)) this.invites.delete(id);
     for (const [id, invite] of remote.invites) {
-      if (!this.removedInvites.has(id) && !this.invites.has(id)) this.invites.set(id, invite);
+      if (this.removedInvites.has(id)) continue;
+      const base = Object.hasOwn(this.base.invites, id) ? this.base.invites[id] : undefined;
+      if (!this.invites.has(id) || sameEntry(local.invites[id], base)) this.invites.set(id, invite);
     }
     this.base = stored;
     this.version = version;

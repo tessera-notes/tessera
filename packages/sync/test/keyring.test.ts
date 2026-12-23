@@ -329,6 +329,38 @@ describe("keyring", () => {
     expect((await Keyring.load(a.api, a)).invites.size).toBe(0);
   });
 
+  it("pins an own vault to this account", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    ring.pinOwnVault("v", a);
+    expect(ring.pinFor("v")).toEqual({ ownerId: a.userId, ownerSignPublic: a.keys.signPublic });
+    await ring.save();
+    expect((await Keyring.load(b.api, b)).pinFor("v")).toEqual({ ownerId: a.userId, ownerSignPublic: a.keys.signPublic });
+  });
+
+  it("round trips and merges an invite's recorded acceptance", async () => {
+    const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.invites.set("i", invite("v"));
+    setup.invites.set("j", invite("v"));
+    await setup.save();
+
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    const accepted = { userId: "friend", ...someKeys() };
+    first.invites.set("i", { ...first.invites.get("i")!, accepted });
+    await first.save();
+    expect((await Keyring.load(a.api, a)).invites.get("i")!.accepted).toEqual(accepted);
+
+    // The second device changed only another entry: the recorded acceptance
+    // from the first one survives its merge.
+    second.pin("other", someKeys(), "invite");
+    await second.save();
+    expect(second.invites.get("i")!.accepted).toEqual(accepted);
+    expect((await Keyring.load(a.api, a)).invites.get("i")!.accepted).toEqual(accepted);
+    expect((await Keyring.load(a.api, a)).invites.get("j")!.accepted).toBeUndefined();
+  });
+
   it("keeps an invite removed after it was saved by this instance", async () => {
     const [a, b] = await twoDevices();
     const ring = await Keyring.load(a.api, a);

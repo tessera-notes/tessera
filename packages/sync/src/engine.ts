@@ -17,6 +17,7 @@ import {
 import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import type { SyncedFile, SyncState, VaultSyncState } from "./state";
+import type { Keyring } from "./keyring";
 import { createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 
 export type { SyncOptions } from "./paths";
@@ -981,11 +982,18 @@ interface ConnectBase {
   debounceMs?: number;
   pollMs?: number;
   now?: () => number;
+  /** When given, the vault's owner is pinned in it and it is saved, so that
+   * no invite can later name another owner for the vault. */
+  keyring?: Keyring;
 }
 
 /** Create a remote vault from this folder and upload everything. */
 export async function connectNewVault(opts: ConnectBase & { name: string }): Promise<{ engine: SyncEngine; vaultId: string }> {
   const { vaultId, keys } = await createRemoteVault(opts.api, opts.account, opts.name);
+  if (opts.keyring) {
+    opts.keyring.pinOwnVault(vaultId, opts.account);
+    await opts.keyring.save();
+  }
   await opts.state.save({ vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
   const engine = new SyncEngine({ ...opts, keys });
   await engine.start();
@@ -995,7 +1003,12 @@ export async function connectNewVault(opts: ConnectBase & { name: string }): Pro
 /** Download a remote vault into this folder. Files already here are merged
  * with the remote ones (identical files match), never overwritten. */
 export async function connectExistingVault(opts: ConnectBase & { vaultId: string }): Promise<SyncEngine> {
-  const keys = await loadVaultKeys(opts.api, opts.account, opts.vaultId);
+  const keys = await loadVaultKeys(opts.api, opts.account, opts.vaultId, opts.keyring?.pinFor(opts.vaultId));
+  if (opts.keyring && !opts.keyring.pinFor(opts.vaultId)) {
+    // Verified without a pin, so the owner is this account.
+    opts.keyring.vaults.set(opts.vaultId, { ownerId: keys.ownerId, ownerSignPublic: keys.ownerSignPublic });
+    await opts.keyring.save();
+  }
   if (!(await opts.state.load(opts.vaultId))) {
     await opts.state.save({ vaultId: opts.vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
   }

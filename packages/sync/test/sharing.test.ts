@@ -1,14 +1,16 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
-import { SyncApi } from "../src/api";
-import { b64u, fromB64u, randomBytes } from "../src/crypto";
-import { SyncEngine } from "../src/engine";
+import { SyncApi, SyncApiError } from "../src/api";
+import sodium from "libsodium-wrappers-sumo";
+import { b64u, canonicalJson, encrypt, fromB64u, randomBytes, randomId, sodiumReady } from "../src/crypto";
+import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
 import { KeyChangedError, Keyring } from "../src/keyring";
 import type { InviteSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
 import { acceptInvite, activatePending, createInvite, InviteError, parseInviteLink } from "../src/sharing";
 import { canWrite, loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
+import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -74,12 +76,19 @@ const memberKeys = async (d: Device, keyring: Keyring, vaultId: string) =>
  * `log` records every request as "METHOD /path". */
 function hostile(
   api: SyncApi,
-  opts: { edit?: (method: string, path: string, body: unknown) => unknown; log?: string[] } = {},
+  opts: {
+    edit?: (method: string, path: string, body: unknown) => unknown;
+    /** Answer a request itself instead of passing it on. */
+    intercept?: (method: string, path: string) => Response | undefined;
+    log?: string[];
+  } = {},
 ): SyncApi {
   const f: typeof fetch = async (input, init) => {
     const method = init?.method ?? "GET";
     const path = new URL(String(input)).pathname.replace(/^\/api\/v1/, "");
     opts.log?.push(`${method} ${path}`);
+    const answer = opts.intercept?.(method, path);
+    if (answer) return answer;
     const res = await fetch(input, init);
     if (!opts.edit || !res.ok || !(res.headers.get("content-type") ?? "").includes("json")) return res;
     const body = (await res.json()) as unknown;
@@ -509,5 +518,227 @@ describe("invites", () => {
     // Thirty days is the longest.
     const long = parseInviteLink(await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "reader", 30));
     expect(keyring.invites.get(long.inviteId)!.expiresAt).toBeGreaterThan(Date.now() + 29 * DAY);
+  });
+});
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const self = (a: SyncAccount) => ({ ownerId: a.userId, ownerSignPublic: a.keys.signPublic });
+
+/** An invite the attacker made up for `vaultId`, naming itself as owner. */
+async function forgedInvite(attacker: SyncAccount, vaultId: string) {
+  await sodiumReady();
+  const inviteId = randomId();
+  const secret = randomBytes(32);
+  const payload = canonicalJson({
+    epochs: { "1": b64u(randomBytes(32)) },
+    ownerBoxPublic: b64u(attacker.keys.boxPublic),
+    ownerId: attacker.userId,
+    ownerSignPublic: b64u(attacker.keys.signPublic),
+    role: "editor",
+    vaultId,
+    vaultName: "Shared",
+  });
+  const key = sodium.crypto_generichash(32, new TextEncoder().encode("tessera-invite-key-v1"), secret);
+  const sealedKeys = b64u(encrypt(key, new TextEncoder().encode(payload), `${vaultId}|invite|${inviteId}`));
+  return {
+    inviteId,
+    link: `tessera://invite?server=${encodeURIComponent(server.url)}&id=${inviteId}#${b64u(secret)}`,
+    info: { vaultId, role: "editor", expiresAt: Date.now() + DAY, sealedKeys },
+  };
+}
+
+/** A server that serves a forged invite, pretends to accept it and, with
+ * `hide`, leaves that vault out of the caller's vault list. */
+function servingForged(api: SyncApi, forged: Awaited<ReturnType<typeof forgedInvite>>, log: string[], hide?: string) {
+  return hostile(api, {
+    log,
+    intercept: (method, path) => {
+      if (method === "GET" && path === `/invites/${forged.inviteId}`) return json(forged.info);
+      if (method === "POST" && path === `/invites/${forged.inviteId}/accept`) return new Response(null, { status: 204 });
+      return undefined;
+    },
+    edit: (method, path, body) => {
+      if (hide && method === "GET" && path === "/vaults") return (body as { id: string }[]).filter((v) => v.id !== hide);
+    },
+  });
+}
+
+describe("own vaults and interrupted activations", () => {
+  it("an invite naming one of your own vaults is refused and changes nothing", async () => {
+    const user = await newUser(server);
+    const victim = await newDevice(user, "Victim", { "secret.md": "victim secret\n" });
+    // One vault from before keyrings had own-vault entries, one pinned on creation.
+    const legacy = await createRemote(victim, "Old");
+    await victim.engine!.stop();
+    const ring = await Keyring.load(victim.account.api, victim.account);
+    const other = await newDevice(user, "Victim phone", { "more.md": "more\n" });
+    const { engine, vaultId: pinned } = await connectNewVault({
+      vault: other.vault,
+      api: other.account.api,
+      account: other.account,
+      state: other.state,
+      deviceName: other.name,
+      options: ALL_ON,
+      name: "Mine",
+      keyring: ring,
+      ...fast,
+    });
+    other.engine = engine;
+    const attacker = (await newDevice(await newUser(server), "Attacker")).account;
+    const before = (await victim.account.api.getKeyring()).version;
+
+    // The server's own list names the vault: already a member.
+    const log: string[] = [];
+    const first = await forgedInvite(attacker, legacy);
+    const fresh = await Keyring.load(victim.account.api, victim.account);
+    const r1 = await acceptInvite(servingForged(victim.account.api, first, log), victim.account, fresh, first.link).catch((e: unknown) => e);
+    expect(r1).toBeInstanceOf(InviteError);
+    expect((r1 as InviteError).code).toBe("already_member");
+
+    // A server that hides the vault still meets the keyring's own-vault entry.
+    const second = await forgedInvite(attacker, pinned);
+    const r2 = await acceptInvite(servingForged(victim.account.api, second, log, pinned), victim.account, fresh, second.link).catch(
+      (e: unknown) => e,
+    );
+    expect(r2).toBeInstanceOf(KeyChangedError);
+
+    expect(log.filter((l) => !l.startsWith("GET"))).toEqual([]);
+    expect(fresh.pinFor(legacy)).toBeUndefined();
+    expect(fresh.pinFor(pinned)).toEqual(self(victim.account));
+    expect(fresh.pins.has(attacker.userId)).toBe(false);
+    const after = await Keyring.load(victim.account.api, victim.account);
+    expect(after.pinFor(pinned)).toEqual(self(victim.account));
+    expect([after.vaults.size, after.pins.size]).toEqual([1, 0]);
+    // At most the refresh before checking; no entry was changed.
+    expect((await victim.account.api.getKeyring()).version).toBeLessThanOrEqual(before + 2);
+    // The own vault still loads with its pin.
+    expect((await loadVaultKeys(victim.account.api, victim.account, pinned, after.pinFor(pinned))).role).toBe("owner");
+  });
+
+  it("connecting with a keyring pins the vault's owner", async () => {
+    // A vault made without a keyring gets its entry when another device connects.
+    const { owner, user, vaultId, keyring, keys } = await ownerVault();
+    expect(keyring.pinFor(vaultId)).toBeUndefined();
+    const phone = await newDevice(user, "Owner phone");
+    const phoneRing = await Keyring.load(phone.account.api, phone.account);
+    phone.engine = await connectExistingVault({
+      vault: phone.vault,
+      api: phone.account.api,
+      account: phone.account,
+      state: phone.state,
+      deviceName: phone.name,
+      options: ALL_ON,
+      vaultId,
+      keyring: phoneRing,
+      ...fast,
+    });
+    expect(phoneRing.pinFor(vaultId)).toEqual(self(owner.account));
+    expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)).toEqual(self(owner.account));
+
+    // A member's second device connects with the pin from the invite, which stays.
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const memberUser = await newUser(server);
+    const member = await newDevice(memberUser, "Member laptop");
+    const ring = await Keyring.load(member.account.api, member.account);
+    await acceptInvite(member.account.api, member.account, ring, link);
+    await activatePending(owner.account.api, owner.account, await Keyring.load(owner.account.api, owner.account), keys);
+    const tablet = await newDevice(memberUser, "Member tablet");
+    const tabletRing = await Keyring.load(tablet.account.api, tablet.account);
+    const opts = {
+      vault: tablet.vault,
+      api: tablet.account.api,
+      account: tablet.account,
+      state: new MemorySyncState(),
+      deviceName: tablet.name,
+      options: ALL_ON,
+      vaultId,
+      ...fast,
+    };
+    // Without a keyring the member's vault does not load: no owner is pinned.
+    await expect(connectExistingVault(opts)).rejects.toThrow();
+    tablet.engine = await connectExistingVault({ ...opts, keyring: tabletRing });
+    await tablet.engine.syncNow();
+    expect(await tablet.adapter.read("hello.md")).toBe("hi from the owner\n");
+    expect(tabletRing.pinFor(vaultId)).toEqual(self(owner.account));
+  });
+
+  it("a failed grant is completed on the next pass", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const { inviteId } = parseInviteLink(link);
+    const member = await memberDevice();
+    const ring = await Keyring.load(member.account.api, member.account);
+    await acceptInvite(member.account.api, member.account, ring, link);
+
+    const flaky = hostile(owner.account.api, {
+      intercept: (method, path) => (method === "POST" && path.endsWith("/grants") ? json({ error: "internal" }, 500) : undefined),
+    });
+    await expect(activatePending(flaky, owner.account, keyring, keys)).rejects.toBeInstanceOf(SyncApiError);
+    // The `add` went through and the server forgot the invite.
+    expect(await head(owner.account.api, vaultId)).toBe(2);
+    expect(await owner.account.api.listInvites(vaultId)).toEqual([]);
+    expect((await memberKeys(member, ring, vaultId)).pendingKeys).toBe(true);
+
+    // Any owner device finishes it from the keyring.
+    const later = await Keyring.load(owner.account.api, owner.account);
+    expect(later.invites.get(inviteId)?.accepted?.userId).toBe(member.account.userId);
+    const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId);
+    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [] });
+    expect(later.invites.has(inviteId)).toBe(false);
+    expect(await head(owner.account.api, vaultId)).toBe(2);
+    const done = await memberKeys(member, ring, vaultId);
+    expect(done).toMatchObject({ role: "editor", pendingKeys: false });
+    expect(canWrite(done)).toBe(true);
+  });
+
+  it("an invitee whose pinned keys changed is skipped with a warning", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const { inviteId } = parseInviteLink(link);
+    const member = await memberDevice();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    const earlier = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    keyring.pin(member.account.userId, earlier, "safety-code");
+    await keyring.save();
+
+    const log: string[] = [];
+    const result = await activatePending(hostile(owner.account.api, { log }), owner.account, keyring, keys);
+    expect(result.activated).toBe(0);
+    expect(result.warnings).toHaveLength(1);
+    expect(writes(log)).toEqual([]);
+    expect(await head(owner.account.api, vaultId)).toBe(1);
+    expect(keyring.invites.has(inviteId)).toBe(true);
+    expect(keyring.pins.get(member.account.userId)).toMatchObject(earlier);
+  });
+
+  it("expired keyring invites are pruned", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const open = parseInviteLink(await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor"));
+    const live = parseInviteLink(await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "reader"));
+    keyring.invites.set(open.inviteId, { ...keyring.invites.get(open.inviteId)!, expiresAt: Date.now() - 1000 });
+    await keyring.save();
+
+    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 0, warnings: [] });
+    expect([...keyring.invites.keys()]).toEqual([live.inviteId]);
+    expect([...(await Keyring.load(owner.account.api, owner.account)).invites.keys()]).toEqual([live.inviteId]);
+    expect((await owner.account.api.listInvites(vaultId)).map((i) => i.id)).toEqual([live.inviteId]);
+  });
+
+  it("another device's owner for the vault refuses the invite", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const memberUser = await newUser(server);
+    const laptop = await newDevice(memberUser, "Member laptop");
+    const phone = await newDevice(memberUser, "Member phone");
+    const ring = await Keyring.load(laptop.account.api, laptop.account);
+    const phoneRing = await Keyring.load(phone.account.api, phone.account);
+    const elsewhere = { ownerId: "someone-else", ownerSignPublic: randomBytes(32) };
+    phoneRing.vaults.set(vaultId, elsewhere);
+    await phoneRing.save();
+
+    await expect(acceptInvite(laptop.account.api, laptop.account, ring, link)).rejects.toBeInstanceOf(KeyChangedError);
+    expect((await owner.account.api.listInvites(vaultId)).map((i) => i.status)).toEqual(["open"]);
+    expect((await Keyring.load(laptop.account.api, laptop.account)).pinFor(vaultId)).toEqual(elsewhere);
   });
 });
