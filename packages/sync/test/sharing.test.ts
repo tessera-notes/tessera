@@ -1235,6 +1235,101 @@ describe("roles, removal and transfer", () => {
     expect(t.keyring.invites.size).toBe(0);
   });
 
+  it("a revoked invite is never activated while its rotation is pending", async () => {
+    const o = await ownerVault();
+    const owner = o.owner.account;
+    const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+    const link = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+    const inviteId = parseInviteLink(link).inviteId;
+    // The link leaked and Eve accepted it.
+    const eve = await memberDevice("Eve");
+    const eveRing = await Keyring.load(eve.account.api, eve.account);
+    await acceptInvite(eve.account.api, eve.account, eveRing, link);
+
+    // A server that ignores the delete and fails the epoch.
+    const evil = hostile(owner.api, {
+      intercept: (method, path) =>
+        method === "DELETE" && path.includes("/invites/")
+          ? new Response(null, { status: 204 })
+          : method === "POST" && path.endsWith("/epochs")
+            ? json({ error: "internal" }, 500)
+            : undefined,
+    });
+    await expect(revokeInvite(evil, owner, o.keyring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    expect(o.keyring.invites.get(inviteId)?.revoking).toBe(true);
+    expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBe(true);
+    expect((await owner.api.listInvites(o.vaultId)).map((i) => i.status)).toEqual(["accepted"]);
+
+    // The next pass deletes the invite again and adds nobody, even after the
+    // keyring says it expired.
+    const ring = await Keyring.load(owner.api, owner);
+    ring.invites.set(inviteId, { ...ring.invites.get(inviteId)!, expiresAt: Date.now() - 1000 });
+    await ring.save();
+    const log: string[] = [];
+    expect(await activatePending(hostile(owner.api, { log }), owner, ring, await memberKeys(o.owner, ring, o.vaultId))).toEqual({
+      activated: 0,
+      warnings: [],
+    });
+    expect(writes(log)).toEqual([]);
+    expect(log).toContain(`DELETE /vaults/${o.vaultId}/invites/${inviteId}`);
+    expect(await head(owner.api, o.vaultId)).toBe(1);
+    expect(await owner.api.listInvites(o.vaultId)).toEqual([]);
+    expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
+    expect(ring.invites.get(inviteId)?.revoking).toBe(true);
+    expect((await Keyring.load(owner.api, owner)).invites.has(inviteId)).toBe(true);
+    // Pruning leaves it too.
+    expect((await activatePending(owner.api, owner, ring, await memberKeys(o.owner, ring, o.vaultId))).activated).toBe(0);
+    expect(ring.invites.get(inviteId)?.revoking).toBe(true);
+
+    // A retry completes the rotation, even on keys that wait for one, and drops the entry.
+    const done = await revokeInvite(owner.api, owner, ring, { ...keys, needsRotation: true }, inviteId);
+    expect(done).toMatchObject({ needsRotation: false, currentEpoch: 2 });
+    expect(ring.invites.has(inviteId)).toBe(false);
+    expect((await Keyring.load(owner.api, owner)).invites.has(inviteId)).toBe(false);
+    await expect(memberKeys(eve, eveRing, o.vaultId)).rejects.toThrow();
+  });
+
+  it("revoking with stale keys never rotates below them", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const stale = await t.ownerKeys();
+    const before = await owner.api.keys(t.vaultId);
+    const inviteId = parseInviteLink(await createInvite(owner.api, owner, t.keyring, stale, "Team notes", "reader")).inviteId;
+    // Alice is removed (head 4, epoch 2) after the UI loaded its keys.
+    await removeMember(owner.api, owner, t.keyring, await t.ownerKeys(), t.alice.userId);
+
+    // The first load is honest; every later one is the chain from before the removal.
+    let loads = 0;
+    const log: string[] = [];
+    const rollback = hostile(owner.api, {
+      log,
+      edit: (method, path) => (method === "GET" && path.endsWith("/keys") && ++loads > 1 ? before : undefined),
+    });
+    await expect(revokeInvite(rollback, owner, t.keyring, stale, inviteId)).rejects.toBeInstanceOf(TrustError);
+    expect(log.filter((l) => l.startsWith("POST"))).toEqual([]);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(2);
+  });
+
+  it("a rotation refuses keys that lost an epoch", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const rotated = await rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys());
+    expect(rotated.currentEpoch).toBe(2);
+    // The server hides epoch 2 behind the same chain.
+    const log: string[] = [];
+    const hiding = hostile(owner.api, {
+      log,
+      edit: (method, path, body) => {
+        if (method !== "GET" || !path.endsWith("/keys")) return;
+        const k = body as { epochs: { epoch: number }[]; envelopes: { epoch: number }[] };
+        k.epochs = k.epochs.filter((e) => e.epoch < 2);
+        k.envelopes = k.envelopes.filter((e) => e.epoch < 2);
+      },
+    });
+    await expect(rotateEpoch(hiding, owner, t.keyring, rotated)).rejects.toBeInstanceOf(TrustError);
+    expect(notGets(log)).toEqual([]);
+  });
+
   it("only the owner, with usable keys, changes membership", async () => {
     const t = await team();
     const owner = t.owner.account;

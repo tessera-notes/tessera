@@ -44,6 +44,10 @@ export interface InviteSecret {
   role: Exclude<Role, "owner">;
   expiresAt: number;
   accepted?: AcceptedKeys;
+  /** Set while the owner revokes the invite, until the new epoch exists:
+   * the invite is never activated and never pruned meanwhile. A merge keeps
+   * it when either side has it. */
+  revoking?: true;
 }
 
 /** A user's keys differ from the pinned ones. */
@@ -102,6 +106,7 @@ interface Encoded {
     {
       accepted?: { boxPublic: string; signPublic: string; userId: string };
       expiresAt: number;
+      revoking?: true;
       role: InviteSecret["role"];
       secret: string;
       vaultId: string;
@@ -126,6 +131,7 @@ function encode(c: Contents): Encoded {
         accepted: { boxPublic: b64u(i.accepted.boxPublic), signPublic: b64u(i.accepted.signPublic), userId: i.accepted.userId },
       }),
       expiresAt: i.expiresAt,
+      ...(i.revoking && { revoking: true as const }),
       role: i.role,
       secret: b64u(i.secret),
       vaultId: i.vaultId,
@@ -137,8 +143,9 @@ function decode(e: Encoded): Contents {
   return {
     pins: fromRecord(e.pins, (p) => ({ ...p, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
     vaults: fromRecord(e.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
-    invites: fromRecord(e.invites, ({ accepted, ...i }) => ({
+    invites: fromRecord(e.invites, ({ accepted, revoking, ...i }) => ({
       ...i,
+      ...(revoking === true && { revoking }),
       secret: fromB64u(i.secret),
       ...(accepted && {
         accepted: { userId: accepted.userId, boxPublic: fromB64u(accepted.boxPublic), signPublic: fromB64u(accepted.signPublic) },
@@ -322,7 +329,19 @@ export class Keyring {
     for (const [id, invite] of remote.invites) {
       if (this.removedInvites.has(id)) continue;
       const base = Object.hasOwn(this.base.invites, id) ? this.base.invites[id] : undefined;
-      if (!this.invites.has(id) || sameEntry(local.invites[id], base)) this.invites.set(id, invite);
+      const mine = this.invites.get(id);
+      if (!mine || sameEntry(local.invites[id], base)) {
+        this.invites.set(id, mine?.revoking ? { ...invite, revoking: true } : invite);
+      } else {
+        // Both sides changed it: keep this side's, but never lose a recorded
+        // acceptance or a revocation in progress from the other.
+        const accepted = mine.accepted ?? invite.accepted;
+        this.invites.set(id, {
+          ...mine,
+          ...(accepted && { accepted }),
+          ...((mine.revoking || invite.revoking) && { revoking: true as const }),
+        });
+      }
     }
     this.base = stored;
     this.version = version;

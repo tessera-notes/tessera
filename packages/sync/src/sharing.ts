@@ -376,7 +376,9 @@ const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.
  * with it the pending member): the server may have swapped the keys, and a
  * swapped key was never sent anything. An entry whose recorded keys are
  * already in the verified chain (a pass stopped after its `add`) gets its
- * grant again. Entries past their keyring expiry are pruned. Runs only on an
+ * grant again. Entries past their keyring expiry are pruned. An entry marked
+ * `revoking` is never activated or pruned: its invite is deleted on the
+ * server again and the entry left for `revokeInvite`. Runs only on an
  * owner device whose keys are fit for writing; the caller passes a freshly
  * loaded keyring. */
 export async function activatePending(
@@ -487,6 +489,12 @@ export async function activatePending(
     `${who} is already in the vault with other keys than the ones that accepted your invite, so the invite was withdrawn.`;
 
   for (const [id, stored] of entries()) {
+    // Being revoked: never activated or pruned. Delete it on the server again
+    // (a server that kept it gains nothing); `revokeInvite` drops the entry.
+    if (stored.revoking) {
+      await deleteInvite(id);
+      continue;
+    }
     // A pass that stopped after its `add`: finish from the recorded keys.
     if (stored.accepted) {
       const there = inChain(stored.accepted);
@@ -622,6 +630,27 @@ async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<st
   for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
 }
 
+const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
+
+/** Reload the keys with the keyring's pin, as owner, never behind `floor`:
+ * a chain or epoch set that went back could bring back a removed member or
+ * an epoch the removed member holds. */
+async function reloadOwnerKeys(
+  api: SyncApi,
+  account: SyncAccount,
+  vaultId: string,
+  pin: OwnerPin | undefined,
+  floor: VaultKeys,
+): Promise<VaultKeys> {
+  const k = await loadVaultKeys(api, account, vaultId, pin);
+  requireOwner(account, k, false);
+  if (k.membershipVersion < floor.membershipVersion) {
+    throw new TrustError("The vault's membership went back to an older version");
+  }
+  if (newestEpoch(k) < newestEpoch(floor)) throw new TrustError("The vault's keys went back to an older epoch");
+  return k;
+}
+
 /** How many epochs one `rotateEpoch` posts at most while the chain moves. */
 const ROTATION_ATTEMPTS = 3;
 
@@ -643,16 +672,10 @@ export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: K
   requireOwner(account, keys, false);
   const vaultId = keys.vaultId;
   const pin = keyring.pinFor(vaultId);
-  const reload = async (floor: number) => {
-    const k = await loadVaultKeys(api, account, vaultId, pin);
-    requireOwner(account, k, false);
-    // A chain that went back could bring back a removed member.
-    if (k.membershipVersion < floor) throw new TrustError("The vault's membership went back to an older version");
-    return k;
-  };
-  let current = await reload(keys.membershipVersion);
+  const reload = (floor: VaultKeys) => reloadOwnerKeys(api, account, vaultId, pin, floor);
+  let current = await reload(keys);
   for (let attempt = 1; attempt <= ROTATION_ATTEMPTS; attempt++) {
-    const epoch = Math.max(0, ...current.epochSigners.keys()) + 1;
+    const epoch = newestEpoch(current) + 1;
     const recipients = current.members;
     await checkPins(account, keyring, recipients);
     const key = randomBytes(32);
@@ -677,11 +700,11 @@ export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: K
     } catch (e) {
       if (!isStale(e)) throw e;
       // Another owner device made an epoch or changed the chain meanwhile.
-      current = await reload(current.membershipVersion);
+      current = await reload(current);
       continue;
     }
-    const fresh = await reload(current.membershipVersion);
-    if (Math.max(0, ...fresh.epochSigners.keys()) < epoch) {
+    const fresh = await reload(current);
+    if (newestEpoch(fresh) < epoch) {
       throw new TrustError("The server does not show the vault's new key");
     }
     const covered = [...fresh.members].every(([userId, m]) => {
@@ -746,9 +769,12 @@ export async function removeMember(
  * who accepted it, with their envelopes), then always rotate, since whoever
  * read the link holds the epoch keys it carried, and only then drop its
  * secret from the keyring. The members' pins are checked first, so a
- * rotation refused for a changed key deletes nothing. If the rotation fails
- * after the delete, the keyring entry stays: calling this again with the same
- * id (a 404 on the delete counts as gone) completes it. A member already
+ * rotation refused for a changed key deletes nothing. Before the delete the
+ * keyring entry is marked `revoking`, so no owner device activates or prunes
+ * it, and it stays until the rotation succeeds: calling this again with the
+ * same id (a 404 on the delete counts as gone) completes it, even while the
+ * keys report `needsRotation`. The rotation starts from keys reloaded no
+ * older than `keys`. A member already
  * activated from the invite stays a member: remove them with `removeMember`.
  * Returns the keys after the rotation. */
 export async function revokeInvite(
@@ -759,19 +785,25 @@ export async function revokeInvite(
   inviteId: string,
 ): Promise<VaultKeys> {
   await sodiumReady();
-  requireOwner(account, keys, true);
   const vaultId = keys.vaultId;
   const stored = keyring.invites.get(inviteId);
+  // A retry may run while the vault waits for the rotation it completes.
+  requireOwner(account, keys, !stored?.revoking);
   if (stored && stored.vaultId !== vaultId) throw new Error("That invite is for another vault.");
-  const fresh = await loadVaultKeys(api, account, vaultId, keyring.pinFor(vaultId));
-  requireOwner(account, fresh, false);
+  const fresh = await reloadOwnerKeys(api, account, vaultId, keyring.pinFor(vaultId), keys);
   await checkPins(account, keyring, fresh.members);
+  // Marked first, so that no owner device activates it meanwhile and the
+  // entry stays to retry from until the new epoch exists.
+  if (stored && !stored.revoking) {
+    keyring.invites.set(inviteId, { ...stored, revoking: true });
+    await keyring.save();
+  }
   try {
     await api.deleteInvite(vaultId, inviteId);
   } catch (e) {
     if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
   }
-  const rotated = await rotateEpoch(api, account, keyring, keys);
+  const rotated = await rotateEpoch(api, account, keyring, fresh);
   if (keyring.invites.delete(inviteId)) await keyring.save();
   return rotated;
 }

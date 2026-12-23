@@ -361,6 +361,41 @@ describe("keyring", () => {
     expect((await Keyring.load(a.api, a)).invites.get("j")!.accepted).toBeUndefined();
   });
 
+  it("keeps an invite's revoking mark through merges", async () => {
+    const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.invites.set("i", invite("v"));
+    setup.invites.set("j", invite("v"));
+    await setup.save();
+
+    // One device marks an invite as being revoked while another records its
+    // acceptance: both survive, whichever saves first.
+    const accepted = { userId: "friend", ...someKeys() };
+    for (const [id, marksFirst] of [
+      ["i", true],
+      ["j", false],
+    ] as const) {
+      const first = await Keyring.load(a.api, a);
+      const second = await Keyring.load(b.api, b);
+      const mark = () => first.invites.set(id, { ...first.invites.get(id)!, revoking: true });
+      const record = () => second.invites.set(id, { ...second.invites.get(id)!, accepted });
+      if (marksFirst) {
+        mark();
+        await first.save();
+        record();
+        await second.save();
+        expect(second.invites.get(id)).toMatchObject({ revoking: true, accepted });
+      } else {
+        record();
+        await second.save();
+        mark();
+        await first.save();
+        expect(first.invites.get(id)).toMatchObject({ revoking: true, accepted });
+      }
+      expect((await Keyring.load(a.api, a)).invites.get(id)).toMatchObject({ revoking: true, accepted });
+    }
+  });
+
   it("keeps an invite removed after it was saved by this instance", async () => {
     const [a, b] = await twoDevices();
     const ring = await Keyring.load(a.api, a);
