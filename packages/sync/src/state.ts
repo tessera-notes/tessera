@@ -31,6 +31,12 @@ export interface VaultSyncState {
   failed?: number[];
   /** Content hashes of local files by path, with the mtime and size seen. */
   hashes?: Record<string, { mtime: number; size: number; sha: string }>;
+  /** Local copies of a reader's edits (`Name (local copy).ext`): kept on
+   * this device and never uploaded. */
+  localOnly?: string[];
+  /** The highest membership version and epoch verified for the vault: keys
+   * from the server behind either are refused. */
+  chainHead?: { membershipVersion: number; epoch: number };
 }
 
 export interface SyncState {

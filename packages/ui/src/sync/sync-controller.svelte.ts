@@ -60,7 +60,7 @@ export function describeError(e: unknown): string {
 export class SyncController {
   account = $state.raw<SyncAccount | null>(null);
   connection = $state.raw<Connection | null>(null);
-  status = $state.raw<SyncStatus>({ state: "idle", pending: 0, lastSync: null, errors: [] });
+  status = $state.raw<SyncStatus>({ state: "idle", role: null, pending: 0, lastSync: null, errors: [] });
   activity = $state.raw<Activity[]>([]);
   conflicts = $state.raw<ConflictCopy[]>([]);
   rejected = $state.raw<RejectedChange[]>([]);

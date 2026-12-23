@@ -113,3 +113,15 @@ export function numberedPath(path: string, taken: (p: string) => boolean): strin
   while (taken(`${dir}${stem} ${i}${ext}`)) i++;
   return `${dir}${stem} ${i}${ext}`;
 }
+
+/** The `n`th name for a local copy of a file: `Name (local copy).ext`, then
+ * `Name (local copy 2).ext`... beside the original. */
+export function localCopyPath(path: string, n = 1): string {
+  const slash = path.lastIndexOf("/");
+  const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
+  const name = path.slice(slash + 1);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  return `${dir}${stem} (local copy${n > 1 ? ` ${n}` : ""})${ext}`;
+}

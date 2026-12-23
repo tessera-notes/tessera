@@ -11,6 +11,7 @@
     offline: "Offline",
     error: "Sync error",
     "signed-out": "Signed out",
+    removed: "Removed from this vault",
   };
   const ICON: Record<string, string> = {
     idle: "cloud",
@@ -18,6 +19,7 @@
     offline: "cloud-off",
     error: "alert-triangle",
     "signed-out": "log-out",
+    removed: "user-x",
   };
   const state = $derived(sync.uiState);
 </script>

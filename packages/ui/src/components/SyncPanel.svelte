@@ -10,6 +10,7 @@
     delete: "Deleted",
     rename: "Moved",
     conflict: "Conflict copy",
+    warning: "Warning:",
   };
   const time = (t: number) => new Date(t).toLocaleTimeString();
 </script>
@@ -44,7 +45,7 @@
       <div class="sync-panel-row">Nothing yet.</div>
     {:else}
       {#each sync.activity.slice(0, 50) as a}
-        <div class="sync-panel-row sync-activity"><span class="sync-activity-time">{time(a.time)}</span> {VERB[a.kind]} {a.path}</div>
+        <div class="sync-panel-row sync-activity"><span class="sync-activity-time">{time(a.time)}</span> {VERB[a.kind]} {a.message ?? a.path}</div>
       {/each}
     {/if}
   </div>

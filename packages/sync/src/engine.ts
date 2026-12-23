@@ -7,9 +7,19 @@ import type { SyncAccount } from "./account";
 import { SyncApi, SyncApiError } from "./api";
 import { b64u, canonicalJson, decrypt, encrypt, fromB64u, randomId, sha256, sign, verify } from "./crypto";
 import {
+  asMember,
+  ChainRollbackError,
+  checkHead,
+  loadEngineKeys,
+  ownerDuties,
+  RemovedError,
+} from "./engine-sharing";
+import { Keyring, type KeyringVersionStore } from "./keyring";
+import {
   conflictCopyPath,
   isMergeable,
   isSafePath,
+  localCopyPath,
   numberedPath,
   shouldSync,
   type SyncOptions,
@@ -17,13 +27,18 @@ import {
 import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import type { SyncedFile, SyncState, VaultSyncState } from "./state";
-import type { Keyring } from "./keyring";
-import { createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
+import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 
 export type { SyncOptions } from "./paths";
+export { ChainRollbackError, RemovedError } from "./engine-sharing";
 
 export interface SyncStatus {
-  state: "idle" | "syncing" | "offline" | "error" | "signed-out";
+  /** `removed`: the server no longer has this account in the vault; the
+   * engine stopped and every local file stays as it is. */
+  state: "idle" | "syncing" | "offline" | "error" | "signed-out" | "removed";
+  /** This account's role in the vault, from the verified keys; null before
+   * they are first loaded. */
+  role: VaultKeys["role"] | null;
   pending: number;
   lastSync: number | null;
   errors: { path: string; message: string }[];
@@ -42,9 +57,11 @@ export interface ConflictCopy {
 }
 
 export interface Activity {
-  kind: "upload" | "download" | "delete" | "rename" | "conflict";
+  kind: "upload" | "download" | "delete" | "rename" | "conflict" | "warning";
   path: string;
   time: number;
+  /** For a warning: what to tell the user. */
+  message?: string;
 }
 
 export interface EngineOptions {
@@ -59,6 +76,13 @@ export interface EngineOptions {
   state: SyncState;
   deviceName: string;
   options: SyncOptions;
+  /** This account's keyring. When given, every sync loads it afresh and the
+   * vault's keys with its owner pin (needed for vaults owned by others),
+   * keeps that pin current, and does the owner's duties on an owner device.
+   * Without it only vaults this account owns load. */
+  keyring?: Keyring;
+  /** Remembers the newest keyring version seen on this device. */
+  keyringSeen?: KeyringVersionStore;
   now?: () => number;
   /** Wait this long after the last edit of a file before uploading it. */
   debounceMs?: number;
@@ -106,8 +130,16 @@ function isNetwork(e: unknown): boolean {
   return e instanceof SyncApiError && e.code === "network";
 }
 
+/** Errors that end the cycle instead of failing one file or change. */
+function isFatal(e: unknown): boolean {
+  return e instanceof SyncApiError || e instanceof RemovedError || e instanceof ChainRollbackError;
+}
+
+/** Without a keyring, own-vault keys are reloaded at least this often. */
+const KEYS_EVERY = 10;
+
 export class SyncEngine {
-  status: SyncStatus = { state: "idle", pending: 0, lastSync: null, errors: [] };
+  status: SyncStatus = { state: "idle", role: null, pending: 0, lastSync: null, errors: [] };
   readonly rejected: RejectedChange[] = [];
   readonly conflicts: ConflictCopy[] = [];
   readonly activity: Activity[] = [];
@@ -120,7 +152,19 @@ export class SyncEngine {
   private maxFileBytes: number | null = null;
   private readonly store: SyncState;
   private readonly deviceName: string;
-  private readonly options: SyncOptions;
+  private options: SyncOptions;
+  private readonly useKeyring: boolean;
+  private readonly keyringSeen: KeyringVersionStore | undefined;
+  /** Loaded afresh at the start of every cycle. */
+  private ring: Keyring | undefined;
+  /** The keys were loaded during the current cycle. */
+  private keysFresh = false;
+  private cyclesSinceKeys = 0;
+  /** Keys given to the constructor, not yet checked against the state. */
+  private keysUnchecked: boolean;
+  private warnings: string[] = [];
+  private shownWarnings = new Set<string>();
+  private removed = false;
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly pollMs: number;
@@ -156,6 +200,10 @@ export class SyncEngine {
     this.store = opts.state;
     this.deviceName = opts.deviceName;
     this.options = opts.options;
+    this.useKeyring = !!opts.keyring;
+    this.keyringSeen = opts.keyringSeen;
+    this.keysUnchecked = !!opts.keys;
+    if (opts.keys) this.status.role = opts.keys.role;
     this.now = opts.now ?? Date.now;
     this.debounceMs = opts.debounceMs ?? 2000;
     this.pollMs = opts.pollMs ?? 60_000;
@@ -211,7 +259,10 @@ export class SyncEngine {
       v.on("modify", (f, info) => {
         if (!info.fromSync) this.onLocalEvent(f.path);
       }),
-      v.on("delete", (f) => this.onLocalEvent(f.path)),
+      v.on("delete", (f) => {
+        this.forgetLocalOnly(f.path);
+        this.onLocalEvent(f.path);
+      }),
       v.on("rename", (f, old) => this.onLocalRename(f, old)),
     );
     this.unsubscribe = this.api.subscribe(
@@ -238,20 +289,36 @@ export class SyncEngine {
 
   async stop(): Promise<void> {
     if (this.stopped) return;
+    this.halt();
+    await this.chain.catch(() => {});
+    if (this.st) await this.store.save(this.st);
+  }
+
+  /** Stop listening and polling; a cycle running now still finishes. */
+  private halt() {
     this.stopped = true;
     for (const r of this.refs) this.vault.offref(r);
     this.refs = [];
     this.unsubscribe?.();
+    this.unsubscribe = null;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
-    await this.chain.catch(() => {});
-    if (this.st) await this.store.save(this.st);
   }
 
   /** Run a full sync now, uploading every change without waiting for the
    * edit debounce (also used when the app closes). */
   syncNow(): Promise<void> {
     return this.enqueue(true);
+  }
+
+  /** Change this device's sync choices (design 8.6), between cycles. Files
+   * of a category or folder switched on are downloaded; files newly left
+   * out stay on disk and are no longer uploaded. */
+  setOptions(options: SyncOptions): Promise<void> {
+    this.chain = this.chain.then(() => {
+      this.options = options;
+    });
+    return this.enqueue(false);
   }
 
   private enqueue(flush: boolean): Promise<void> {
@@ -268,6 +335,12 @@ export class SyncEngine {
 
   private onLocalRename(file: TAbstractFile, oldPath: string) {
     if (this.applying || !this.st) return;
+    // A local copy keeps its exclusion under its new name.
+    if (this.st.localOnly) {
+      this.st.localOnly = this.st.localOnly.map((p) =>
+        p === oldPath ? file.path : p.startsWith(oldPath + "/") ? file.path + p.slice(oldPath.length) : p,
+      );
+    }
     for (const [id, e] of Object.entries(this.st.files)) {
       if (e.deleted) continue;
       const lp = this.localPathOf(id);
@@ -317,6 +390,16 @@ export class SyncEngine {
     return shouldSync(path, kind, this.options, this.configDir);
   }
 
+  private isLocalOnly(path: string): boolean {
+    return (this.st.localOnly ?? []).includes(path);
+  }
+
+  /** A local copy deleted here no longer needs excluding. */
+  private forgetLocalOnly(path: string) {
+    if (this.applying || !this.st?.localOnly) return;
+    this.st.localOnly = this.st.localOnly.filter((p) => p !== path && !p.startsWith(path + "/"));
+  }
+
   private get k(): VaultKeys {
     return this.keys!;
   }
@@ -324,6 +407,7 @@ export class SyncEngine {
   // ----- the cycle -----
 
   private async cycle(flush: boolean): Promise<void> {
+    if (this.removed) return;
     if (this.account.state === "signed-out") {
       this.setStatus({ state: "signed-out" });
       return;
@@ -332,12 +416,14 @@ export class SyncEngine {
     let ok = false;
     this.setStatus({ state: "syncing" });
     try {
-      this.keys ??= await loadVaultKeys(this.api, this.account, this.vaultId);
+      await this.refreshKeys();
+      await this.ownerDuties();
       if (this.maxFileBytes === null) {
         const h = await this.api.health();
         this.maxFileBytes = h.maxFileMB ? h.maxFileMB * 1024 * 1024 : Number.POSITIVE_INFINITY;
       }
       await this.retryFailed();
+      await this.downloadReenabled();
       await this.pull();
       for (let round = 0; round < 6; round++) {
         const { stale, deferred, committed } = await this.push(flush);
@@ -347,11 +433,20 @@ export class SyncEngine {
         if (stale || committed) await this.pull();
         if (!stale) break;
       }
-      this.status.errors = [...this.fileErrors].map(([path, message]) => ({ path, message }));
+      this.status.errors = [
+        ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
+        ...this.warnings.map((message) => ({ path: "", message })),
+      ];
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
     } catch (e) {
-      if (isNetwork(e)) {
+      if (e instanceof RemovedError) {
+        // Removed from the vault (or the invite was withdrawn): stop for
+        // good, touching no file and leaving the sync state as it is.
+        this.removed = true;
+        this.halt();
+        this.setStatus({ state: "removed", pending: 0, errors: [] });
+      } else if (isNetwork(e)) {
         this.setStatus({ state: "offline" });
       } else if (e instanceof SyncApiError && e.status === 401) {
         this.account.noteError(e);
@@ -374,11 +469,116 @@ export class SyncEngine {
     }
   }
 
+  // ----- keys and roles -----
+
+  /** Load the vault's keys (with the keyring's pin), refusing any behind the
+   * highest chain version and epoch verified before, and use them. */
+  private async reloadKeys(): Promise<void> {
+    const { keys, head } = await loadEngineKeys(this.api, this.account, this.vaultId, this.ring, this.st.chainHead);
+    this.st.chainHead = head;
+    this.keys = keys;
+    this.keysFresh = true;
+    this.cyclesSinceKeys = 0;
+    this.setStatus({ role: keys.role });
+  }
+
+  /** Whether the keys can be loaded again: with a keyring always, without
+   * one only for a vault this account owns (no other owner is pinned). */
+  private canReload(): boolean {
+    return this.useKeyring || this.k.ownerId === this.account.userId;
+  }
+
+  /** With a keyring: load it and the keys afresh on every cycle, so a role
+   * change, a removal or a new epoch is seen at once. Without one: keys
+   * given to the engine are checked against the state first, then reloaded
+   * every few cycles, when a change needs them, and before uploading. */
+  private async refreshKeys(): Promise<void> {
+    this.keysFresh = false;
+    if (this.useKeyring) {
+      this.ring = await Keyring.load(this.api, this.account, this.keyringSeen);
+      await this.reloadKeys();
+      return;
+    }
+    if (this.keys && this.keysUnchecked) {
+      this.keysUnchecked = false;
+      try {
+        this.st.chainHead = checkHead(this.keys, this.st.chainHead);
+      } catch (e) {
+        // Behind what this device verified before: load them again instead.
+        this.keys = null;
+        throw e;
+      }
+    }
+    if (!this.keys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
+  }
+
+  /** On an owner device with a keyring: make a missing epoch, add accepted
+   * invitees, and show what went wrong as warnings (once in the activity
+   * list). A failure here never stops the vault from syncing. */
+  private async ownerDuties(): Promise<void> {
+    this.warnings = [];
+    if (!this.ring || !this.keys) return;
+    let warnings: string[];
+    let changed = false;
+    try {
+      ({ warnings, changed } = await ownerDuties(this.api, this.account, this.ring, this.keys));
+    } catch (e) {
+      if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401)) throw e;
+      warnings = [e instanceof Error ? e.message : String(e)];
+    }
+    if (changed) await this.reloadKeys();
+    this.warnings = warnings;
+    for (const w of warnings) {
+      if (this.shownWarnings.has(w)) continue;
+      const a: Activity = { kind: "warning", path: "", time: this.now(), message: w };
+      this.activity.unshift(a);
+      if (this.activity.length > 200) this.activity.length = 200;
+      this.emit("activity", a);
+    }
+    this.shownWarnings = new Set(warnings);
+  }
+
+  /** Files known but never written here because their category or folder
+   * was off: once synced again, fetch the newest version that verifies. */
+  private async downloadReenabled(): Promise<void> {
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (!e.absent || !this.syncable(e.path, e.kind)) continue;
+      if (e.deleted) {
+        delete e.absent;
+        continue;
+      }
+      // Never older than the version already seen: the cursor is past it.
+      const versions = (await this.api.versions(this.vaultId, id))
+        .filter((c) => c.fileId === id && c.version >= e.version)
+        .sort((a, b) => b.version - a.version);
+      const stale = new Set<string>();
+      let done = false;
+      try {
+        for (const ch of versions) {
+          delete this.st.files[id];
+          try {
+            done = await this.applyRemote(ch, stale);
+          } finally {
+            this.st.files[id] ??= e;
+          }
+          if (done) break;
+        }
+        if (done) this.fileErrors.delete(e.path);
+        else this.fileErrors.set(e.path, "No version of this file from the server could be verified, so it was not downloaded");
+      } catch (err) {
+        if (isFatal(err)) throw err;
+        this.applying = false;
+        this.fileErrors.set(e.path, `Could not download this file: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      await this.removeEmptyFolders(stale);
+    }
+  }
+
   // ----- pulling -----
 
   private async pull(): Promise<void> {
     for (;;) {
-      const res = await this.api.changes(this.vaultId, this.st.cursor, 500);
+      const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500));
       const staleFolders = new Set<string>();
       for (const ch of res.changes) {
         await this.applySafely(ch, staleFolders);
@@ -399,7 +599,7 @@ export class SyncEngine {
       this.fileErrors.delete(`change ${ch.seq}`);
       return true;
     } catch (e) {
-      if (e instanceof SyncApiError) throw e;
+      if (isFatal(e)) throw e;
       this.applying = false;
       if (!(this.st.failed ?? []).includes(ch.seq)) this.st.failed = [...(this.st.failed ?? []), ch.seq];
       this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
@@ -409,7 +609,7 @@ export class SyncEngine {
 
   private async retryFailed(): Promise<void> {
     for (const seq of [...(this.st.failed ?? [])]) {
-      const res = await this.api.changes(this.vaultId, seq - 1, 1);
+      const res = await asMember(() => this.api.changes(this.vaultId, seq - 1, 1));
       const ch = res.changes[0];
       if (!ch || ch.seq !== seq) {
         this.st.failed = (this.st.failed ?? []).filter((x) => x !== seq);
@@ -432,9 +632,9 @@ export class SyncEngine {
   private async verifyChange(ch: RemoteChange): Promise<{ meta: FileMeta; content: Uint8Array | null } | null> {
     if (!this.k.membersAt.has(ch.membershipVersion) || !this.k.epochs.has(ch.epoch)) {
       try {
-        this.keys = await loadVaultKeys(this.api, this.account, this.vaultId);
+        await this.reloadKeys();
       } catch (e) {
-        if (!(e instanceof TrustError)) throw e;
+        if (!(e instanceof TrustError) || e instanceof ChainRollbackError) throw e;
         this.reject(ch, e.message);
         return null;
       }
@@ -445,6 +645,9 @@ export class SyncEngine {
     if (author.role !== "owner" && author.role !== "editor") return this.reject(ch, "author cannot write"), null;
     const key = this.k.epochs.get(ch.epoch);
     if (!key) return this.reject(ch, "unknown key epoch"), null;
+    // A change cannot predate the epoch that encrypts it.
+    const signedAt = this.k.epochSigners.get(ch.epoch);
+    if (signedAt === undefined || ch.membershipVersion < signedAt) return this.reject(ch, "older than its key epoch"), null;
     if (ch.version !== ch.baseVersion + 1) return this.reject(ch, "bad version"), null;
     const metaCt = fromB64u(ch.meta);
     let contentCt: Uint8Array | null = null;
@@ -483,25 +686,76 @@ export class SyncEngine {
     return { meta, content };
   }
 
-  private async applyRemote(ch: RemoteChange, staleFolders: Set<string>): Promise<void> {
+  /** Apply one change; false when it was rejected. */
+  private async applyRemote(ch: RemoteChange, staleFolders: Set<string>): Promise<boolean> {
     const prev = this.st.files[ch.fileId];
-    if (prev && prev.version >= ch.version) return;
+    if (prev && prev.version >= ch.version) return true;
     const verified = await this.verifyChange(ch);
-    if (!verified) return;
+    if (!verified) return false;
     const { meta, content } = verified;
     this.applying = true;
     try {
       if (!this.syncable(meta.path, meta.kind) && !(prev && this.syncable(prev.path, prev.kind))) {
         // A category switched off on this device: track it, never touch it.
         this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: meta.sha256 ?? "", kind: meta.kind, deleted: ch.deleted, absent: true };
-        return;
+        return true;
       }
+      // A local copy in the way of a remote file moves aside.
+      if (!ch.deleted && this.isLocalOnly(meta.path)) await this.keepLocalOnly(meta.path);
+      if (this.k.role === "reader") await this.keepLocalEdits(ch, meta, prev);
       if (ch.deleted) await this.applyDelete(ch, meta, prev, staleFolders);
       else if (meta.kind === "folder") await this.applyFolder(ch, meta, prev, staleFolders);
       else await this.applyFile(ch, meta, content!, prev);
     } finally {
       this.applying = false;
     }
+    return true;
+  }
+
+  /** A reader's edits never upload (design 8.3). Before a remote change is
+   * written, the reader's own text on the paths it touches moves to a local
+   * copy kept only on this device, and a local move is undone (the moved
+   * file holds only synced text, which the server has), so the normal steps
+   * below just write the remote version and the device converges. */
+  private async keepLocalEdits(ch: RemoteChange, meta: FileMeta, prev: SyncedFile | undefined) {
+    const synced = prev && !prev.deleted && !prev.absent && prev.kind === "file" ? prev : null;
+    if (synced) {
+      const lp = this.localPathOf(ch.fileId);
+      const here = await this.readLocal(lp);
+      if (here && here.kind === "file") {
+        if (here.sha !== synced.sha256) await this.keepLocalOnly(lp);
+        else if (lp !== synced.path) await this.deleteLocal(lp);
+      }
+      this.clearPending(ch.fileId);
+    }
+    // Text of the reader's own where the steps below read or write: the
+    // synced path, and where the remote version goes.
+    const targets = new Set<string>();
+    if (prev && !prev.absent && (synced || !ch.deleted)) targets.add(prev.path);
+    if (!ch.deleted && meta.kind === "file") targets.add(meta.path);
+    for (const p of targets) {
+      const owner = this.trackedAt(p);
+      if (owner !== undefined && owner !== ch.fileId) continue;
+      const here = await this.readLocal(p);
+      if (!here || here.kind !== "file") continue;
+      if (synced && here.sha === synced.sha256) continue;
+      if (!ch.deleted && here.sha === meta.sha256) continue;
+      await this.keepLocalOnly(p);
+    }
+  }
+
+  /** Move a file to `Name (local copy).ext` (the first free such name) and
+   * keep it out of uploads for good. */
+  private async keepLocalOnly(path: string) {
+    if (!(await this.vault.adapter.exists(path))) {
+      this.st.localOnly = (this.st.localOnly ?? []).filter((p) => p !== path);
+      return;
+    }
+    let copy = localCopyPath(path);
+    for (let n = 2; this.pathTaken(copy) || (await this.vault.adapter.exists(copy)); n++) copy = localCopyPath(path, n);
+    await this.moveLocal(path, copy);
+    this.st.localOnly = [...(this.st.localOnly ?? []).filter((p) => p !== path), copy];
+    this.noteConflict(path, copy);
   }
 
   private async applyDelete(ch: RemoteChange, meta: FileMeta, prev: SyncedFile | undefined, staleFolders: Set<string>) {
@@ -511,7 +765,9 @@ export class SyncEngine {
     }
     const lp = this.localPathOf(ch.fileId);
     const local = await this.readLocal(lp);
-    const changedHere = lp !== prev.path || (local && local.kind === "file" && local.sha !== prev.sha256);
+    // A reader's own text was already kept aside: what is left is synced.
+    const changedHere =
+      this.k.role !== "reader" && (lp !== prev.path || (local && local.kind === "file" && local.sha !== prev.sha256));
     if (local && changedHere) {
       // Local edit wins over a remote delete: keep the file, upload it again.
       this.st.files[ch.fileId] = { ...prev, version: ch.version, deleted: true };
@@ -657,7 +913,7 @@ export class SyncEngine {
 
   private pathTaken(path: string): boolean {
     if (this.vault.getAbstractFileByPath(path)) return true;
-    return this.trackedAt(path) !== undefined;
+    return this.trackedAt(path) !== undefined || this.isLocalOnly(path);
   }
 
   private async removeEmptyFolders(paths: Set<string>) {
@@ -743,11 +999,13 @@ export class SyncEngine {
   /** Every syncable file and folder on disk, with content hashes. */
   private async scanLocal(): Promise<Map<string, LocalEntry>> {
     const out = new Map<string, LocalEntry>();
+    // Local copies never upload.
+    const localOnly = new Set(this.st.localOnly ?? []);
     for (const f of this.vault.getAllLoadedFiles()) {
       if (f.path === "/" || f.path === "") continue;
       if (f instanceof TFolder) {
         if (this.syncable(f.path, "folder")) out.set(f.path, { path: f.path, kind: "folder", sha: "", mtime: 0, size: 0 });
-      } else if (f instanceof TFile && this.syncable(f.path, "file")) {
+      } else if (f instanceof TFile && this.syncable(f.path, "file") && !localOnly.has(f.path)) {
         const { mtime, size } = f.stat;
         out.set(f.path, { path: f.path, kind: "file", sha: await this.hashOf(f.path, mtime, size), mtime, size });
       }
@@ -756,7 +1014,7 @@ export class SyncEngine {
       if (!(await this.vault.adapter.exists(dir))) return;
       const listed = await this.vault.adapter.list(dir);
       for (const p of listed.files) {
-        if (!this.syncable(p, "file")) continue;
+        if (!this.syncable(p, "file") || localOnly.has(p)) continue;
         const entry = await this.readLocal(p);
         if (entry) out.set(p, entry);
       }
@@ -860,6 +1118,11 @@ export class SyncEngine {
     }
     this.setStatus({ pending: ops.length });
     if (ops.length === 0) return { stale: false, deferred, committed: false };
+    // Encrypt only with the newest epoch, and only in a role that writes.
+    if (!this.keysFresh && this.canReload()) await this.reloadKeys();
+    // Pending, a reader, or waiting for the owner's new epoch: the edits
+    // stay on disk and upload once the keys allow it.
+    if (!canWrite(this.k)) return { stale: false, deferred, committed: false };
 
     const epoch = this.k.currentEpoch;
     const key = this.k.epochs.get(epoch)!;
@@ -983,8 +1246,10 @@ interface ConnectBase {
   pollMs?: number;
   now?: () => number;
   /** When given, the vault's owner is pinned in it and it is saved, so that
-   * no invite can later name another owner for the vault. */
+   * no invite can later name another owner for the vault; the engine then
+   * syncs with the keyring (see `EngineOptions.keyring`). */
   keyring?: Keyring;
+  keyringSeen?: KeyringVersionStore;
 }
 
 /** Create a remote vault from this folder and upload everything. */

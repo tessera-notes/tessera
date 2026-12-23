@@ -2,10 +2,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi } from "../src/api";
 import { b64u, canonicalJson, encrypt, newAccount, randomId, sha256, sign } from "../src/crypto";
-import { connectNewVault, SyncEngine } from "../src/engine";
+import { connectExistingVault, connectNewVault, SyncEngine, type Activity, type SyncOptions } from "../src/engine";
+import { Keyring } from "../src/keyring";
+import type { KeysResponse } from "../src/protocol";
 import { CHANGE_DOMAIN } from "../src/records";
-import { loadVaultKeys } from "../src/vault-keys";
+import { acceptInvite, changeRole, createInvite, parseInviteLink, removeMember, transferOwnership } from "../src/sharing";
+import type { VaultSyncState } from "../src/state";
+import { loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, snapshot, syncAll, type Device } from "./helpers/devices";
+import { addMember, memberOf, newUser as newAccountUser, rotate } from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -423,5 +428,492 @@ describe("SyncEngine", () => {
     const all = Object.values(sa).join("|");
     expect(all).toContain("from laptop");
     expect(all).toContain("from phone");
+  });
+});
+
+// ----- roles, removal and per-device choices -----
+
+/** A fetch that records every request as "METHOD /path". */
+function logging(log: string[]): typeof fetch {
+  return async (input, init) => {
+    log.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname.replace(/^\/api\/v1/, "")}`);
+    return fetch(input, init);
+  };
+}
+
+/** Blob uploads and commits in a request log. */
+const writesIn = (log: string[]) => log.filter((l) => /^PUT \/vaults\/[^/]+\/blobs\/|^POST \/vaults\/[^/]+\/commit$/.test(l));
+
+const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+
+/** An owner device syncing a new vault with its keyring. */
+async function sharedVault(files: Record<string, string> = { "hello.md": "hi from the owner\n" }, fetchImpl?: typeof fetch) {
+  const user = await newUser(server);
+  const owner = await device(server, user, "Owner laptop", files, fetchImpl);
+  engines.push(owner);
+  const { engine, vaultId } = await connectNewVault({
+    vault: owner.vault,
+    api: owner.account.api,
+    account: owner.account,
+    state: owner.state,
+    deviceName: owner.name,
+    options: ALL_ON,
+    name: "Team notes",
+    keyring: await Keyring.load(owner.account.api, owner.account),
+    ...fast,
+  });
+  owner.engine = engine;
+  return { owner, vaultId, user };
+}
+
+/** The owner's keys, loaded with its keyring's pin. */
+async function ownerKeys(owner: Device, vaultId: string): Promise<{ ring: Keyring; keys: VaultKeys }> {
+  const ring = await Keyring.load(owner.account.api, owner.account);
+  return { ring, keys: await loadVaultKeys(owner.account.api, owner.account, vaultId, ring.pinFor(vaultId)) };
+}
+
+/** A new user who accepted an invite from `owner`: pending until an owner
+ * device syncs. */
+async function invitee(owner: Device, vaultId: string, role: "editor" | "reader", fetchImpl?: typeof fetch) {
+  const { ring, keys } = await ownerKeys(owner, vaultId);
+  const link = await createInvite(owner.account.api, owner.account, ring, keys, "Team notes", role);
+  const m = await device(server, await newUser(server), "Member laptop", {}, fetchImpl);
+  engines.push(m);
+  await acceptInvite(m.account.api, m.account, await Keyring.load(m.account.api, m.account), link);
+  return { member: m, inviteId: parseInviteLink(link).inviteId };
+}
+
+/** Start an engine with a keyring, on the given keys or loading them. */
+async function keyringEngine(d: Device, vaultId: string, extra: { keys?: VaultKeys; options?: SyncOptions } = {}) {
+  await d.engine?.stop();
+  if (!(await d.state.load(vaultId))) {
+    await d.state.save({ vaultId, serverUrl: d.account.api.baseUrl, cursor: 0, files: {}, pending: [] });
+  }
+  d.engine = new SyncEngine({
+    vault: d.vault,
+    api: d.account.api,
+    account: d.account,
+    state: d.state,
+    deviceName: d.name,
+    options: extra.options ?? ALL_ON,
+    keyring: await Keyring.load(d.account.api, d.account),
+    ...(extra.keys ? { keys: extra.keys } : { vaultId }),
+    ...fast,
+  });
+  await d.engine.start();
+  return d.engine;
+}
+
+const changesBy = async (api: SyncApi, vaultId: string, userId: string) =>
+  (await api.changes(vaultId, 0)).changes.filter((c) => c.userId === userId);
+
+const vaultStatus = async (d: Device, vaultId: string) => (await d.account.api.vaults()).find((v) => v.id === vaultId)?.status;
+
+describe("SyncEngine with roles", () => {
+  it("pending member edits upload after activation", async () => {
+    const { owner, vaultId } = await sharedVault();
+    // Every owner device is offline while the member accepts.
+    await owner.engine!.stop();
+    const log: string[] = [];
+    const { member } = await invitee(owner, vaultId, "editor", logging(log));
+    const engine = await keyringEngine(member, vaultId);
+    expect(engine.status.role).toBe("pending");
+    expect(await member.adapter.read("hello.md")).toBe("hi from the owner\n");
+
+    await member.vault.create("from-member.md", "written while pending\n");
+    await member.vault.modify(member.vault.getFileByPath("hello.md")!, "hi from the owner\nand the member\n");
+    await engine.syncNow();
+    await engine.syncNow();
+    expect(engine.status.role).toBe("pending");
+    expect(engine.status.state).toBe("idle");
+    expect(writesIn(log)).toEqual([]);
+    expect(await changesBy(owner.account.api, vaultId, member.account.userId)).toEqual([]);
+    expect(await member.adapter.read("from-member.md")).toBe("written while pending\n");
+
+    // An owner device comes back and activates the member on its own.
+    await keyringEngine(owner, vaultId);
+    expect(await vaultStatus(member, vaultId)).toBe("active");
+    await engine.syncNow();
+    expect(engine.status.role).toBe("editor");
+    expect(engine.status.errors).toEqual([]);
+    expect((await changesBy(owner.account.api, vaultId, member.account.userId)).length).toBeGreaterThanOrEqual(2);
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read("from-member.md")).toBe("written while pending\n");
+    expect(await owner.adapter.read("hello.md")).toBe("hi from the owner\nand the member\n");
+  });
+
+  it("reader cannot upload and converges", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const log: string[] = [];
+    const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    expect(engine.status.role).toBe("reader");
+    expect(await reader.adapter.read("hello.md")).toBe("hi from the owner\n");
+
+    await reader.vault.modify(reader.vault.getFileByPath("hello.md")!, "the reader's own words\n");
+    await reader.vault.create("reader-only.md", "never leaves this device\n");
+    await engine.syncNow();
+    await owner.vault.modify(owner.vault.getFileByPath("hello.md")!, "the owner's second version\n");
+    await owner.engine!.syncNow();
+    await engine.syncNow();
+    await engine.syncNow();
+
+    expect(writesIn(log)).toEqual([]);
+    expect(await changesBy(owner.account.api, vaultId, reader.account.userId)).toEqual([]);
+    expect(await reader.adapter.read("hello.md")).toBe("the owner's second version\n");
+    expect(await reader.adapter.read("hello (local copy).md")).toBe("the reader's own words\n");
+    expect((await reader.state.load(vaultId))!.localOnly).toEqual(["hello (local copy).md"]);
+    expect(engine.conflicts.map((c) => c.copyPath)).toEqual(["hello (local copy).md"]);
+    expect(engine.status.state).toBe("idle");
+    await owner.engine!.syncNow();
+    const ownerFiles = Object.keys(await snapshot(owner.adapter));
+    expect(ownerFiles).not.toContain("hello (local copy).md");
+    expect(ownerFiles).not.toContain("reader-only.md");
+  });
+
+  it("a reader keeps its edit to a removed file and undoes its own moves", async () => {
+    const { owner, vaultId } = await sharedVault({ "b.md": "bee\n", "c.md": "sea\n" });
+    const log: string[] = [];
+    const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    await reader.vault.modify(reader.vault.getFileByPath("b.md")!, "bee, as the reader wrote it\n");
+    await reader.vault.rename(reader.vault.getFileByPath("c.md")!, "moved/c.md");
+    await engine.syncNow();
+    await owner.vault.delete(owner.vault.getFileByPath("b.md")!);
+    await owner.vault.modify(owner.vault.getFileByPath("c.md")!, "sea, second version\n");
+    await owner.engine!.syncNow();
+    await engine.syncNow();
+    expect(writesIn(log)).toEqual([]);
+    const files = await snapshot(reader.adapter);
+    expect(files["b (local copy).md"]).toBe("bee, as the reader wrote it\n");
+    expect(files["b.md"]).toBeUndefined();
+    expect(files["c.md"]).toBe("sea, second version\n");
+    expect(files["moved/c.md"]).toBeUndefined();
+    expect(await reader.adapter.read(".trash/c.md")).toBe("sea\n");
+    expect((await reader.state.load(vaultId))!.localOnly).toEqual(["b (local copy).md"]);
+  });
+
+  it("demoted with local edits keeps them local", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const log: string[] = [];
+    const { member } = await invitee(owner, vaultId, "editor", logging(log));
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(member, vaultId);
+    expect(engine.status.role).toBe("editor");
+    const editorKeys = await loadVaultKeys(member.account.api, member.account, vaultId, (await Keyring.load(member.account.api, member.account)).pinFor(vaultId));
+    await engine.stop();
+
+    // Edited offline, then demoted before the edit could upload.
+    await member.vault.modify(member.vault.getFileByPath("hello.md")!, "the editor's unsynced edit\n");
+    const { keys } = await ownerKeys(owner, vaultId);
+    await changeRole(owner.account.api, owner.account, keys, member.account.userId, "reader");
+    log.length = 0;
+    // The engine restarts on the keys it had, from before the demotion.
+    const again = await keyringEngine(member, vaultId, { keys: editorKeys });
+    await again.syncNow();
+    expect(again.status.role).toBe("reader");
+    expect(writesIn(log)).toEqual([]);
+    expect(await member.adapter.read("hello.md")).toBe("the editor's unsynced edit\n");
+
+    // The owner's next edit is written back; the edit stays as a local copy.
+    await owner.vault.modify(owner.vault.getFileByPath("hello.md")!, "the owner's version\n");
+    await owner.engine!.syncNow();
+    await again.syncNow();
+    expect(await member.adapter.read("hello.md")).toBe("the owner's version\n");
+    expect(await member.adapter.read("hello (local copy).md")).toBe("the editor's unsynced edit\n");
+    expect((await member.state.load(vaultId))!.localOnly).toEqual(["hello (local copy).md"]);
+    expect(writesIn(log)).toEqual([]);
+
+    // Promoted again: the local copy still never uploads.
+    await changeRole(owner.account.api, owner.account, (await ownerKeys(owner, vaultId)).keys, member.account.userId, "editor");
+    await member.vault.create("as-editor.md", "editor again\n");
+    await again.syncNow();
+    expect(again.status.role).toBe("editor");
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read("as-editor.md")).toBe("editor again\n");
+    expect(await owner.adapter.exists("hello (local copy).md")).toBe(false);
+    expect(await member.adapter.read("hello (local copy).md")).toBe("the editor's unsynced edit\n");
+  });
+
+  it("removed member cannot read new versions", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor");
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(member, vaultId);
+    await member.vault.create("mine.md", "the member's note\n");
+    await engine.syncNow();
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read("mine.md")).toBe("the member's note\n");
+
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    await removeMember(owner.account.api, owner.account, ring, keys, member.account.userId);
+    await owner.vault.create("after.md", "written after the removal\n");
+    await owner.engine!.syncNow();
+    const stateBefore = JSON.stringify(await member.state.load(vaultId));
+    const filesBefore = await snapshot(member.adapter);
+
+    await engine.syncNow();
+    expect(engine.status.state).toBe("removed");
+    expect(await snapshot(member.adapter)).toEqual(filesBefore);
+    expect(await member.adapter.exists("after.md")).toBe(false);
+    expect(JSON.stringify(await member.state.load(vaultId))).toBe(stateBefore);
+
+    // Stopped: later edits and syncs change nothing.
+    await member.vault.modify(member.vault.getFileByPath("mine.md")!, "edited after removal\n");
+    await new Promise((r) => setTimeout(r, 300));
+    await engine.syncNow();
+    expect(engine.status.state).toBe("removed");
+    expect(await member.adapter.read("mine.md")).toBe("edited after removal\n");
+    expect(await member.adapter.read("hello.md")).toBe("hi from the owner\n");
+    expect(JSON.stringify(await member.state.load(vaultId))).toBe(stateBefore);
+  });
+
+  it("re-enabling a category downloads its files", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "pic.png": "image bytes", "n.md": "note" });
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    // The image changes once more while it is off on the phone.
+    await a.vault.writeFromSync("pic.png", te.encode("newer image bytes").buffer);
+    await a.engine!.syncNow();
+    const noImages = { ...ALL_ON, categories: { ...ALL_ON.categories, images: false } };
+    await joinRemote(b, vaultId, noImages);
+    await b.engine!.syncNow();
+    expect(await b.adapter.exists("pic.png")).toBe(false);
+
+    const asked: string[] = [];
+    const versions = b.account.api.versions.bind(b.account.api);
+    b.account.api.versions = (v: string, fileId: string) => {
+      asked.push(fileId);
+      return versions(v, fileId);
+    };
+    const before = (await a.account.api.changes(vaultId, 0)).changes.length;
+    await b.engine!.setOptions(ALL_ON);
+    await b.engine!.syncNow();
+    expect(await b.adapter.read("pic.png")).toBe("newer image bytes");
+    expect(asked).toHaveLength(1);
+    expect((await a.account.api.changes(vaultId, 0)).changes.length).toBe(before);
+    expect(b.engine!.status.state).toBe("idle");
+  });
+
+  it("excluding a folder stops its uploads and keeps its files", async () => {
+    const { a, b, vaultId } = await pair({ "Work/a.md": "work note\n", "home.md": "home\n" });
+    await b.engine!.syncNow();
+    await b.engine!.setOptions({ ...ALL_ON, excludedFolders: ["Work"] });
+    const before = (await a.account.api.changes(vaultId, 0)).changes.length;
+
+    await b.vault.modify(b.vault.getFileByPath("Work/a.md")!, "work note, edited on the phone\n");
+    await b.vault.create("Work/new.md", "new work\n");
+    await b.engine!.syncNow();
+    expect((await a.account.api.changes(vaultId, 0)).changes.length).toBe(before);
+
+    // A remote edit inside the folder leaves the local file alone.
+    await a.vault.modify(a.vault.getFileByPath("Work/a.md")!, "work note, edited on the laptop\n");
+    await b.vault.modify(b.vault.getFileByPath("home.md")!, "home, edited on the phone\n");
+    await syncAll(a, b);
+    expect(await b.adapter.read("Work/a.md")).toBe("work note, edited on the phone\n");
+    expect(await b.adapter.read("Work/new.md")).toBe("new work\n");
+    expect(await a.adapter.read("Work/a.md")).toBe("work note, edited on the laptop\n");
+    expect(await a.adapter.exists("Work/new.md")).toBe(false);
+    expect(await a.adapter.read("home.md")).toBe("home, edited on the phone\n");
+    const after = (await a.account.api.changes(vaultId, 0)).changes;
+    expect(after.some((c) => c.deleted)).toBe(false);
+  });
+
+  it("an own vault without a keyring entry gets one before anything else", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "a.md": "x" });
+    engines.push(a);
+    const vaultId = await createRemote(a);
+    await a.engine!.stop();
+    expect((await Keyring.load(a.account.api, a.account)).pinFor(vaultId)).toBeUndefined();
+    const engine = await keyringEngine(a, vaultId);
+    expect(engine.status.role).toBe("owner");
+    expect((await Keyring.load(a.account.api, a.account)).pinFor(vaultId)).toEqual({
+      ownerId: a.account.userId,
+      ownerSignPublic: a.account.keys.signPublic,
+    });
+  });
+
+  it("after a transfer the new owner rotates, the pins advance and writes wait for the new key", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor");
+    await owner.engine!.syncNow();
+    const memberEngine = await keyringEngine(member, vaultId);
+    await memberEngine.stop();
+    const pinBefore = (await Keyring.load(member.account.api, member.account)).pinFor(vaultId);
+    expect(pinBefore?.ownerId).toBe(owner.account.userId);
+
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId);
+    // The old owner is an editor now and waits for the new owner's key.
+    await owner.vault.create("old-owner.md", "written while waiting\n");
+    await owner.engine!.syncNow();
+    expect(owner.engine!.status.role).toBe("editor");
+    expect(await changesBy(owner.account.api, vaultId, owner.account.userId).then((c) => c.length)).toBe(1);
+    expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)?.ownerId).toBe(owner.account.userId);
+
+    // The new owner's device makes the new epoch on its next sync.
+    const newOwner = await keyringEngine(member, vaultId);
+    expect(newOwner.status.role).toBe("owner");
+    expect(newOwner.status.errors).toEqual([]);
+    const epochs = (await member.account.api.keys(vaultId)).epochs;
+    expect(epochs.map((e) => e.epoch)).toEqual([1, 2]);
+    expect((await Keyring.load(member.account.api, member.account)).pinFor(vaultId)).toEqual({
+      ownerId: member.account.userId,
+      ownerSignPublic: member.account.keys.signPublic,
+    });
+
+    // The old owner's device now writes with it, and its pin follows.
+    await owner.engine!.syncNow();
+    const mine = await changesBy(owner.account.api, vaultId, owner.account.userId);
+    expect(mine).toHaveLength(2);
+    expect(mine[1]!.epoch).toBe(2);
+    expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)).toEqual({
+      ownerId: member.account.userId,
+      ownerSignPublic: member.account.keys.signPublic,
+    });
+    await newOwner.syncNow();
+    expect(await member.adapter.read("old-owner.md")).toBe("written while waiting\n");
+  });
+
+  it("refuses a chain or epoch set older than one seen before", async () => {
+    let replay: KeysResponse | null = null;
+    const f: typeof fetch = async (input, init) => {
+      if (replay && (init?.method ?? "GET") === "GET" && /\/vaults\/[^/]+\/keys$/.test(new URL(String(input)).pathname)) return json(replay);
+      return fetch(input, init);
+    };
+    const { owner, vaultId } = await sharedVault({ "a.md": "x" }, f);
+    const older = await owner.account.api.keys(vaultId);
+    const reader = await newAccountUser(server, "reader");
+    const keys = await loadVaultKeys(owner.account.api, owner.account, vaultId);
+    await addMember(owner.account, vaultId, keys.epochs, reader, "reader");
+    await owner.engine!.syncNow();
+    expect(owner.engine!.status.state).toBe("idle");
+    expect((await owner.state.load(vaultId)) as VaultSyncState).toMatchObject({ chainHead: { membershipVersion: 2, epoch: 1 } });
+
+    const message = "The server sent an older version of this vault's members";
+    const count = async () => (await owner.account.api.changes(vaultId, 0)).changes.length;
+    const before = await count();
+    replay = older;
+    await owner.vault.create("held.md", "not with an old chain\n");
+    await owner.engine!.syncNow();
+    expect(owner.engine!.status.state).toBe("error");
+    expect(owner.engine!.status.errors.map((e) => e.message)).toContain(message);
+    expect(await count()).toBe(before);
+
+    // Also after a restart: the highest version seen is kept in the state.
+    const restarted = await keyringEngine(owner, vaultId);
+    expect(restarted.status.errors.map((e) => e.message)).toContain(message);
+    expect(await count()).toBe(before);
+    replay = null;
+    await restarted.syncNow();
+    expect(restarted.status.state).toBe("idle");
+    expect(await count()).toBe(before + 1);
+
+    // An epoch held back is refused the same way.
+    await rotate(owner.account, vaultId, 2, 2, [memberOf(owner.account), memberOf(reader)]);
+    await restarted.syncNow();
+    expect((await owner.state.load(vaultId))!.chainHead).toEqual({ membershipVersion: 2, epoch: 2 });
+    const full = await owner.account.api.keys(vaultId);
+    replay = { ...full, epochs: full.epochs.filter((e) => e.epoch === 1), envelopes: full.envelopes.filter((e) => e.epoch === 1) };
+    await owner.vault.create("held too.md", "not with an old epoch\n");
+    await restarted.syncNow();
+    expect(restarted.status.errors.map((e) => e.message)).toContain(message);
+    expect(await count()).toBe(before + 1);
+  });
+
+  it("an owner device surfaces activation warnings", async () => {
+    const { owner, vaultId } = await sharedVault();
+    await owner.engine!.stop();
+    const { inviteId, member } = await invitee(owner, vaultId, "editor");
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    ring.invites.set(inviteId, { ...ring.invites.get(inviteId)!, expiresAt: Date.now() - 1000 });
+    await ring.save();
+
+    const seen: Activity[] = [];
+    const engine = new SyncEngine({
+      vault: owner.vault, api: owner.account.api, account: owner.account, state: owner.state, deviceName: owner.name,
+      options: ALL_ON, vaultId, keyring: await Keyring.load(owner.account.api, owner.account), ...fast,
+    });
+    owner.engine = engine;
+    engine.on("activity", (a) => seen.push(a as Activity));
+    await engine.start();
+    const warning = engine.status.errors.find((e) => e.path === "");
+    expect(warning?.message).toMatch(/expired/);
+    expect(seen.some((a) => a.kind === "warning" && /expired/.test(a.message ?? ""))).toBe(true);
+    expect(await vaultStatus(member, vaultId)).toBeUndefined();
+    // Shown once: the next pass has nothing to say.
+    await engine.syncNow();
+    expect(engine.status.errors).toEqual([]);
+  });
+
+  it("rejects a change that claims to predate its key epoch", async () => {
+    const { a, b, vaultId } = await pair({ "a.md": "real" });
+    await b.engine!.syncNow();
+    const reader = await newAccountUser(server, "reader");
+    const keys = await loadVaultKeys(a.account.api, a.account, vaultId);
+    await addMember(a.account, vaultId, keys.epochs, reader, "reader");
+    const key2 = await rotate(a.account, vaultId, 2, 2, [memberOf(a.account), memberOf(reader)]);
+    // Signed by the owner, under epoch 2 (made at version 2), naming version 1.
+    const fileId = randomId();
+    const meta = encrypt(key2, te.encode(canonicalJson({ path: "predates", kind: "folder", size: 0, mtime: 1, sha256: null, blobId: null })), `${vaultId}|${fileId}|1`);
+    const record = { vaultId, fileId, version: 1, baseVersion: 0, epoch: 2, deleted: false, metaHash: b64u(sha256(meta)), contentHash: null, userId: a.account.userId, membershipVersion: 1 };
+    const [res] = await a.account.api.commit(vaultId, [
+      { fileId, baseVersion: 0, epoch: 2, deleted: false, meta: b64u(meta), contentBlobId: null, membershipVersion: 1, signature: b64u(sign(CHANGE_DOMAIN, record, a.account.keys.signPrivate)) },
+    ]);
+    expect(res!.ok).toBe(true);
+    await b.engine!.syncNow();
+    expect(await b.adapter.exists("predates")).toBe(false);
+    expect(b.engine!.rejected.map((r) => r.fileId)).toEqual([fileId]);
+    expect(b.engine!.rejected[0]!.reason).toMatch(/epoch/);
+  });
+
+  it("only a 404 on keys or changes means removed", async () => {
+    const user = await newUser(server);
+    let blobs404 = false;
+    let changes404 = false;
+    const f: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (blobs404 && (init?.method ?? "GET") === "GET" && /\/blobs\//.test(path)) return new Response('{"error":"not_found"}', { status: 404 });
+      if (changes404 && /\/changes$/.test(path)) return new Response('{"error":"not_found"}', { status: 404 });
+      return fetch(input, init);
+    };
+    const a = await device(server, user, "Laptop", { "a.md": "x" });
+    const b = await device(server, user, "Phone", {}, f);
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    blobs404 = true;
+    await joinRemote(b, vaultId);
+    await b.engine!.syncNow();
+    expect(b.engine!.status.state).toBe("error");
+    blobs404 = false;
+    await b.engine!.syncNow();
+    expect(b.engine!.status.state).toBe("idle");
+    expect(await b.adapter.read("a.md")).toBe("x");
+
+    changes404 = true;
+    await b.engine!.syncNow();
+    expect(b.engine!.status.state).toBe("removed");
+    expect(await b.adapter.read("a.md")).toBe("x");
+  });
+
+  it("connect helpers pass the keyring to the engine", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    const phone = await device(server, user, "Owner phone");
+    engines.push(phone);
+    phone.engine = await connectExistingVault({
+      vault: phone.vault, api: phone.account.api, account: phone.account, state: phone.state, deviceName: phone.name,
+      options: ALL_ON, vaultId, keyring: await Keyring.load(phone.account.api, phone.account), ...fast,
+    });
+    expect(phone.engine.status.role).toBe("owner");
+    await owner.engine!.stop();
+    // The phone, as an owner device, activates a member who accepts.
+    const { member } = await invitee(owner, vaultId, "reader");
+    await phone.engine.syncNow();
+    expect(await vaultStatus(member, vaultId)).toBe("active");
   });
 });
