@@ -8,6 +8,7 @@ import {
   canonicalJson,
   decrypt,
   encrypt,
+  equalBytes as eq,
   fromB64u,
   openSealed,
   randomBytes,
@@ -130,8 +131,6 @@ export async function createRemoteVault(
     },
   };
 }
-
-const eq = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** The owner this device trusts for a vault it does not own: from the invite
  * payload or the keyring's `vaults` entry. */

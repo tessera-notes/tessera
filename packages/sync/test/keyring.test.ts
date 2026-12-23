@@ -2,7 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, canonicalJson, decrypt, DecryptError, encrypt, fromB64u, randomBytes, sha256 } from "../src/crypto";
-import { KeyChangedError, Keyring, safetyCode } from "../src/keyring";
+import {
+  KeyChangedError,
+  Keyring,
+  KeyringRollbackError,
+  MemoryKeyringVersionStore,
+  safetyCode,
+} from "../src/keyring";
 import type { KeyringBlob } from "../src/protocol";
 import { startServer, type TestServer } from "./helpers/server";
 import { newUser } from "./helpers/sharing";
@@ -10,6 +16,7 @@ import { newUser } from "./helpers/sharing";
 let server: TestServer;
 const te = new TextEncoder();
 const td = new TextDecoder();
+const clean = { conflicts: [], vaultConflicts: [] };
 
 beforeAll(async () => {
   server = await startServer();
@@ -31,6 +38,8 @@ async function twoDevices(): Promise<[SyncAccount, SyncAccount]> {
   const a = await newUser(server, "keyring");
   return [a, await session(a)];
 }
+
+const owner = (ownerId: string) => ({ ownerId, ownerSignPublic: randomBytes(32) });
 
 const someKeys = () => ({ boxPublic: randomBytes(32), signPublic: randomBytes(32) });
 const invite = (vaultId: string) => ({ secret: randomBytes(32), vaultId, role: "editor" as const, expiresAt: 1767004800000 });
@@ -61,7 +70,7 @@ describe("keyring", () => {
     ring.vaults.set("vault1", owner);
     const inv = invite("vault1");
     ring.invites.set("inv1", inv);
-    expect(await ring.save()).toEqual({ conflicts: [] });
+    expect(await ring.save()).toEqual(clean);
 
     const other = await Keyring.load(b.api, b);
     expect(other.pins.get("friend")).toEqual({ ...friend, via: "invite", at: ring.pins.get("friend")!.at });
@@ -113,7 +122,7 @@ describe("keyring", () => {
     second.vaults.set("v2", { ownerId: "two", ownerSignPublic: randomBytes(32) });
     second.invites.set("i2", invite("v2"));
     await first.save();
-    expect(await second.save()).toEqual({ conflicts: [] });
+    expect(await second.save()).toEqual(clean);
 
     const merged = await Keyring.load(a.api, a);
     expect([...merged.pins.keys()].sort()).toEqual(["one", "two"]);
@@ -131,21 +140,171 @@ describe("keyring", () => {
     first.pin("friend", remote, "invite");
     second.pin("friend", someKeys(), "invite");
     await first.save();
-    expect(await second.save()).toEqual({ conflicts: ["friend"] });
+    expect(await second.save()).toEqual({ conflicts: ["friend"], vaultConflicts: [] });
     expect(second.pins.get("friend")!.boxPublic).toEqual(remote.boxPublic);
     expect((await Keyring.load(a.api, a)).pins.get("friend")!.signPublic).toEqual(remote.signPublic);
   });
 
-  it("lets the local vault entry win", async () => {
+  it("a stale device with an unchanged entry does not overwrite a newer owner pin", async () => {
     const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.vaults.set("v", owner("old"));
+    await setup.save();
+
+    const first = await Keyring.load(a.api, a);
+    const stale = await Keyring.load(b.api, b);
+    const next = owner("new");
+    first.vaults.set("v", next);
+    await first.save();
+    stale.pin("unrelated", someKeys(), "invite");
+    expect(await stale.save()).toEqual(clean);
+    expect(stale.pinFor("v")).toEqual(next);
+    expect((await Keyring.load(a.api, a)).pinFor("v")).toEqual(next);
+  });
+
+  it("a replaced pin survives an unrelated concurrent save", async () => {
+    const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.pin("friend", someKeys(), "invite");
+    await setup.save();
+
+    const replacing = await Keyring.load(a.api, a);
+    const other = await Keyring.load(b.api, b);
+    const next = someKeys();
+    replacing.replacePin("friend", next, "safety-code");
+    other.pin("unrelated", someKeys(), "invite");
+    await other.save();
+    expect(await replacing.save()).toEqual(clean);
+    expect((await Keyring.load(a.api, a)).pins.get("friend")).toMatchObject(next);
+
+    // The device still holding the old pin neither restores nor reports it.
+    other.pin("more", someKeys(), "invite");
+    expect(await other.save()).toEqual(clean);
+    expect(other.pins.get("friend")).toMatchObject(next);
+  });
+
+  it("only real disagreements are reported", async () => {
+    const [a, b] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    setup.pin("agreed", someKeys(), "invite");
+    setup.pin("disputed", someKeys(), "invite");
+    setup.vaults.set("agreed", owner("old"));
+    setup.vaults.set("disputed", owner("old"));
+    await setup.save();
+
     const first = await Keyring.load(a.api, a);
     const second = await Keyring.load(b.api, b);
-    first.vaults.set("v", { ownerId: "old", ownerSignPublic: randomBytes(32) });
-    const mine = { ownerId: "new", ownerSignPublic: randomBytes(32) };
-    second.vaults.set("v", mine);
+    const keys = someKeys();
+    const theirs = someKeys();
+    const sameOwner = owner("new");
+    const mine = owner("mine");
+    first.replacePin("agreed", keys, "safety-code");
+    first.replacePin("disputed", theirs, "safety-code");
+    first.pin("both-new", keys, "invite");
+    first.vaults.set("agreed", sameOwner);
+    first.vaults.set("disputed", owner("theirs"));
+    second.replacePin("agreed", keys, "chain");
+    second.replacePin("disputed", someKeys(), "safety-code");
+    second.pin("both-new", keys, "chain");
+    second.vaults.set("agreed", { ...sameOwner });
+    second.vaults.set("disputed", mine);
     await first.save();
-    await second.save();
-    expect((await Keyring.load(a.api, a)).pinFor("v")).toEqual(mine);
+    expect(await second.save()).toEqual({ conflicts: ["disputed"], vaultConflicts: ["disputed"] });
+
+    const stored = await Keyring.load(a.api, a);
+    expect(stored.pins.get("disputed")).toMatchObject(theirs);
+    expect(stored.pins.get("agreed")).toMatchObject(keys);
+    expect(stored.pinFor("disputed")).toEqual(mine);
+    expect(stored.pinFor("agreed")).toEqual(sameOwner);
+    // Reported once.
+    expect(await second.save()).toEqual(clean);
+  });
+
+  it("still reports a conflict after a save that failed", async () => {
+    const [a] = await twoDevices();
+    let offline = true;
+    let puts = 0;
+    const f: typeof fetch = async (input, init) => {
+      // The first write goes through to be refused as stale; the next fails.
+      if (init?.method === "PUT" && ++puts > 1 && offline) throw new TypeError("offline");
+      return fetch(input, init);
+    };
+    const b = await session(a, f);
+    const second = await Keyring.load(b.api, b);
+    const first = await Keyring.load(a.api, a);
+    first.pin("friend", someKeys(), "invite");
+    second.pin("friend", someKeys(), "invite");
+    await first.save();
+    await expect(second.save()).rejects.toThrow(SyncApiError);
+    offline = false;
+    expect(await second.save()).toEqual({ conflicts: ["friend"], vaultConflicts: [] });
+  });
+
+  it("runs overlapping saves one after the other", async () => {
+    const [a] = await twoDevices();
+    let puts = 0;
+    const f: typeof fetch = async (input, init) => {
+      if (init?.method === "PUT") puts++;
+      return fetch(input, init);
+    };
+    const b = await session(a, f);
+    const ring = await Keyring.load(b.api, b);
+    ring.pin("one", someKeys(), "invite");
+    const one = ring.save();
+    ring.pin("two", someKeys(), "invite");
+    const two = ring.save();
+    expect(await Promise.all([one, two])).toEqual([clean, clean]);
+    expect(puts).toBe(2);
+    expect((await Keyring.load(a.api, a)).pins.size).toBe(2);
+  });
+
+  it("an older keyring version is refused", async () => {
+    const [a] = await twoDevices();
+    const seen = new MemoryKeyringVersionStore();
+    const ring = await Keyring.load(a.api, a, seen);
+    await ring.save();
+    expect(await seen.get()).toBe(1);
+    const old = await a.api.getKeyring();
+    await ring.save();
+    expect(await seen.get()).toBe(2);
+
+    const rolledBack = hostile(a, (k) => Object.assign(k, old));
+    await expect(Keyring.load(rolledBack.api, rolledBack, seen)).rejects.toThrow(KeyringRollbackError);
+    expect(await seen.get()).toBe(2);
+    // A load records what it saw, for a device that only reads.
+    const reader = new MemoryKeyringVersionStore();
+    await Keyring.load(a.api, a, reader);
+    expect(await reader.get()).toBe(2);
+  });
+
+  it("refuses an older version when reloading after a stale write", async () => {
+    const [a] = await twoDevices();
+    const setup = await Keyring.load(a.api, a);
+    await setup.save();
+    const old = await a.api.getKeyring();
+    await setup.save();
+
+    let hostileNow = false;
+    const f: typeof fetch = async (input, init) => {
+      if (!hostileNow) return fetch(input, init);
+      return init?.method === "PUT"
+        ? new Response(JSON.stringify({ error: "stale" }), { status: 409 })
+        : new Response(JSON.stringify(old), { status: 200 });
+    };
+    const b = await session(a, f);
+    const withStore = await Keyring.load(b.api, b, new MemoryKeyringVersionStore());
+    const without = await Keyring.load(b.api, b);
+    hostileNow = true;
+    await expect(withStore.save()).rejects.toThrow(KeyringRollbackError);
+    await expect(without.save()).rejects.toThrow(KeyringRollbackError);
+  });
+
+  it("version 0 after a non-empty keyring is refused", async () => {
+    const [a] = await twoDevices();
+    const seen = new MemoryKeyringVersionStore();
+    await (await Keyring.load(a.api, a, seen)).save();
+    const emptied = hostile(a, (k) => Object.assign(k, { version: 0, data: null }));
+    await expect(Keyring.load(emptied.api, emptied, seen)).rejects.toThrow(KeyringRollbackError);
   });
 
   it("keeps removed invites removed, whichever device removed them", async () => {

@@ -5,7 +5,17 @@
 import sodium from "libsodium-wrappers-sumo";
 import type { SyncAccount } from "./account";
 import { SyncApiError, type SyncApi } from "./api";
-import { b64u, canonicalJson, decrypt, DecryptError, encrypt, fromB64u, sha256, sodiumReady } from "./crypto";
+import {
+  b64u,
+  canonicalJson,
+  decrypt,
+  DecryptError,
+  encrypt,
+  equalBytes,
+  fromB64u,
+  sha256,
+  sodiumReady,
+} from "./crypto";
 import type { Role } from "./records";
 import type { OwnerPin } from "./vault-keys";
 
@@ -37,11 +47,39 @@ export class KeyChangedError extends Error {
   }
 }
 
+/** The server answered with an older keyring than this device has seen. */
+export class KeyringRollbackError extends Error {
+  constructor(
+    readonly version: number,
+    readonly seen: number,
+  ) {
+    super(`The server returned keyring version ${version}, older than version ${seen} seen before`);
+    this.name = "KeyringRollbackError";
+  }
+}
+
+/** Device-local memory of the newest keyring version seen. */
+export interface KeyringVersionStore {
+  /** 0 when none has been seen. */
+  get(): Promise<number>;
+  set(version: number): Promise<void>;
+}
+
+export class MemoryKeyringVersionStore implements KeyringVersionStore {
+  private version = 0;
+  async get() {
+    return this.version;
+  }
+  async set(version: number) {
+    this.version = Math.max(this.version, version);
+  }
+}
+
 const SAVE_ATTEMPTS = 5;
 const te = new TextEncoder();
 
-const eq = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
-const sameKeys = (a: PublicKeys, b: PublicKeys) => eq(a.boxPublic, b.boxPublic) && eq(a.signPublic, b.signPublic);
+const sameKeys = (a: PublicKeys, b: PublicKeys) =>
+  equalBytes(a.boxPublic, b.boxPublic) && equalBytes(a.signPublic, b.signPublic);
 
 interface Contents {
   pins: Map<string, Pin>;
@@ -63,19 +101,37 @@ function fromRecord<A, B>(record: Record<string, A>, f: (a: A) => B): Map<string
   return new Map(Object.entries(record).map(([k, v]) => [k, f(v)]));
 }
 
-function encode(c: Contents): string {
-  const encoded: Encoded = {
+function encode(c: Contents): Encoded {
+  return {
     pins: mapValues(c.pins, (p) => ({ at: p.at, boxPublic: b64u(p.boxPublic), signPublic: b64u(p.signPublic), via: p.via })),
     vaults: mapValues(c.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
     invites: mapValues(c.invites, (i) => ({ expiresAt: i.expiresAt, role: i.role, secret: b64u(i.secret), vaultId: i.vaultId })),
   };
-  return canonicalJson(encoded);
 }
 
-/** Fetch and decrypt the stored keyring; version 0 is an empty one. */
-async function read(api: SyncApi, account: SyncAccount, key: Uint8Array): Promise<Contents & { version: number }> {
+function decode(e: Encoded): Contents {
+  return {
+    pins: fromRecord(e.pins, (p) => ({ ...p, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
+    vaults: fromRecord(e.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
+    invites: fromRecord(e.invites, (i) => ({ ...i, secret: fromB64u(i.secret) })),
+  };
+}
+
+/** Fetch and decrypt the stored keyring; version 0 is an empty one. A version
+ * below `floor` or the newest one in `seen` is refused. A device with no
+ * history (a new one, or without a store) cannot detect such a rollback. */
+async function read(
+  api: SyncApi,
+  account: SyncAccount,
+  key: Uint8Array,
+  seen: KeyringVersionStore | undefined,
+  floor = 0,
+): Promise<{ version: number; stored: Encoded }> {
+  // Asked before fetching: a save running meanwhile must not look like a rollback.
+  const newest = Math.max(floor, (await seen?.get()) ?? 0);
   const { version, data } = await api.getKeyring();
-  if (version === 0) return { version, pins: new Map(), vaults: new Map(), invites: new Map() };
+  if (version < newest) throw new KeyringRollbackError(version, newest);
+  if (version === 0) return { version, stored: { pins: {}, vaults: {}, invites: {} } };
   let sealed: Uint8Array;
   try {
     if (data === null) throw new Error("no data");
@@ -85,36 +141,69 @@ async function read(api: SyncApi, account: SyncAccount, key: Uint8Array): Promis
   }
   // Only this account can make data that decrypts, so its shape is trusted.
   const plain = decrypt(key, sealed, `keyring|${account.userId}|${version}`);
-  const c = JSON.parse(new TextDecoder().decode(plain)) as Encoded;
-  return {
-    version,
-    pins: fromRecord(c.pins, (p) => ({ ...p, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
-    vaults: fromRecord(c.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
-    invites: fromRecord(c.invites, (i) => ({ ...i, secret: fromB64u(i.secret) })),
-  };
+  const stored = JSON.parse(new TextDecoder().decode(plain)) as Encoded;
+  await seen?.set(version);
+  return { version, stored };
+}
+
+const sameEntry = (a: unknown, b: unknown) =>
+  a === undefined || b === undefined ? a === b : canonicalJson(a) === canonicalJson(b);
+
+/** Three-way merge of the remote entries into `mine`, against `base`, what
+ * the server held when this device last read or wrote it. A side that did not
+ * change an entry never overrides the other. */
+function mergeMap<T, E>(
+  mine: Map<string, T>,
+  local: Record<string, E>,
+  base: Record<string, E>,
+  remote: Record<string, E>,
+  decoded: Map<string, T>,
+  opts: { agree: (a: E, b: E) => boolean; keep: "mine" | "theirs"; conflicts: Set<string> },
+): void {
+  for (const id of new Set([...Object.keys(local), ...Object.keys(remote)])) {
+    const l = Object.hasOwn(local, id) ? local[id] : undefined;
+    const b = Object.hasOwn(base, id) ? base[id] : undefined;
+    const r = Object.hasOwn(remote, id) ? remote[id] : undefined;
+    if (sameEntry(l, r) || sameEntry(r, b)) continue;
+    if (!sameEntry(l, b) && !(l !== undefined && r !== undefined && opts.agree(l, r))) {
+      opts.conflicts.add(id);
+      if (opts.keep === "mine") continue;
+    }
+    const theirs = decoded.get(id);
+    if (theirs === undefined) mine.delete(id);
+    else mine.set(id, theirs);
+  }
 }
 
 export class Keyring {
   /** Invites removed here since load; a merge never adds them back. */
   private readonly removedInvites = new Set<string>();
+  /** Disagreements found by merges and not yet returned by `save`. */
+  private readonly conflicts = new Set<string>();
+  private readonly vaultConflicts = new Set<string>();
+  private saving: Promise<unknown> = Promise.resolve();
 
   private constructor(
     private readonly api: SyncApi,
     private readonly account: SyncAccount,
     private readonly key: Uint8Array,
+    private readonly seen: KeyringVersionStore | undefined,
     private version: number,
+    /** What the server held at `version`: the base of the next merge. */
+    private base: Encoded,
     readonly pins: Map<string, Pin>,
     readonly vaults: Map<string, OwnerPin>,
     readonly invites: Map<string, InviteSecret>,
-    /** The invite ids last seen on the server. */
-    private storedInvites: Set<string>,
   ) {}
 
-  static async load(api: SyncApi, account: SyncAccount): Promise<Keyring> {
+  /** `seen` remembers the newest version on this device, so that the server
+   * cannot later hand out an older keyring (`KeyringRollbackError`). */
+  static async load(api: SyncApi, account: SyncAccount, seen?: KeyringVersionStore): Promise<Keyring> {
     await sodiumReady();
     const key = sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), account.keys.boxPrivate);
-    const c = await read(api, account, key);
-    return new Keyring(api, account, key, c.version, c.pins, c.vaults, c.invites, new Set(c.invites.keys()));
+    const { version, stored } = await read(api, account, key, seen);
+    const c = decode(stored);
+    return new Keyring(api, account, key, seen, version, stored, c.pins, c.vaults, c.invites);
   }
 
   /** Pin a user's keys on first sight. "changed" keeps the stored pin: the
@@ -137,46 +226,67 @@ export class Keyring {
   }
 
   /** Write the keyring, merging with what other devices wrote meanwhile.
-   * `conflicts` lists users another device pinned with different keys; the
-   * stored pin was kept, so the caller must tell the user. */
-  async save(): Promise<{ conflicts: string[] }> {
-    const conflicts = new Set<string>();
+   * The caller must tell the user about disagreements: `conflicts` lists users
+   * pinned with other keys elsewhere (the stored pin was kept),
+   * `vaultConflicts` vaults given another owner elsewhere (this device's
+   * entry was kept). */
+  save(): Promise<{ conflicts: string[]; vaultConflicts: string[] }> {
+    const result = this.saving.then(
+      () => this.write(),
+      () => this.write(),
+    );
+    this.saving = result;
+    return result;
+  }
+
+  private async write(): Promise<{ conflicts: string[]; vaultConflicts: string[] }> {
     for (let attempt = 1; ; attempt++) {
-      for (const id of this.storedInvites) if (!this.invites.has(id)) this.removedInvites.add(id);
+      this.noteRemovedInvites();
       const next = this.version + 1;
-      const written = new Set(this.invites.keys());
-      const data = b64u(encrypt(this.key, te.encode(encode(this)), `keyring|${this.account.userId}|${next}`));
+      const written = encode(this);
+      const data = b64u(encrypt(this.key, te.encode(canonicalJson(written)), `keyring|${this.account.userId}|${next}`));
       try {
         await this.api.putKeyring(this.version, data);
-        this.version = next;
-        this.storedInvites = written;
-        return { conflicts: [...conflicts] };
       } catch (e) {
         if (!(e instanceof SyncApiError && e.code === "stale") || attempt === SAVE_ATTEMPTS) throw e;
+        this.merge(await read(this.api, this.account, this.key, this.seen, this.version));
+        continue;
       }
-      this.merge(await read(this.api, this.account, this.key), conflicts);
+      this.version = next;
+      this.base = written;
+      await this.seen?.set(next);
+      const result = { conflicts: [...this.conflicts], vaultConflicts: [...this.vaultConflicts] };
+      this.conflicts.clear();
+      this.vaultConflicts.clear();
+      return result;
     }
   }
 
-  private merge(remote: Contents & { version: number }, conflicts: Set<string>): void {
-    for (const [userId, theirs] of remote.pins) {
-      const mine = this.pins.get(userId);
-      if (mine && !sameKeys(mine, theirs)) conflicts.add(userId);
-      this.pins.set(userId, theirs);
-    }
-    for (const [vaultId, owner] of remote.vaults) {
-      if (!this.vaults.has(vaultId)) this.vaults.set(vaultId, owner);
-    }
+  private noteRemovedInvites(): void {
+    for (const id of Object.keys(this.base.invites)) if (!this.invites.has(id)) this.removedInvites.add(id);
+  }
+
+  private merge({ version, stored }: { version: number; stored: Encoded }): void {
+    const local = encode(this);
+    const remote = decode(stored);
+    mergeMap(this.pins, local.pins, this.base.pins, stored.pins, remote.pins, {
+      agree: (a, b) => a.boxPublic === b.boxPublic && a.signPublic === b.signPublic,
+      keep: "theirs",
+      conflicts: this.conflicts,
+    });
+    mergeMap(this.vaults, local.vaults, this.base.vaults, stored.vaults, remote.vaults, {
+      agree: sameEntry,
+      keep: "mine",
+      conflicts: this.vaultConflicts,
+    });
     // Removals win for invites, whichever side made them.
-    for (const id of this.storedInvites) {
-      if (!this.invites.has(id)) this.removedInvites.add(id);
-      else if (!remote.invites.has(id)) this.invites.delete(id);
-    }
+    this.noteRemovedInvites();
+    for (const id of Object.keys(this.base.invites)) if (!remote.invites.has(id)) this.invites.delete(id);
     for (const [id, invite] of remote.invites) {
       if (!this.removedInvites.has(id) && !this.invites.has(id)) this.invites.set(id, invite);
     }
-    this.storedInvites = new Set(remote.invites.keys());
-    this.version = remote.version;
+    this.base = stored;
+    this.version = version;
   }
 }
 

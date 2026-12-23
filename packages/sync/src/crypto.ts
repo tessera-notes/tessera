@@ -59,6 +59,10 @@ export function randomId(): string {
   return b64u(randomBytes(16));
 }
 
+export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
 export function sha256(bytes: Uint8Array): Uint8Array {
   return sodium.crypto_hash_sha256(bytes);
 }
