@@ -380,7 +380,8 @@ const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.
  * `revoking` is never activated or pruned: its invite is deleted on the
  * server again and the entry left for `revokeInvite`. Runs only on an
  * owner device whose keys are fit for writing; the caller passes a freshly
- * loaded keyring. */
+ * loaded keyring. Each entry is read from the keyring when its turn comes,
+ * so a mark or removal merged in by an earlier save of the pass counts. */
 export async function activatePending(
   api: SyncApi,
   account: SyncAccount,
@@ -488,7 +489,15 @@ export async function activatePending(
   const otherKeys = (who: string) =>
     `${who} is already in the vault with other keys than the ones that accepted your invite, so the invite was withdrawn.`;
 
-  for (const [id, stored] of entries()) {
+  for (const [id] of entries()) {
+    // Read afresh: a save earlier in this pass merged in what other devices
+    // wrote, which may mark this entry or drop it (revoked, withdrawn or
+    // finished there). A dropped entry is deleted on the server again.
+    const stored = keyring.invites.get(id);
+    if (!stored) {
+      await deleteInvite(id);
+      continue;
+    }
     // Being revoked: never activated or pruned. Delete it on the server again
     // (a server that kept it gains nothing); `revokeInvite` drops the entry.
     if (stored.revoking) {

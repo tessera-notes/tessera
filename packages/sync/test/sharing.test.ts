@@ -1381,6 +1381,51 @@ describe("roles, removal and transfer", () => {
     expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBe(true);
   });
 
+  for (const mode of ["marked", "revoked"] as const) {
+    it(`an invite ${mode} by another device during an earlier invite's save is not activated`, async () => {
+      const o = await ownerVault();
+      const owner = o.owner.account;
+      const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+      const people: Device[] = [];
+      const ids: string[] = [];
+      for (const name of ["First", "Eve"]) {
+        const link = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+        ids.push(parseInviteLink(link).inviteId);
+        const d = await memberDevice(name);
+        await acceptInvite(d.account.api, d.account, await Keyring.load(d.account.api, d.account), link);
+        people.push(d);
+      }
+      // The pass takes the invites in id order: Eve's must come second.
+      const second = ids[0]! < ids[1]! ? 1 : 0;
+      const eveId = ids[second]!;
+      const eve = people[second]!;
+      const first = people[1 - second]!;
+      let raced = false;
+      const racing = hooked(owner.api, async (method, path) => {
+        if (raced || method !== "PUT" || !path.endsWith("/keyring")) return;
+        raced = true;
+        const phone = await Keyring.load(owner.api, owner);
+        if (mode === "marked") {
+          phone.invites.set(eveId, { ...phone.invites.get(eveId)!, revoking: true });
+          await phone.save();
+        } else {
+          await revokeInvite(owner.api, owner, phone, await memberKeys(o.owner, phone, o.vaultId), eveId);
+        }
+      });
+      const ring = await Keyring.load(racing, owner);
+      const result = await activatePending(racing, owner, ring, await memberKeys(o.owner, ring, o.vaultId));
+      expect(raced).toBe(true);
+      expect(result.activated).toBe(1);
+      const chain = (await owner.api.keys(o.vaultId)).membership.map((m) => m.record.userId);
+      expect(chain).toContain(first.account.userId);
+      expect(chain).not.toContain(eve.account.userId);
+      expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId && v.status === "active")).toBe(false);
+      const stored = (await Keyring.load(owner.api, owner)).invites.get(eveId);
+      if (mode === "marked") expect(stored?.revoking).toBe(true);
+      else expect(stored).toBeUndefined();
+    });
+  }
+
   it("revoking with stale keys never rotates below them", async () => {
     const t = await team();
     const owner = t.owner.account;
