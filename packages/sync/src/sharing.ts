@@ -622,26 +622,41 @@ async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<st
   for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
 }
 
-/** Create the next epoch with a fresh key, signed by this account as owner
- * at the verified head (naming its record) and sealed to every member of the
- * verified chain there, each cross-checked against the keyring's pins. A
- * member whose pinned keys differ throws `KeyChangedError` and nothing is
- * posted. Pending invitees get nothing: activation grants them every epoch.
- * On a stale epoch number the keys are reloaded and it is tried once more.
- * Returns the reloaded keys, fit for writing. Allowed while `needsRotation`,
- * which it clears. */
+/** How many epochs one `rotateEpoch` posts at most while the chain moves. */
+const ROTATION_ATTEMPTS = 3;
+
+/** Create the next epoch with a fresh key. The keys are always reloaded
+ * first (with the keyring's pin; the chain may not go back from `keys`), so
+ * a caller's stale keys never leave out a member added since. The epoch is
+ * signed by this account as owner at the fresh head (naming its record) and
+ * sealed to every member of the verified chain there, each cross-checked
+ * against the keyring's pins: a member whose pinned keys differ throws
+ * `KeyChangedError` before anything is posted. Pending invitees get nothing:
+ * activation grants them every epoch. After posting, the keys are reloaded
+ * again and every member of that chain, with the same keys, must be among the
+ * recipients and the new epoch the one to write with; otherwise (a stale
+ * epoch number, a member added or removed meanwhile) it rotates again from
+ * there, at most `ROTATION_ATTEMPTS` times in all. Returns the reloaded keys,
+ * fit for writing. Allowed while `needsRotation`, which it clears. */
 export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: Keyring, keys: VaultKeys): Promise<VaultKeys> {
   await sodiumReady();
   requireOwner(account, keys, false);
   const vaultId = keys.vaultId;
   const pin = keyring.pinFor(vaultId);
-  let current = keys;
-  let epoch: number;
-  for (let attempt = 1; ; attempt++) {
-    epoch = Math.max(0, ...current.epochSigners.keys()) + 1;
-    await checkPins(account, keyring, current.members);
+  const reload = async (floor: number) => {
+    const k = await loadVaultKeys(api, account, vaultId, pin);
+    requireOwner(account, k, false);
+    // A chain that went back could bring back a removed member.
+    if (k.membershipVersion < floor) throw new TrustError("The vault's membership went back to an older version");
+    return k;
+  };
+  let current = await reload(keys.membershipVersion);
+  for (let attempt = 1; attempt <= ROTATION_ATTEMPTS; attempt++) {
+    const epoch = Math.max(0, ...current.epochSigners.keys()) + 1;
+    const recipients = current.members;
+    await checkPins(account, keyring, recipients);
     const key = randomBytes(32);
-    const sealed = [...current.members]
+    const sealed = [...recipients]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([userId, m]) => ({ userId, sealed: seal(key, m.boxPublic) }));
     const record: EpochRecord = {
@@ -659,24 +674,25 @@ export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: K
         signature: b64u(sign(EPOCH_DOMAIN, record, account.keys.signPrivate)),
         envelopes: sealed.map((s) => ({ userId: s.userId, sealed: b64u(s.sealed) })),
       });
-      break;
     } catch (e) {
-      if (!isStale(e) || attempt === 2) throw e;
+      if (!isStale(e)) throw e;
+      // Another owner device made an epoch or changed the chain meanwhile.
+      current = await reload(current.membershipVersion);
+      continue;
     }
-    // Another owner device made an epoch or changed the chain meanwhile.
-    const reloaded = await loadVaultKeys(api, account, vaultId, pin);
-    requireOwner(account, reloaded, false);
-    // A chain that went back could bring back a removed member.
-    if (reloaded.membershipVersion < current.membershipVersion) {
-      throw new TrustError("The vault's membership went back to an older version");
+    const fresh = await reload(current.membershipVersion);
+    if (Math.max(0, ...fresh.epochSigners.keys()) < epoch) {
+      throw new TrustError("The server does not show the vault's new key");
     }
-    current = reloaded;
+    const covered = [...fresh.members].every(([userId, m]) => {
+      const r = recipients.get(userId);
+      return !!r && equalBytes(r.boxPublic, m.boxPublic) && equalBytes(r.signPublic, m.signPublic);
+    });
+    if (covered && !fresh.needsRotation && fresh.currentEpoch === epoch) return fresh;
+    // Someone joined or left, or another device rotated, while this one did.
+    current = fresh;
   }
-  const fresh = await loadVaultKeys(api, account, vaultId, pin);
-  if (fresh.needsRotation || fresh.membershipVersion < current.membershipVersion || fresh.currentEpoch < epoch) {
-    throw new TrustError("The server does not show the vault's new key");
-  }
-  return fresh;
+  throw new Error("The vault's members kept changing while its key was being replaced. Try again.");
 }
 
 /** Change a member's role to editor or reader, with an owner-signed `role`
@@ -712,6 +728,8 @@ export async function removeMember(
   // rotation below clears it.
   requireOwner(account, keys, false);
   const member = otherMember(account, keys, userId);
+  // Refuse before the record if the rotation could not seal to everyone left.
+  await checkPins(account, keyring, new Map([...keys.members].filter(([id]) => id !== userId)));
   const record = await appendChange(api, account, keys, "remove", userId, member, member.role);
   // If anything below fails, the removal stands without its rotation. The
   // removed member still holds the newest key, so every load reports
@@ -725,9 +743,14 @@ export async function removeMember(
 }
 
 /** Revoke an invite: delete it on the server (which drops a pending member
- * who accepted it, with their envelopes), drop its secret from the keyring,
- * then always rotate, since whoever read the link holds the epoch keys it
- * carried. Returns the keys after the rotation. */
+ * who accepted it, with their envelopes), then always rotate, since whoever
+ * read the link holds the epoch keys it carried, and only then drop its
+ * secret from the keyring. The members' pins are checked first, so a
+ * rotation refused for a changed key deletes nothing. If the rotation fails
+ * after the delete, the keyring entry stays: calling this again with the same
+ * id (a 404 on the delete counts as gone) completes it. A member already
+ * activated from the invite stays a member: remove them with `removeMember`.
+ * Returns the keys after the rotation. */
 export async function revokeInvite(
   api: SyncApi,
   account: SyncAccount,
@@ -737,18 +760,20 @@ export async function revokeInvite(
 ): Promise<VaultKeys> {
   await sodiumReady();
   requireOwner(account, keys, true);
+  const vaultId = keys.vaultId;
   const stored = keyring.invites.get(inviteId);
-  if (stored && stored.vaultId !== keys.vaultId) throw new Error("That invite is for another vault.");
+  if (stored && stored.vaultId !== vaultId) throw new Error("That invite is for another vault.");
+  const fresh = await loadVaultKeys(api, account, vaultId, keyring.pinFor(vaultId));
+  requireOwner(account, fresh, false);
+  await checkPins(account, keyring, fresh.members);
   try {
-    await api.deleteInvite(keys.vaultId, inviteId);
+    await api.deleteInvite(vaultId, inviteId);
   } catch (e) {
     if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
   }
-  if (stored) {
-    keyring.invites.delete(inviteId);
-    await keyring.save();
-  }
-  return rotateEpoch(api, account, keyring, keys);
+  const rotated = await rotateEpoch(api, account, keyring, keys);
+  if (keyring.invites.delete(inviteId)) await keyring.save();
+  return rotated;
 }
 
 /** Hand the vault to an active editor with an owner-signed `transfer` record
