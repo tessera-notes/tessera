@@ -1,12 +1,27 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi } from "../src/api";
-import { b64u, canonicalJson, newAccount, randomBytes, seal, sha256, sign } from "../src/crypto";
+import { b64u, canonicalJson, newAccount, randomBytes, seal, sha256, sign, type UserKeys } from "../src/crypto";
 import type { KeysResponse } from "../src/protocol";
-import { EPOCH_DOMAIN, MEMBERSHIP_DOMAIN } from "../src/records";
+import { EPOCH_DOMAIN, GRANT_DOMAIN, MEMBERSHIP_DOMAIN, type GrantRecord, type MembershipRecord } from "../src/records";
 import { createRemoteVault, decryptVaultName, loadVaultKeys, TrustError } from "../src/vault-keys";
 import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
+import {
+  accept,
+  addMember,
+  appendRecord,
+  createLegacyVault,
+  grant,
+  grantRecord,
+  invite,
+  memberOf,
+  newUser,
+  nextRecord,
+  recordHash,
+  rotate,
+  tamperedApi,
+} from "./helpers/sharing";
 
 let server: TestServer;
 let account: SyncAccount;
@@ -39,6 +54,10 @@ describe("vault keys", () => {
     expect(keys.ownerId).toBe(account.userId);
     expect(keys.currentEpoch).toBe(1);
     expect(keys.members.get(account.userId)?.role).toBe("owner");
+    // Epoch 1 names the genesis record it was made under.
+    const stored = await account.api.keys(vaultId);
+    expect(stored.epochs[0]!.record.membershipVersion).toBe(1);
+    expect(stored.epochs[0]!.record.membershipHash).toBe(recordHash(MEMBERSHIP_DOMAIN, stored.membership[0]!.record));
     const phone = await SyncAccount.logIn(new SyncApi(server.url), "owner@example.com", "owner pw", { name: "Phone", platform: "android" });
     const loaded = await loadVaultKeys(phone.api, phone, vaultId);
     expect(hex(loaded.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
@@ -96,6 +115,414 @@ describe("vault keys", () => {
     });
     await expect(loadVaultKeys(bad.api, bad, vaultId)).rejects.toBeInstanceOf(TrustError);
     expect(sha256).toBeDefined();
+  });
+});
+
+const pinOf = (a: SyncAccount) => ({ ownerId: a.userId, ownerSignPublic: a.keys.signPublic });
+
+/** Replace the chain with an invented history: `mallory` creates the vault,
+ * adds `heir` (the real owner's keys) and hands the vault to it, so the head
+ * owner is genuine. Epoch 1 becomes a key Mallory chose, sealed to the
+ * victim, and covered by Mallory's grant when the victim is in the chain. */
+function forgeHistory(
+  k: KeysResponse,
+  vaultId: string,
+  mallory: UserKeys,
+  heir: ReturnType<typeof memberOf>,
+  victimId: string,
+  malloryKey: Uint8Array,
+  victimBox: Uint8Array,
+): void {
+  const malloryId = "mallory-user-id-000000";
+  const genesis: MembershipRecord = {
+    vaultId, version: 1, prev: null, op: "create", userId: malloryId, role: "owner",
+    boxPublic: b64u(mallory.boxPublic), signPublic: b64u(mallory.signPublic),
+  };
+  const chain = [{ version: 1, record: genesis, signature: b64u(sign(MEMBERSHIP_DOMAIN, genesis, mallory.signPrivate)) }];
+  // The heir must be an editor before a transfer; pad so the transfer lands
+  // where the real newest epoch's membershipVersion is.
+  chain.push(nextRecord(chain.at(-1)!.record, "add", heir, "editor", mallory));
+  const newest = k.epochs.reduce((a, b) => (a.epoch > b.epoch ? a : b));
+  const target = Math.max(3, newest.record.membershipVersion ?? 1);
+  while (chain.length < target - 1) chain.push(nextRecord(chain.at(-1)!.record, "role", heir, "editor", mallory));
+  chain.push(nextRecord(chain.at(-1)!.record, "transfer", heir, "owner", mallory));
+  k.membership = chain;
+  const e1 = { vaultId, epoch: 1, members: [malloryId], envelopeHashes: {} as Record<string, string>, membershipVersion: 1, membershipHash: recordHash(MEMBERSHIP_DOMAIN, genesis) };
+  k.epochs = [{ epoch: 1, record: e1, signature: b64u(sign(EPOCH_DOMAIN, e1, mallory.signPrivate)) }, ...k.epochs.filter((e) => e.epoch !== 1)];
+  const sealed = seal(malloryKey, victimBox);
+  k.envelopes = [{ epoch: 1, sealed: b64u(sealed) }, ...k.envelopes.filter((e) => e.epoch !== 1)];
+  const victimIn = chain.find((c) => c.record.userId === victimId && c.record.op === "add");
+  k.grants = victimIn ? [grantRecord(vaultId, victimId, victimIn.version, new Map([[1, sealed]]), mallory)] : [];
+}
+
+describe("vault keys with sharing", () => {
+  let bob: SyncAccount;
+  let carol: SyncAccount;
+  beforeAll(async () => {
+    bob = await newUser(server, "bob");
+    carol = await newUser(server, "carol");
+  });
+
+  it("verifies add, role, remove and transfer", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Shared");
+    expect(await addMember(account, vaultId, keys.epochs, bob, "editor")).toBe(2);
+    expect(await addMember(account, vaultId, keys.epochs, carol, "reader")).toBe(3);
+    expect(await appendRecord(account, vaultId, "role", memberOf(carol), "editor")).toBe(4);
+    expect(await appendRecord(account, vaultId, "remove", memberOf(carol), "editor")).toBe(5);
+
+    const before = await loadVaultKeys(account.api, account, vaultId);
+    expect(before.role).toBe("owner");
+    expect(before.pendingKeys).toBe(false);
+    expect(before.takeoverVersion).toBe(1);
+    expect(before.membersAt.get(3)!.get(carol.userId)!.role).toBe("reader");
+    expect(before.membersAt.get(4)!.get(carol.userId)!.role).toBe("editor");
+    expect(before.members.has(carol.userId)).toBe(false);
+    const bobBefore = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
+    expect(bobBefore.role).toBe("editor");
+    expect(bobBefore.pendingKeys).toBe(false);
+    expect(hex(bobBefore.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+
+    expect(await appendRecord(account, vaultId, "transfer", memberOf(bob), "owner")).toBe(6);
+    // Nothing the new owner signed anchors the chain yet: only the old
+    // owner's pin does.
+    await expect(loadVaultKeys(bob.api, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+    await expect(loadVaultKeys(account.api, account, vaultId, pinOf(bob))).rejects.toBeInstanceOf(TrustError);
+    expect((await loadVaultKeys(bob.api, bob, vaultId, pinOf(account))).needsRotation).toBe(true);
+
+    const key2 = await rotate(bob, vaultId, 2, 6, [memberOf(bob), memberOf(account)]);
+    expect(await appendRecord(bob, vaultId, "role", memberOf(account), "reader")).toBe(7);
+
+    const asBob = await loadVaultKeys(bob.api, bob, vaultId);
+    expect(asBob.role).toBe("owner");
+    expect(asBob.ownerId).toBe(bob.userId);
+    expect(hex(asBob.ownerSignPublic)).toBe(hex(bob.keys.signPublic));
+    expect(asBob.takeoverVersion).toBe(6);
+    expect(asBob.membershipVersion).toBe(7);
+    expect(asBob.currentEpoch).toBe(2);
+    expect(asBob.needsRotation).toBe(false);
+    expect([...asBob.epochSigners]).toEqual([[1, 1], [2, 6]]);
+    expect(hex(asBob.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+    expect(hex(asBob.epochs.get(2)!)).toBe(hex(key2));
+    expect(asBob.membersAt.get(5)!.get(account.userId)!.role).toBe("owner");
+    expect(asBob.membersAt.get(6)!.get(account.userId)!.role).toBe("editor");
+    expect(asBob.members.get(account.userId)!.role).toBe("reader");
+
+    const asOld = await loadVaultKeys(account.api, account, vaultId, pinOf(bob));
+    expect(asOld.role).toBe("reader");
+    expect(asOld.currentEpoch).toBe(2);
+    expect(hex(asOld.epochs.get(2)!)).toBe(hex(key2));
+    // The vault is no longer the old owner's own; its old pin still anchors
+    // the chain, which leads by signed records to the new owner.
+    await expect(loadVaultKeys(account.api, account, vaultId)).rejects.toBeInstanceOf(TrustError);
+    const viaOldPin = await loadVaultKeys(account.api, account, vaultId, pinOf(account));
+    expect(viaOldPin.ownerId).toBe(bob.userId);
+    expect(viaOldPin.role).toBe("reader");
+
+    // Records signed by the old owner after the transfer fail.
+    const appended = tamperedApi(bob, {
+      keys: (k) => {
+        k.membership.push(nextRecord(k.membership.at(-1)!.record, "add", memberOf(carol), "editor", account.keys));
+      },
+    });
+    await expect(loadVaultKeys(appended, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+    const resigned = tamperedApi(bob, {
+      keys: (k) => {
+        const last = k.membership.at(-1)!;
+        last.signature = b64u(sign(MEMBERSHIP_DOMAIN, last.record, account.keys.signPrivate));
+      },
+    });
+    await expect(loadVaultKeys(resigned, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+    // So do epochs the old owner signs for the new owner's versions.
+    const oldEpoch = tamperedApi(bob, {
+      keys: (k) => {
+        const e = k.epochs.find((x) => x.epoch === 2)!;
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, account.keys.signPrivate));
+      },
+    });
+    await expect(loadVaultKeys(oldEpoch, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("never encrypts with an epoch the current owner did not anchor", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Former");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    await appendRecord(account, vaultId, "transfer", memberOf(bob), "owner");
+    await rotate(bob, vaultId, 2, 3, [memberOf(bob), memberOf(account)]);
+    const fine = await loadVaultKeys(account.api, account, vaultId, pinOf(account));
+    expect(fine.currentEpoch).toBe(2);
+    expect(fine.needsRotation).toBe(false);
+    const edits: ((k: KeysResponse) => void)[] = [
+      // The same epoch 2, validly signed by the old owner at version 2
+      // (before the transfer): readable history, never an encryption key.
+      (k) => {
+        const e = k.epochs.find((x) => x.epoch === 2)!;
+        e.record = { ...e.record, membershipVersion: 2, membershipHash: recordHash(MEMBERSHIP_DOMAIN, k.membership[1]!.record) };
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, account.keys.signPrivate));
+      },
+      // Signed by the new owner but naming another chain record.
+      (k) => {
+        const e = k.epochs.find((x) => x.epoch === 2)!;
+        e.record = { ...e.record, membershipHash: recordHash(MEMBERSHIP_DOMAIN, k.membership[1]!.record) };
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, bob.keys.signPrivate));
+      },
+      // Signed by the new owner without a chain hash.
+      (k) => {
+        const e = k.epochs.find((x) => x.epoch === 2)!;
+        e.record = { ...e.record, membershipHash: undefined };
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, bob.keys.signPrivate));
+      },
+    ];
+    for (const edit of edits) {
+      const k = await loadVaultKeys(tamperedApi(account, { keys: edit }), account, vaultId, pinOf(account));
+      expect(k.needsRotation).toBe(true);
+      expect(k.currentEpoch).toBe(2);
+    }
+  });
+
+  it("new owner after a transfer gets needsRotation", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Handover");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    await appendRecord(account, vaultId, "transfer", memberOf(bob), "owner");
+    // The new owner's device still holds the old owner's pin.
+    const handed = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
+    expect(handed.role).toBe("owner");
+    expect(handed.ownerId).toBe(bob.userId);
+    expect(handed.takeoverVersion).toBe(3);
+    expect(handed.needsRotation).toBe(true);
+    expect(handed.currentEpoch).toBe(1);
+    expect(hex(handed.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+    // So does the old owner, now an editor: it waits too.
+    expect((await loadVaultKeys(account.api, account, vaultId, pinOf(account))).needsRotation).toBe(true);
+
+    await rotate(bob, vaultId, 2, 3, [memberOf(bob), memberOf(account)]);
+    const rotated = await loadVaultKeys(bob.api, bob, vaultId);
+    expect(rotated.needsRotation).toBe(false);
+    expect(rotated.currentEpoch).toBe(2);
+  });
+
+  it("rejects a forged history before a transfer (own vault)", async () => {
+    // The real vault: created here, one member removed, key rotated.
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Own history");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    await appendRecord(account, vaultId, "remove", memberOf(bob), "editor");
+    await rotate(account, vaultId, 2, 3, [memberOf(account)]);
+    expect((await loadVaultKeys(account.api, account, vaultId)).currentEpoch).toBe(2);
+
+    // The server invents an earlier owner who adds this account and hands
+    // the vault over, with an epoch 1 key and a grant of its own, and keeps
+    // the real epoch 2 so that the newest epoch is genuinely this account's.
+    const { keys: mallory } = await newAccount("mallory");
+    const malloryKey = randomBytes(32);
+    const forged = tamperedApi(account, {
+      keys: (k) => {
+        forgeHistory(k, vaultId, mallory, memberOf(account), account.userId, malloryKey, account.keys.boxPublic);
+      },
+    });
+    await expect(loadVaultKeys(forged, account, vaultId)).rejects.toThrow(/history is not vouched/);
+  });
+
+  it("rejects a forged history for a pending invitee", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Pending history");
+    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs);
+    const { keys: mallory } = await newAccount("mallory");
+    const forged = tamperedApi(bob, {
+      keys: (k) => {
+        forgeHistory(k, vaultId, mallory, memberOf(account), bob.userId, randomBytes(32), bob.keys.boxPublic);
+        k.epochs = k.epochs.filter((e) => e.epoch === 1);
+        k.envelopes = k.envelopes.filter((e) => e.epoch === 1);
+      },
+    });
+    await expect(loadVaultKeys(forged, bob, vaultId, pinOf(account))).rejects.toThrow(/history is not vouched/);
+  });
+
+  it("accepts envelopes authorised by a grant", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Granted");
+    await accept(bob, await invite(account, vaultId, "reader"), keys.epochs);
+    const added = await appendRecord(account, vaultId, "add", memberOf(bob), "reader");
+    // Added, but holding only the envelopes it sealed to itself: read-only.
+    const unsigned = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
+    expect(unsigned.role).toBe("reader");
+    expect(unsigned.pendingKeys).toBe(true);
+
+    await grant(account, vaultId, memberOf(bob), added, keys.epochs);
+    const granted = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
+    expect(granted.role).toBe("reader");
+    expect(granted.pendingKeys).toBe(false);
+    expect(granted.currentEpoch).toBe(1);
+    expect(hex(granted.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+    // Without a pin, someone else's vault is never trusted.
+    await expect(loadVaultKeys(bob.api, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("rejects a grant signed by a non-owner", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Bad grants");
+    const added = await addMember(account, vaultId, keys.epochs, bob, "editor");
+    expect((await loadVaultKeys(bob.api, bob, vaultId, pinOf(account))).pendingKeys).toBe(false);
+    const { keys: mallory } = await newAccount("mallory");
+    const hashes = (k: KeysResponse) => k.grants![0]!.record.envelopeHashes;
+    const resign = (k: KeysResponse, record: GrantRecord, signer: Uint8Array, domain = GRANT_DOMAIN) => {
+      k.grants![0] = { record, signature: b64u(sign(domain, record, signer)) };
+    };
+    const cases: ((k: KeysResponse) => void)[] = [
+      // signed by the member itself, or by someone outside the vault
+      (k) => resign(k, k.grants![0]!.record, bob.keys.signPrivate),
+      (k) => resign(k, k.grants![0]!.record, mallory.signPrivate),
+      // the owner's key, but at a version where the member did not exist yet
+      (k) => resign(k, { ...k.grants![0]!.record, membershipVersion: 1 }, account.keys.signPrivate),
+      // a version past the chain's head
+      (k) => resign(k, { ...k.grants![0]!.record, membershipVersion: added + 1 }, account.keys.signPrivate),
+      // the owner's signature in another domain
+      (k) => resign(k, k.grants![0]!.record, account.keys.signPrivate, EPOCH_DOMAIN),
+      // a hash changed after signing
+      (k) => {
+        hashes(k)["1"] = b64u(sha256(randomBytes(8)));
+      },
+      // a grant for someone else
+      (k) => resign(k, { ...k.grants![0]!.record, userId: carol.userId }, account.keys.signPrivate),
+    ];
+    for (const edit of cases) {
+      await expect(loadVaultKeys(tamperedApi(bob, { keys: edit }), bob, vaultId, pinOf(account))).rejects.toBeInstanceOf(TrustError);
+    }
+    // A forged grant cannot authorise a key the server chose either.
+    const forgedKey = tamperedApi(bob, {
+      keys: (k) => {
+        const sealed = seal(randomBytes(32), bob.keys.boxPublic);
+        k.envelopes = [{ epoch: 1, sealed: b64u(sealed) }];
+        k.grants = [grantRecord(vaultId, bob.userId, added, new Map([[1, sealed]]), mallory)];
+      },
+    });
+    await expect(loadVaultKeys(forgedKey, bob, vaultId, pinOf(account))).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("pending member reads with pinned owner only", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Pending");
+    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs);
+    await expect(loadVaultKeys(bob.api, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
+    await expect(loadVaultKeys(bob.api, bob, vaultId, pinOf(carol))).rejects.toBeInstanceOf(TrustError);
+    await expect(
+      loadVaultKeys(bob.api, bob, vaultId, { ownerId: account.userId, ownerSignPublic: carol.keys.signPublic }),
+    ).rejects.toBeInstanceOf(TrustError);
+
+    const pending = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
+    expect(pending.role).toBe("pending");
+    expect(pending.pendingKeys).toBe(true);
+    expect(pending.members.has(bob.userId)).toBe(false);
+    expect(pending.currentEpoch).toBe(1);
+    expect(hex(pending.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+    // Only while the server lists the caller as pending.
+    const notPending = tamperedApi(bob, {
+      vaults: (l) => {
+        for (const v of l) v.status = "active";
+      },
+    });
+    await expect(loadVaultKeys(notPending, bob, vaultId, pinOf(account))).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("epoch without membershipVersion counts as version 1", async () => {
+    const { vaultId, epochKey } = await createLegacyVault(account, "Legacy epoch");
+    const keys = { epochs: new Map([[1, epochKey]]) };
+    const stored = await account.api.keys(vaultId);
+    expect("membershipVersion" in stored.epochs[0]!.record).toBe(false);
+    // Anchored through the genesis, so the owner may still write with it.
+    const own = await loadVaultKeys(account.api, account, vaultId);
+    expect(own.needsRotation).toBe(false);
+    expect(own.currentEpoch).toBe(1);
+    expect(own.epochSigners.get(1)).toBe(1);
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    await appendRecord(account, vaultId, "transfer", memberOf(bob), "owner");
+    await rotate(bob, vaultId, 2, 3, [memberOf(bob), memberOf(account)]);
+
+    const loaded = await loadVaultKeys(account.api, account, vaultId, pinOf(bob));
+    expect(loaded.epochSigners.get(1)).toBe(1);
+    expect(hex(loaded.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
+    // Checked against the owner at version 1, so the head owner's signature
+    // on it does not verify.
+    const resigned = tamperedApi(account, {
+      keys: (k) => {
+        const e = k.epochs.find((x) => x.epoch === 1)!;
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, bob.keys.signPrivate));
+      },
+    });
+    await expect(loadVaultKeys(resigned, account, vaultId, pinOf(bob))).rejects.toBeInstanceOf(TrustError);
+  });
+
+  it("rejects epochs out of order", async () => {
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Epoch order");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    await appendRecord(account, vaultId, "transfer", memberOf(bob), "owner");
+    await rotate(bob, vaultId, 2, 3, [memberOf(bob), memberOf(account)]);
+    expect((await loadVaultKeys(account.api, account, vaultId, pinOf(account))).currentEpoch).toBe(2);
+    const edits: ((k: KeysResponse) => void)[] = [
+      // a missing epoch
+      (k) => {
+        k.epochs = k.epochs.filter((e) => e.epoch !== 1);
+        k.envelopes = k.envelopes.filter((e) => e.epoch !== 1);
+      },
+      // a version past the head
+      (k) => {
+        const e = k.epochs.find((x) => x.epoch === 2)!;
+        e.record = { ...e.record, membershipVersion: 4 };
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, bob.keys.signPrivate));
+      },
+      // membershipVersion going down from one epoch to the next
+      (k) => {
+        const e1 = k.epochs.find((x) => x.epoch === 1)!;
+        e1.record = { ...e1.record, membershipVersion: 3 };
+        e1.signature = b64u(sign(EPOCH_DOMAIN, e1.record, bob.keys.signPrivate));
+        const e2 = k.epochs.find((x) => x.epoch === 2)!;
+        e2.record = { ...e2.record, membershipVersion: 2 };
+        e2.signature = b64u(sign(EPOCH_DOMAIN, e2.record, account.keys.signPrivate));
+      },
+      // an epoch number that does not match its record
+      (k) => {
+        k.epochs.find((x) => x.epoch === 2)!.epoch = 3;
+      },
+    ];
+    for (const edit of edits) {
+      await expect(loadVaultKeys(tamperedApi(account, { keys: edit }), account, vaultId, pinOf(account))).rejects.toBeInstanceOf(TrustError);
+    }
+  });
+
+  it("rejects records that break the membership rules", async () => {
+    // Every record here is signed by the real owner; only the rules catch them.
+    const { vaultId, keys } = await createRemoteVault(account.api, account, "Rules");
+    await addMember(account, vaultId, keys.epochs, bob, "editor");
+    expect((await loadVaultKeys(account.api, account, vaultId)).members.size).toBe(2);
+    const me = memberOf(account);
+    const bobOtherKeys = { ...memberOf(bob), boxPublic: carol.keys.boxPublic, signPublic: carol.keys.signPublic };
+    const bad: [MembershipRecord["op"], ReturnType<typeof memberOf>, MembershipRecord["role"]][][] = [
+      [["add", memberOf(bob), "editor"]],
+      [["add", memberOf(carol), "owner"]],
+      [["role", me, "reader"]],
+      [["role", memberOf(bob), "owner"]],
+      [["role", bobOtherKeys, "reader"]],
+      [["role", memberOf(carol), "reader"]],
+      [["remove", me, "owner"]],
+      [["remove", memberOf(carol), "reader"]],
+      [["remove", bobOtherKeys, "editor"]],
+      [["transfer", memberOf(carol), "owner"]],
+      [["transfer", memberOf(bob), "editor"]],
+      [["transfer", bobOtherKeys, "owner"]],
+      [["role", memberOf(bob), "reader"], ["transfer", memberOf(bob), "owner"]],
+      [["create", memberOf(carol), "owner"]],
+      [["promote" as MembershipRecord["op"], memberOf(bob), "editor"]],
+    ];
+    for (const records of bad) {
+      const api = tamperedApi(account, {
+        keys: (k) => {
+          for (const [op, who, role] of records) {
+            k.membership.push(nextRecord(k.membership.at(-1)!.record, op, who, role, account.keys));
+          }
+        },
+      });
+      await expect(loadVaultKeys(api, account, vaultId), JSON.stringify(records.map((r) => r[0]))).rejects.toBeInstanceOf(TrustError);
+    }
+    // The same helper builds valid records that do load.
+    const ok = tamperedApi(account, {
+      keys: (k) => {
+        k.membership.push(nextRecord(k.membership.at(-1)!.record, "role", memberOf(bob), "reader", account.keys));
+      },
+    });
+    expect((await loadVaultKeys(ok, account, vaultId)).members.get(bob.userId)!.role).toBe("reader");
   });
 });
 

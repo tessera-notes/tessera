@@ -2,16 +2,27 @@
 
 import { b64u, type KdfParams } from "./crypto";
 import type {
+  AcceptInviteRequest,
+  AppendEpochRequest,
+  AppendMembershipRequest,
   ChangeInput,
   ChangesResponse,
   CommitResult,
+  CreateInviteRequest,
   CreateVaultRequest,
+  DeletedFile,
   DeviceInfo,
   DeviceInput,
+  InviteInfo,
+  InviteSummary,
+  KeyringBlob,
   KeysResponse,
   LoginResponse,
   Me,
+  MemberInfo,
   PasswordRequest,
+  PutGrantRequest,
+  RemoteChange,
   SignupRequest,
   SignupResponse,
   VaultSummary,
@@ -30,6 +41,8 @@ export class SyncApiError extends Error {
 }
 
 export type SocketState = "open" | "closed" | "revoked";
+
+const enc = encodeURIComponent;
 
 export class SyncApi {
   token: string | null = null;
@@ -150,6 +163,68 @@ export class SyncApi {
 
   changes(vaultId: string, since: number, limit = 500): Promise<ChangesResponse> {
     return this.json("GET", `/vaults/${vaultId}/changes?since=${since}&limit=${limit}`);
+  }
+
+  /** Append the next owner-signed membership record. */
+  appendMembership(vaultId: string, req: AppendMembershipRequest): Promise<void> {
+    return this.empty("POST", `/vaults/${enc(vaultId)}/membership`, req);
+  }
+
+  /** Append the next owner-signed epoch with its envelopes. */
+  appendEpoch(vaultId: string, req: AppendEpochRequest): Promise<void> {
+    return this.empty("POST", `/vaults/${enc(vaultId)}/epochs`, req);
+  }
+
+  /** Store an owner-signed grant and the member's envelopes it covers. */
+  putGrant(vaultId: string, req: PutGrantRequest): Promise<void> {
+    return this.empty("POST", `/vaults/${enc(vaultId)}/grants`, req);
+  }
+
+  /** The server's view of the members. Not verified: use the chain. */
+  members(vaultId: string): Promise<MemberInfo[]> {
+    return this.json("GET", `/vaults/${enc(vaultId)}/members`);
+  }
+
+  createInvite(vaultId: string, req: CreateInviteRequest): Promise<void> {
+    return this.empty("POST", `/vaults/${enc(vaultId)}/invites`, req);
+  }
+
+  listInvites(vaultId: string): Promise<InviteSummary[]> {
+    return this.json("GET", `/vaults/${enc(vaultId)}/invites`);
+  }
+
+  /** Revoke an invite. The server deletes an invite itself once its member
+   * is added, so a 404 here can mean the work is already done. */
+  deleteInvite(vaultId: string, inviteId: string): Promise<void> {
+    return this.empty("DELETE", `/vaults/${enc(vaultId)}/invites/${enc(inviteId)}`);
+  }
+
+  getInvite(inviteId: string): Promise<InviteInfo> {
+    return this.json("GET", `/invites/${enc(inviteId)}`);
+  }
+
+  acceptInvite(inviteId: string, req: AcceptInviteRequest): Promise<void> {
+    return this.empty("POST", `/invites/${enc(inviteId)}/accept`, req);
+  }
+
+  getKeyring(): Promise<KeyringBlob> {
+    return this.json("GET", "/me/keyring");
+  }
+
+  /** Store the keyring as version `baseVersion + 1`; 409 `stale` when
+   * `baseVersion` is not the current version. */
+  putKeyring(baseVersion: number, data: string): Promise<KeyringBlob> {
+    return this.json("PUT", "/me/keyring", { baseVersion, data });
+  }
+
+  /** A file's kept versions, oldest first; empty for an unknown file. */
+  versions(vaultId: string, fileId: string): Promise<RemoteChange[]> {
+    return this.json("GET", `/vaults/${enc(vaultId)}/files/${enc(fileId)}/versions`);
+  }
+
+  /** Files whose current version is a deletion. */
+  deleted(vaultId: string): Promise<DeletedFile[]> {
+    return this.json("GET", `/vaults/${enc(vaultId)}/deleted`);
   }
 
   /** Open the push socket and keep it open (reconnecting with backoff up to
