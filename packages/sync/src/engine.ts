@@ -25,7 +25,7 @@ import {
 } from "./paths";
 import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
-import type { SyncedFile, SyncState, VaultSyncState } from "./state";
+import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 import { openContent, verifyRecord } from "./verify";
 
@@ -42,12 +42,6 @@ export interface SyncStatus {
   pending: number;
   lastSync: number | null;
   errors: { path: string; message: string }[];
-}
-
-export interface RejectedChange {
-  seq: number;
-  fileId: string;
-  reason: string;
 }
 
 export interface ConflictCopy {
@@ -333,6 +327,7 @@ export class SyncEngine {
       files: {},
       pending: [],
     };
+    this.rejected.push(...(this.st.rejected ?? []));
     this.markOutOfScope();
     // Hashes from the last session, so a restart does not re-read every file.
     for (const [path, h] of Object.entries(this.st.hashes ?? {})) this.hashCache.set(path, h);
@@ -850,6 +845,8 @@ export class SyncEngine {
   private reject(ch: RemoteChange, reason: string) {
     if (this.rejected.some((r) => r.seq === ch.seq)) return;
     this.rejected.push({ seq: ch.seq, fileId: ch.fileId, reason });
+    if (this.rejected.length > MAX_REJECTED) this.rejected.splice(0, this.rejected.length - MAX_REJECTED);
+    this.st.rejected = [...this.rejected];
     this.emit("error", new TrustError(`Rejected change ${ch.seq}: ${reason}`));
   }
 

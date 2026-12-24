@@ -21,6 +21,17 @@ export interface SyncedFile {
   outOfScope?: boolean;
 }
 
+/** A change from the server that failed a signature or key check and was
+ * not applied. */
+export interface RejectedChange {
+  seq: number;
+  fileId: string;
+  reason: string;
+}
+
+/** The most rejected changes kept in the state: the latest ones. */
+export const MAX_REJECTED = 200;
+
 export interface PendingChange {
   fileId: string;
   path: string;
@@ -41,6 +52,8 @@ export interface VaultSyncState {
   /** Local copies of a reader's edits (`Name (local copy).ext`): kept on
    * this device and never uploaded. */
   localOnly?: string[];
+  /** Changes rejected here, oldest first (at most `MAX_REJECTED`). */
+  rejected?: RejectedChange[];
   /** The highest membership version and epoch verified for the vault: keys
    * from the server behind either are refused. */
   chainHead?: { membershipVersion: number; epoch: number };

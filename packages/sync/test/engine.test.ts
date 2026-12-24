@@ -1746,3 +1746,34 @@ describe("SyncEngine commits that stay stale", () => {
   });
 
 });
+
+describe("SyncEngine rejected changes", () => {
+  it("rejected changes stay listed after a restart, the latest 200 at most", async () => {
+    const { a, b, vaultId } = await pair({ "a.md": "real" });
+    await b.engine!.syncNow();
+    await b.engine!.stop();
+    const st = (await b.state.load(vaultId))!;
+    const older = Array.from({ length: 200 }, (_, i) => ({ seq: 100_000 + i, fileId: `old${i}`, reason: "bad signature" }));
+    await b.state.save({ ...st, rejected: older } as VaultSyncState);
+    await joinRemote(b, vaultId);
+    expect(b.engine!.rejected).toEqual(older);
+
+    // A change signed by someone who is not a member.
+    const keys = await loadVaultKeys(a.account.api, a.account, vaultId);
+    const { keys: mallory } = await newAccount("mallory");
+    const fileId = randomId();
+    const meta = encrypt(keys.epochs.get(1)!, te.encode(canonicalJson({ path: "evil.md", kind: "file", size: 0, mtime: 1, sha256: null, blobId: null })), `${vaultId}|${fileId}|1`);
+    const record = { vaultId, fileId, version: 1, baseVersion: 0, epoch: 1, deleted: false, metaHash: b64u(sha256(meta)), contentHash: null, userId: a.account.userId, membershipVersion: 1 };
+    await a.account.api.commit(vaultId, [
+      { fileId, baseVersion: 0, epoch: 1, deleted: false, meta: b64u(meta), contentBlobId: null, membershipVersion: 1, signature: b64u(sign(CHANGE_DOMAIN, record, mallory.signPrivate)) },
+    ]);
+    await b.engine!.syncNow();
+    const expected = [...older.slice(1), { seq: expect.any(Number), fileId, reason: "bad signature" }];
+    expect(b.engine!.rejected).toEqual(expected);
+
+    await b.engine!.stop();
+    await joinRemote(b, vaultId);
+    expect(b.engine!.rejected).toEqual(expected);
+  });
+
+});
