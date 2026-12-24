@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { TesseraApp } from "../app.svelte";
   import type { Platform } from "../platform";
   import { askWhereToSave } from "../share";
+  import { InviteFlow } from "../sync/invite-flow.svelte";
+  import InviteAccept from "./InviteAccept.svelte";
   import VaultPicker from "./VaultPicker.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
@@ -15,22 +17,28 @@
   let systemIsDark = $state(systemDark?.matches ?? true);
   systemDark?.addEventListener("change", (e) => (systemIsDark = e.matches));
 
-  async function open(path: string) {
+  async function open(path: string): Promise<TesseraApp | null> {
     loading = path;
     error = null;
     try {
       const next = await TesseraApp.open(platform, path);
+      next.onInvite = (link) => void invites.start(link);
       app?.close();
       app = next;
       const recent = (await platform.loadRecentVaults()).filter((r) => r.path !== path);
       recent.unshift({ path, name: next.name, lastOpened: Date.now() });
       await platform.saveRecentVaults(recent.slice(0, 20));
+      return next;
     } catch (e) {
       error = `Could not open "${path}": ${(e as Error).message}`;
+      return null;
     } finally {
       loading = null;
     }
   }
+
+  // Invite links: pasted in Sync settings or opened with the app.
+  const invites = new InviteFlow(untrack(() => platform), { current: () => app, open });
 
   function switchVault() {
     app?.close();
@@ -49,6 +57,7 @@
 
   onMount(() => {
     platform.onShare?.((s) => (pendingShare = s));
+    platform.onInviteLink?.((url) => void invites.start(url));
     const initial = platform.initialVault?.();
     if (initial) void open(initial);
     platform.onBeforeClose?.(async () => {
@@ -97,3 +106,4 @@
 {:else}
   <VaultPicker {platform} onOpen={(p) => void open(p)} {error} />
 {/if}
+<InviteAccept flow={invites} />

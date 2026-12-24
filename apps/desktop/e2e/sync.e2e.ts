@@ -1,4 +1,4 @@
-// End-to-end tests for sync milestone 1.
+// End-to-end tests for sync: milestone 1, and sharing (milestone 2).
 
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -277,5 +277,180 @@ describe("sync in the app", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     expect([...seen]).not.toContain("signed-out");
+  });
+});
+
+// ----- sharing in the app -----
+
+/** Folders made for joined vaults, removed after each test. */
+const joinedFolders: string[] = [];
+afterEach(async () => {
+  for (const f of joinedFolders.splice(0)) await fsp.rm(f, { recursive: true, force: true });
+});
+
+async function closeSettings(w: Page) {
+  if (await w.isVisible(".sync-settings")) await w.keyboard.press("Escape");
+  await w.waitForSelector(".sync-settings", { state: "detached" });
+}
+
+/** Run a sync on this instance from the sync panel. */
+async function syncNow(w: Page) {
+  await closeSettings(w);
+  if (!(await w.isVisible(".sync-panel"))) await w.click(".status-bar .sync-status");
+  await w.click(".sync-panel button:has-text('Sync now')");
+}
+
+const syncRole = (w: Page) => w.getAttribute(".status-bar .sync-status", "data-role");
+
+/** An owner with a new remote vault "Team notes" made from `files`. */
+async function owner(files: Record<string, string>): Promise<Instance> {
+  const a = await instance(files);
+  await signUp(a.win, nextEmail());
+  await confirmRecovery(a.win);
+  await a.win.fill(".sync-connect input[name=vaultName]", "Team notes");
+  await a.win.click(".sync-connect button:has-text('Create remote vault')");
+  await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "owner idle");
+  return a;
+}
+
+/** Make an invite link in the owner's Members section. */
+async function invite(a: Instance, role: "editor" | "reader"): Promise<string> {
+  await openSyncSettings(a.win);
+  await a.win.selectOption(".sync-members select[name=inviteRole]", role);
+  await a.win.click(".sync-members button:has-text('Copy invite link')");
+  await a.win.waitForSelector(".sync-members input.sync-invite-link");
+  await a.win.waitForSelector(".sync-members :text('Anyone with this link can join until it is used or expires in 7 days.')");
+  const link = await a.win.inputValue(".sync-members input.sync-invite-link");
+  expect(link).toMatch(/^tessera:\/\/invite\?/);
+  return link;
+}
+
+/** A second user who signs up, then opens the link and picks a new folder
+ * (the folder dialog answers with it). Returns the folder. */
+async function joinWith(link: string, how: "paste" | "open" = "paste"): Promise<{ b: Instance; folder: string }> {
+  const b = await instance();
+  await signUp(b.win, nextEmail());
+  await confirmRecovery(b.win);
+  const folder = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-sync-joined-"));
+  joinedFolders.push(folder);
+  await b.app.evaluate(({ dialog }, p) => {
+    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [p] })) as unknown as typeof dialog.showOpenDialog;
+  }, folder);
+  if (how === "paste") {
+    await b.win.fill(".sync-settings input[name=inviteLink]", link);
+    await b.win.click(".sync-settings button:has-text('Join')");
+  } else {
+    // A second launch with the link, as the system does for tessera:// links:
+    // it hands the link to the running instance and quits.
+    await closeSettings(b.win);
+    const { spawn } = await import("node:child_process");
+    const child = spawn(ELECTRON, [APP_DIR, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
+    await new Promise((r) => child.once("exit", r));
+  }
+  await b.win.waitForSelector(".invite-accept .invite-choose", { timeout: 15_000 });
+  expect(await b.win.textContent(".invite-accept")).toContain("Team notes");
+  await b.win.click(".invite-accept button:has-text('Choose folder')");
+  await b.win.waitForSelector(".invite-accept", { state: "detached", timeout: 15_000 });
+  await waitFor(async () => (await syncRole(b.win)) === "pending", 15_000, "pending role");
+  return { b, folder };
+}
+
+const editorText = (w: Page) => w.textContent(".workspace-leaf.mod-active .cm-content");
+
+async function openNote(w: Page, file: string) {
+  await w.waitForSelector(`.nav-file-title[data-path="${file}"]`, { timeout: 15_000 });
+  await w.click(`.nav-file-title[data-path="${file}"]`);
+  await w.waitForSelector(".workspace-leaf.mod-active .cm-content");
+}
+
+describe("sharing in the app", () => {
+  test("owner invites by link and a second user joins and edits", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const link = await invite(a, "editor");
+    // The keyring version seen is kept on this device.
+    const seen = await a.win.evaluate(
+      () =>
+        new Promise<number[]>((resolve, reject) => {
+          const r = indexedDB.open("tessera-sync");
+          r.onsuccess = () => {
+            const all = r.result.transaction("keyring-seen").objectStore("keyring-seen").getAll();
+            all.onsuccess = () => resolve(all.result as number[]);
+            all.onerror = () => reject(all.error);
+          };
+          r.onerror = () => reject(r.error);
+        }),
+    );
+    expect(Math.max(0, ...seen)).toBeGreaterThan(0);
+
+    const { b, folder } = await joinWith(link);
+    // Pending members read straight away and wait for the owner.
+    await waitFor(() => fileExists(path.join(folder, "Start.md")), 15_000, "Start.md for the pending member");
+    await syncNow(b.win);
+    await b.win.waitForSelector(".sync-panel :text('Waiting for the owner to approve')");
+
+    await syncNow(a.win);
+    await syncNow(b.win);
+    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+
+    await openSyncSettings(a.win);
+    await a.win.waitForSelector(".sync-members .sync-member .sync-safety-code");
+    expect(await a.win.locator(".sync-members .sync-member").count()).toBe(2);
+    await a.win.waitForSelector(".sync-members :text('Email as reported by the server. Compare safety codes to be sure.')");
+    await closeSettings(a.win);
+
+    await openNote(b.win, "Start.md");
+    await b.win.click(".workspace-leaf.mod-active .cm-content");
+    await b.win.keyboard.press("Control+End");
+    await b.win.keyboard.type("edited by B");
+    await waitFor(
+      async () => (await fsp.readFile(path.join(a.vault, "Start.md"), "utf8")).includes("edited by B"),
+      20_000,
+      "B's edit on A",
+    );
+  });
+
+  test("a reader cannot type in a shared note", async () => {
+    const a = await owner({ "Shared.md": "shared text\n" });
+    const link = await invite(a, "reader");
+    const { b, folder } = await joinWith(link, "open");
+    await waitFor(() => fileExists(path.join(folder, "Shared.md")), 15_000, "Shared.md for the reader");
+
+    await openNote(b.win, "Shared.md");
+    await b.win.waitForSelector(".workspace-leaf.mod-active :text('Waiting for the owner to approve your access.')");
+    expect(await b.win.getAttribute(".workspace-leaf.mod-active .cm-content", "contenteditable")).toBe("false");
+
+    await syncNow(a.win);
+    await syncNow(b.win);
+    await waitFor(async () => (await syncRole(b.win)) === "reader", 15_000, "reader role");
+    await b.win.waitForSelector(".workspace-leaf.mod-active :text('Read-only: you can view this shared vault but not edit it.')");
+    expect(await b.win.getAttribute(".workspace-leaf.mod-active .cm-content", "contenteditable")).toBe("false");
+
+    await b.win.click(".workspace-leaf.mod-active .cm-content");
+    await b.win.keyboard.type("typed by the reader");
+    await new Promise((r) => setTimeout(r, 2000));
+    expect(await editorText(b.win)).not.toContain("typed by the reader");
+    expect(await fsp.readFile(path.join(folder, "Shared.md"), "utf8")).toBe("shared text\n");
+  });
+
+  test("removing a member shows them removed and keeps their files", async () => {
+    const a = await owner({ "Kept.md": "kept\n" });
+    const link = await invite(a, "editor");
+    const { b, folder } = await joinWith(link);
+    await waitFor(() => fileExists(path.join(folder, "Kept.md")), 15_000, "Kept.md for the member");
+    await syncNow(a.win);
+    await syncNow(b.win);
+    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+
+    await openSyncSettings(a.win);
+    await a.win.waitForSelector(".sync-members .sync-member button:has-text('Remove')");
+    await a.win.click(".sync-members .sync-member button:has-text('Remove')");
+    await a.win.waitForSelector(".modal.mod-confirmation :text('key')");
+    await a.win.click(".modal.mod-confirmation button:has-text('Remove')");
+    await waitFor(async () => (await a.win.locator(".sync-members .sync-member").count()) === 1, 15_000, "member gone from the list");
+
+    await syncNow(b.win);
+    await waitFor(async () => (await syncState(b.win)) === "removed", 15_000, "removed state");
+    await b.win.waitForSelector(".sync-panel :text('You were removed from this vault; your files here stay as they are')");
+    expect(await fsp.readFile(path.join(folder, "Kept.md"), "utf8")).toBe("kept\n");
   });
 });

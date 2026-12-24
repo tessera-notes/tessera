@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
   import type { RemoteVault } from "../sync/sync-controller.svelte";
+  import SyncMembers from "./SyncMembers.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   const sync = $derived(app.sync);
@@ -16,6 +17,15 @@
   let vaultName = $state(untrack(() => app.name));
   let remote = $state.raw<RemoteVault[] | null>(null);
   let devices = $state.raw<DeviceInfo[] | null>(null);
+  let inviteLink = $state("");
+
+  function join(e: Event) {
+    e.preventDefault();
+    const link = inviteLink.trim();
+    // Not kept in the field: it holds the invite's secret.
+    inviteLink = "";
+    if (link) app.onInvite?.(link);
+  }
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -51,6 +61,15 @@
   </p>
 
   {#if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+
+  <form class="setting-item sync-join" onsubmit={join}>
+    <div class="setting-item-info"><div class="setting-item-name">Join a shared vault</div>
+      <div class="setting-item-description">Paste the invite link someone sent you. You choose a folder for the vault next.</div></div>
+    <div class="setting-item-control">
+      <input name="inviteLink" type="text" autocomplete="off" spellcheck="false" placeholder="tessera://invite?..." bind:value={inviteLink} aria-label="Invite link" />
+      <button type="submit" disabled={!inviteLink.trim()}>Join</button>
+    </div>
+  </form>
 
   {#if !signedIn}
     {#if sync.account && sync.accountState === "signed-out"}
@@ -98,12 +117,14 @@
       <div class="sync-connected">
         <div class="setting-item">
           <div class="setting-item-info"><div class="setting-item-name">This folder syncs with "{sync.connection.vaultName}"</div>
-            <div class="setting-item-description">{statusText[sync.uiState]}{#if sync.status.pending > 0}: {sync.status.pending} waiting{/if}</div></div>
+            <div class="setting-item-description">{statusText[sync.uiState]}{#if sync.status.pending > 0}: {sync.status.pending} waiting{/if}</div>
+            {#if sync.uiState !== "removed" && sync.access === "pending"}<div class="setting-item-description sync-pending-note">Waiting for the owner to approve</div>{/if}</div>
           <div class="setting-item-control">
             <button onclick={() => void sync.syncNow()}>Sync now</button>
             <button onclick={() => void sync.disconnect()}>Stop syncing</button>
           </div>
         </div>
+        {#if sync.uiState !== "removed"}<SyncMembers {app} />{/if}
       </div>
     {:else}
       <div class="sync-connect">

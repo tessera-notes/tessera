@@ -1,0 +1,251 @@
+// Accepting an invite link: pasted in Sync settings or opened as a
+// tessera:// link. Signs in to the link's server when needed, accepts the
+// invite, then opens a folder the user picks as a vault and connects it.
+//
+// The link holds the invite's secret: it is kept only until the invite is
+// accepted, and never logged or shown.
+
+import {
+  acceptInvite,
+  InviteError,
+  KeyChangedError,
+  normalizeServerUrl,
+  parseInviteLink,
+  SyncAccount,
+  SyncApi,
+  SyncApiError,
+  type InviteRole,
+  type Keyring,
+} from "@tessera-notes/sync";
+import type { TesseraApp } from "../app.svelte";
+import type { Platform } from "../platform";
+import { loadConnection } from "./idb-sync-state";
+import { loadKeyring, type KeyringSaveResult } from "./keyring-tools";
+import { describeError } from "./sync-controller.svelte";
+
+export type InviteStep = "closed" | "signin" | "recovery" | "working" | "choose" | "error";
+
+export interface AcceptedVault {
+  vaultId: string;
+  vaultName: string;
+  role: InviteRole;
+}
+
+export interface InviteHooks {
+  /** The vault open now, if any. */
+  current(): TesseraApp | null;
+  /** Open a folder as the vault, closing the current one. */
+  open(path: string): Promise<TesseraApp | null>;
+}
+
+export class InviteFlow {
+  step = $state<InviteStep>("closed");
+  /** The server the link is for (fixed in the sign-in form). */
+  server = $state("");
+  vault = $state.raw<AcceptedVault | null>(null);
+  error = $state<string | null>(null);
+  message = $state("");
+  recoveryWords = $state.raw<string[] | null>(null);
+  busy = $state(false);
+
+  private link: string | null = null;
+  /** Bumped on every start and close: work for an older link stops. */
+  private generation = 0;
+  private account: SyncAccount | null = null;
+  private keyring: Keyring | null = null;
+  /** Keyring disagreements found while accepting, shown once a vault is open. */
+  private conflicts: KeyringSaveResult[] = [];
+
+  constructor(
+    private readonly platform: Platform,
+    private readonly hooks: InviteHooks,
+  ) {}
+
+  get open(): boolean {
+    return this.step !== "closed";
+  }
+
+  private reset() {
+    this.generation++;
+    this.step = "closed";
+    this.server = "";
+    this.vault = null;
+    this.error = null;
+    this.message = "";
+    this.recoveryWords = null;
+    this.busy = false;
+    this.link = null;
+    this.account = null;
+    this.keyring = null;
+    this.conflicts = [];
+  }
+
+  close(): void {
+    this.reset();
+  }
+
+  private fail(e: unknown) {
+    this.link = null;
+    this.error = InviteFlow.explain(e);
+    this.step = "error";
+    this.busy = false;
+  }
+
+  static explain(e: unknown): string {
+    if (e instanceof InviteError) return e.message;
+    if (e instanceof KeyChangedError) {
+      return "The owner's keys in this invite differ from the ones pinned for them earlier, so nothing was accepted. Compare safety codes with the owner and ask for a new invite.";
+    }
+    return describeError(e);
+  }
+
+  private get device() {
+    const p = this.platform;
+    return { name: p.deviceName ?? (p.isMobile ? "Phone" : "Desktop"), platform: p.os };
+  }
+
+  /** Start with a link. A link for the same server while one is being
+   * handled replaces it. */
+  async start(link: string): Promise<void> {
+    this.reset();
+    let serverUrl: string;
+    try {
+      serverUrl = parseInviteLink(link).serverUrl;
+    } catch (e) {
+      this.fail(e);
+      return;
+    }
+    this.link = link;
+    this.server = serverUrl;
+    this.step = "working";
+    this.message = "Checking the invite...";
+    const generation = this.generation;
+    const account = await this.findAccount(serverUrl);
+    if (generation !== this.generation) return;
+    if (!account) {
+      this.step = "signin";
+      return;
+    }
+    this.account = account;
+    await this.accept();
+  }
+
+  /** An account signed in to the link's server: the open vault's, or the
+   * one saved on this device. */
+  private async findAccount(serverUrl: string): Promise<SyncAccount | null> {
+    const sync = this.hooks.current()?.sync;
+    if (sync?.account && sync.accountState === "active" && normalizeServerUrl(sync.account.api.baseUrl) === serverUrl) {
+      return sync.account;
+    }
+    const secrets = this.platform.secrets;
+    if (!secrets) return null;
+    try {
+      const saved = await SyncAccount.savedServer(secrets);
+      if (!saved || normalizeServerUrl(saved) !== serverUrl) return null;
+      return await SyncAccount.restore(new SyncApi(saved), secrets);
+    } catch {
+      return null;
+    }
+  }
+
+  async signIn(mode: "login" | "signup", email: string, password: string, setupCode: string): Promise<void> {
+    this.busy = true;
+    this.error = null;
+    try {
+      const api = new SyncApi(this.server);
+      if (mode === "signup") {
+        if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
+        const { account, recoveryWords } = await SyncAccount.signUp(api, email, password, setupCode || undefined, this.device);
+        this.account = account;
+        await this.persist(account);
+        this.recoveryWords = recoveryWords;
+        this.step = "recovery";
+        return;
+      }
+      const account = await SyncAccount.logIn(api, email, password, this.device);
+      this.account = account;
+      await this.persist(account);
+    } catch (e) {
+      this.error = InviteFlow.explain(e);
+      return;
+    } finally {
+      this.busy = false;
+    }
+    await this.accept();
+  }
+
+  private async persist(account: SyncAccount) {
+    if (this.platform.secrets) await account.save(this.platform.secrets);
+  }
+
+  /** After sign-up, once the user saved the recovery words. */
+  async confirmRecoverySaved(): Promise<void> {
+    this.recoveryWords = null;
+    await this.accept();
+  }
+
+  private async accept(): Promise<void> {
+    const account = this.account;
+    const link = this.link;
+    if (!account || !link) return;
+    this.step = "working";
+    this.message = "Accepting the invite...";
+    this.busy = true;
+    const generation = this.generation;
+    try {
+      const keyring = await loadKeyring(account, (r) => this.conflicts.push(r));
+      const vault = await acceptInvite(account.api, account, keyring, link);
+      // Closed meanwhile: accepted all the same, so it can be connected
+      // later from Sync settings.
+      if (generation !== this.generation) return;
+      // Used: forget the secret.
+      this.link = null;
+      this.keyring = keyring;
+      this.vault = vault;
+      this.step = "choose";
+      this.busy = false;
+    } catch (e) {
+      if (generation !== this.generation) return;
+      if (e instanceof SyncApiError && e.status === 401) {
+        // The saved session is no longer valid: sign in again.
+        this.account = null;
+        this.error = describeError(e);
+        this.step = "signin";
+        this.busy = false;
+        return;
+      }
+      this.fail(e);
+    }
+  }
+
+  /** Pick a folder for the vault, open it and connect it. */
+  async chooseFolder(): Promise<void> {
+    const vault = this.vault;
+    const account = this.account;
+    const keyring = this.keyring;
+    if (!vault || !account || !keyring) return;
+    this.error = null;
+    const path = await this.platform.pickVaultFolder();
+    if (!path) return;
+    const existing = await loadConnection(path).catch(() => null);
+    if (existing && existing.vaultId !== vault.vaultId) {
+      this.error = "This folder already syncs with another vault. Choose another folder.";
+      return;
+    }
+    this.step = "working";
+    this.message = `Opening "${vault.vaultName}"...`;
+    this.busy = true;
+    const app = await this.hooks.open(path);
+    if (!app) {
+      this.fail(new Error("Could not open that folder."));
+      return;
+    }
+    for (const r of this.conflicts.splice(0)) app.sync.keyringConflicts(r);
+    const joined = await app.sync.joinAccepted(account, keyring, { id: vault.vaultId, name: vault.vaultName });
+    if (!joined) {
+      this.fail(new Error(app.sync.error ?? "Could not connect the folder to the vault."));
+      return;
+    }
+    this.reset();
+  }
+}

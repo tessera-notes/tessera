@@ -188,7 +188,8 @@
 {#if app.suggest}<GenericSuggest {app} req={app.suggest} />{/if}
 {#if app.recoveryOpen !== false}<FileRecoveryModal {app} initialPath={app.recoveryOpen} onClose={() => (app.recoveryOpen = false)} />{/if}
 <Menu {app} />
-<ConfirmModal {app} />
 <SettingsModal {app} />
+<!-- After the settings, so that a confirmation asked from there shows on top. -->
+<ConfirmModal {app} />
 <SyncPanel {app} />
 <Notices {app} />

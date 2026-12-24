@@ -43,6 +43,9 @@ export interface Platform {
   secrets?: SecretStore;
   /** Device name shown in the sync devices list. */
   deviceName?: string;
+  /** Invite links (tessera://invite?...) opened with the app, at launch or
+   * while it runs. The link holds a secret: never log it. */
+  onInviteLink?(cb: (url: string) => void): void;
   /** Called when the app comes back to the foreground (mobile). Returns an unsubscribe function. */
   onResume?(cb: () => void): () => void;
 }

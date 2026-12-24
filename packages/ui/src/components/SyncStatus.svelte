@@ -25,7 +25,7 @@
 </script>
 
 {#if state !== "off"}
-  <div class="status-bar-item mod-clickable sync-status" data-state={state} role="button" tabindex="0"
+  <div class="status-bar-item mod-clickable sync-status" data-state={state} data-role={sync.status.role ?? ""} role="button" tabindex="0"
     aria-label={`Sync: ${LABEL[state]}`} title={`Sync: ${LABEL[state]}`}
     onclick={() => (sync.panelOpen = !sync.panelOpen)} onkeydown={(e) => e.key === "Enter" && (sync.panelOpen = !sync.panelOpen)}>
     <Icon name={ICON[state] ?? "cloud"} />

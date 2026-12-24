@@ -26,6 +26,22 @@
       <p class="sync-panel-note">Signed out. Open Settings, Sync to log in again.</p>
     {:else if sync.uiState === "offline"}
       <p class="sync-panel-note">Offline. Changes are kept and sync when the server is reachable.</p>
+    {:else if sync.uiState === "removed"}
+      <p class="sync-panel-note sync-removed-note">You were removed from this vault; your files here stay as they are</p>
+    {/if}
+    {#if sync.uiState !== "removed" && sync.access === "pending"}
+      <p class="sync-panel-note sync-pending-note">Waiting for the owner to approve</p>
+    {/if}
+    {#if sync.sharingWarnings.length}
+      <div class="sync-panel-section">Sharing</div>
+      {#each sync.sharingWarnings as w}
+        <div class="sync-panel-row sync-error-row sync-sharing-warning">
+          <span class="sync-activity-time">{time(w.time)}</span> {w.message}
+          {#if w.oldCode !== undefined || w.newCode !== undefined}
+            <div>Pinned safety code: {w.oldCode ?? "none"}. Safety code now: {w.newCode ?? "unknown"}.</div>
+          {/if}
+        </div>
+      {/each}
     {/if}
     {#if sync.status.errors.length}
       <div class="sync-panel-section">Errors</div>

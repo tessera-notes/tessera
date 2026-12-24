@@ -1,0 +1,83 @@
+<script lang="ts">
+  import type { InviteFlow } from "../sync/invite-flow.svelte";
+
+  let { flow }: { flow: InviteFlow } = $props();
+
+  let mode = $state<"login" | "signup">("login");
+  let email = $state("");
+  let password = $state("");
+  let setupCode = $state("");
+  let saved = $state(false);
+
+  async function submit(e: Event) {
+    e.preventDefault();
+    await flow.signIn(mode, email, password, setupCode);
+    password = "";
+  }
+
+  const ROLE: Record<string, string> = {
+    editor: "an editor: you can read and change its notes",
+    reader: "a reader: you can read its notes but not change them",
+  };
+</script>
+
+{#if flow.open}
+  <div class="modal-container mod-dim">
+    <div class="modal-bg" role="presentation"></div>
+    <div class="modal invite-accept" role="dialog" aria-modal="true" aria-labelledby="invite-accept-title">
+      <div class="modal-title" id="invite-accept-title">Join a shared vault</div>
+      <div class="modal-content">
+        {#if flow.error}<div class="sync-error" role="alert">{flow.error}</div>{/if}
+
+        {#if flow.step === "signin"}
+          <p>This invite is for the sync server below. Log in to it, or create an account there, to accept the invite.</p>
+          <div class="sync-auth-mode" role="tablist">
+            <button class={{ "mod-cta": mode === "login" }} role="tab" aria-selected={mode === "login"} onclick={() => (mode = "login")}>Log in</button>
+            <button class={{ "mod-cta": mode === "signup" }} role="tab" aria-selected={mode === "signup"} onclick={() => (mode = "signup")}>Create account</button>
+          </div>
+          <form class="sync-form" onsubmit={submit}>
+            <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Server address</div>
+              <div class="setting-item-description">Set by the invite.</div></div>
+              <div class="setting-item-control"><input name="server" type="url" value={flow.server} readonly disabled /></div></label>
+            <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Email</div></div>
+              <div class="setting-item-control"><input name="email" type="email" autocomplete="username" bind:value={email} required /></div></label>
+            <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Password</div>
+              {#if mode === "signup"}<div class="setting-item-description">This one password protects your encryption keys. Nobody can reset it for you; you get a recovery key instead.</div>{/if}</div>
+              <div class="setting-item-control"><input name="password" type="password" autocomplete={mode === "signup" ? "new-password" : "current-password"} bind:value={password} required /></div></label>
+            {#if mode === "signup"}
+              <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Setup code</div>
+                <div class="setting-item-description">Only for the first account on a new server: the code printed in the server's log.</div></div>
+                <div class="setting-item-control"><input name="setupCode" type="text" autocomplete="off" bind:value={setupCode} /></div></label>
+            {/if}
+            <div class="setting-item"><div class="setting-item-info"></div><div class="setting-item-control">
+              <button class="mod-cta invite-submit" type="submit" disabled={flow.busy}>{flow.busy ? "Working..." : mode === "signup" ? "Create account" : "Log in"}</button></div></div>
+          </form>
+        {:else if flow.step === "recovery" && flow.recoveryWords}
+          <div class="sync-recovery">
+            <div class="setting-item-name">Your recovery key</div>
+            <p>Write these 24 words down and keep them somewhere safe. If you forget your password, they are the only way to get your notes back. Nobody else, not even the server's owner, can recover them for you.</p>
+            <ol class="sync-recovery-words">
+              {#each flow.recoveryWords as w}<li>{w}</li>{/each}
+            </ol>
+            <label class="sync-recovery-check"><input type="checkbox" name="recoverySaved" bind:checked={saved} /> I saved my recovery key</label>
+            <button class="mod-cta" disabled={!saved} onclick={() => void flow.confirmRecoverySaved()}>Continue</button>
+          </div>
+        {:else if flow.step === "working"}
+          <p class="invite-working">{flow.message}</p>
+        {:else if flow.step === "choose" && flow.vault}
+          <div class="invite-choose">
+            <p>You joined "{flow.vault.vaultName}" as {ROLE[flow.vault.role]}.</p>
+            <p>Choose a folder on this device for its notes. Files already in that folder are kept and merged, never overwritten. Until the owner's device approves you, you can read the notes but not change them.</p>
+            <button class="mod-cta" disabled={flow.busy} onclick={() => void flow.chooseFolder()}>Choose folder</button>
+          </div>
+        {/if}
+      </div>
+      <div class="modal-button-container">
+        <button onclick={() => flow.close()}>{flow.step === "choose" ? "Later" : flow.step === "error" ? "Close" : "Cancel"}</button>
+      </div>
+      {#if flow.step === "choose"}
+        <p class="setting-item-description">Later: connect this vault from Settings, Sync, on any of your devices.</p>
+      {/if}
+    </div>
+  </div>
+{/if}

@@ -1535,3 +1535,51 @@ select.dropdown:focus {
 .sync-error-row {
   color: var(--text-error);
 }
+.sync-settings select,
+.invite-accept input {
+  min-width: 120px;
+}
+.sync-join input[name="inviteLink"] {
+  min-width: 260px;
+}
+.sync-safety-code {
+  font-family: var(--font-monospace);
+  white-space: nowrap;
+}
+.sync-invite-made {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.sync-invite-made .sync-invite-link {
+  flex: 1 1 100%;
+  font-family: var(--font-monospace);
+}
+.sync-invite-made .sync-note {
+  flex: 1;
+  margin: 0;
+}
+.sync-open-invite.is-revoking .setting-item-description {
+  color: var(--text-error);
+}
+.sync-pending-note {
+  color: var(--text-accent, var(--text-muted));
+}
+.invite-accept {
+  width: min(560px, calc(100vw - 32px));
+}
+.invite-accept .invite-choose p {
+  margin: 0 0 8px;
+}
+.sync-readonly-notice {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 4px 12px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  background: var(--background-secondary);
+  border-bottom: 1px solid var(--background-modifier-border);
+}

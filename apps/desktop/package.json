@@ -43,6 +43,14 @@
       "package.json"
     ],
     "npmRebuild": false,
+    "protocols": [
+      {
+        "name": "Tessera invite link",
+        "schemes": [
+          "tessera"
+        ]
+      }
+    ],
     "linux": {
       "target": [
         "AppImage",

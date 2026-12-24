@@ -88,6 +88,18 @@ startTessera(document.getElementById("app")!, {
     });
     void TesseraStorage.takePendingShare().then((r) => r.share && cb(r.share));
   },
+  onInviteLink: (cb) => {
+    // tessera://invite links (the manifest's intent filter): one that started
+    // the app, then any opened while it runs. They hold a secret: never log them.
+    let last: string | null = null;
+    const take = (url: string | undefined) => {
+      if (!url || !url.startsWith("tessera://invite") || url === last) return;
+      last = url;
+      cb(url);
+    };
+    void CapApp.addListener("appUrlOpen", (e) => take(e.url));
+    void CapApp.getLaunchUrl().then((r) => take(r?.url));
+  },
   onResume: (cb) => {
     resumeCallbacks.add(cb);
     return () => resumeCallbacks.delete(cb);

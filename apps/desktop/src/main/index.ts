@@ -19,6 +19,27 @@ if (process.env["TESSERA_USER_DATA"]) app.setPath("userData", process.env["TESSE
 
 const isDev = !app.isPackaged && !!process.env["ELECTRON_RENDERER_URL"];
 
+// ----- invite links (tessera://invite?...) -----
+// A link opened by the system starts the app with it on the command line, or
+// reaches the running instance through "second-instance". The link holds the
+// invite's secret: it is handed to the renderer and never logged.
+
+const inviteArg = (argv: readonly string[]) => argv.find((a) => a.startsWith("tessera://invite"));
+
+/** A link that came before the renderer could take it. */
+let pendingInvite: string | null = inviteArg(process.argv) ?? null;
+
+function deliverInvite(url: string) {
+  const [win] = BrowserWindow.getAllWindows();
+  if (!win || win.webContents.isLoading()) {
+    pendingInvite = url;
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  win.webContents.send("invite:open", url);
+}
+
 function isSafeExternal(url: string) {
   return /^(https?:|mailto:)/i.test(url);
 }
@@ -154,6 +175,11 @@ function setupIpc() {
     documents: app.getPath("documents"),
   }));
   ipcMain.on("window:new", () => createWindow());
+  ipcMain.handle("invite:take", () => {
+    const url = pendingInvite;
+    pendingInvite = null;
+    return url;
+  });
   ipcMain.handle(
     "print:pdf",
     async (
@@ -203,13 +229,24 @@ function setupIpc() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_e, argv) => {
     const [win] = BrowserWindow.getAllWindows();
     if (win) {
       if (win.isMinimized()) win.restore();
       win.focus();
     }
+    const url = inviteArg(argv);
+    if (url) deliverInvite(url);
   });
+  // macOS hands links over with this event instead.
+  app.on("open-url", (e, url) => {
+    if (!url.startsWith("tessera://invite")) return;
+    e.preventDefault();
+    deliverInvite(url);
+  });
+  // Only an installed app registers: in development the bare Electron binary
+  // would be registered, which cannot open the app.
+  if (app.isPackaged) app.setAsDefaultProtocolClient("tessera");
 
   void app.whenReady().then(() => {
     app.setName("Tessera");

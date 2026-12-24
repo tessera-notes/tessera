@@ -1,23 +1,29 @@
 // Sync state and the vault's connection, kept in IndexedDB on this device
 // (never inside the vault).
 
-import type { SyncOptions, SyncState, VaultSyncState } from "@tessera-notes/sync";
+import type { KeyringVersionStore, Role, SyncOptions, SyncState, VaultSyncState } from "@tessera-notes/sync";
 
 export interface Connection {
   serverUrl: string;
   vaultId: string;
   vaultName: string;
   options: SyncOptions;
+  /** This account's role as last verified, so a reader's editor is
+   * read-only from the start, before the keys load (or while offline). */
+  role?: Role | "pending";
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
   dbPromise ??= new Promise((resolve, reject) => {
-    const r = indexedDB.open("tessera-sync", 1);
+    const r = indexedDB.open("tessera-sync", 2);
     r.onupgradeneeded = () => {
-      r.result.createObjectStore("connections");
-      r.result.createObjectStore("state");
+      // Version 2 adds "keyring-seen"; stores made before are kept.
+      const have = r.result.objectStoreNames;
+      for (const name of ["connections", "state", "keyring-seen"]) {
+        if (!have.contains(name)) r.result.createObjectStore(name);
+      }
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -60,5 +66,30 @@ export class IdbSyncState implements SyncState {
   }
   forget(vaultId: string) {
     return put("state", `${this.vaultPath}|${vaultId}`, null);
+  }
+}
+
+/** The newest keyring version this device has seen for an account, so that
+ * the server cannot hand it an older keyring later. Kept per user id, for
+ * every vault on this device. */
+export class IdbKeyringVersionStore implements KeyringVersionStore {
+  constructor(private readonly userId: string) {}
+  async get(): Promise<number> {
+    return (await get<number>("keyring-seen", this.userId)) ?? 0;
+  }
+  async set(version: number): Promise<void> {
+    // Read and write in one transaction, so the version never goes down.
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("keyring-seen", "readwrite");
+      const store = tx.objectStore("keyring-seen");
+      const r = store.get(this.userId);
+      r.onsuccess = () => {
+        const seen = typeof r.result === "number" ? r.result : 0;
+        if (version > seen) store.put(version, this.userId);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   }
 }

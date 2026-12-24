@@ -116,6 +116,8 @@ export class TesseraApp {
   confirmRequest = $state<ConfirmRequest | null>(null);
   settingsOpen = $state(false);
   menu = $state<MenuRequest | null>(null);
+  /** Start accepting an invite link (set by the app shell). */
+  onInvite: ((link: string) => void) | null = null;
   private noticeId = 0;
   private cleanups: (() => void)[] = [];
 
