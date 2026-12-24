@@ -766,6 +766,10 @@ export class SyncEngine {
     );
     const local = await this.scanLocal();
     if (all.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
+    // A file moved while no event reached the engine (stopped, or removed
+    // from the vault) is found by its content, so the move is undone below
+    // instead of the synced version being downloaded beside it.
+    this.reconcile(local);
     // Settings stay as the reader set them on this device, and are not
     // uploaded while it is a reader (once it can write they upload like any
     // edit); a remote change to one still keeps the reader's text as a local

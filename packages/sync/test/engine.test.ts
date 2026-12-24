@@ -727,6 +727,27 @@ describe("SyncEngine with roles", () => {
     expect(ownerFiles).not.toContain("reader-only.md");
   });
 
+  it("a reader's move made while the engine was stopped is undone, not copied", async () => {
+    const { owner, vaultId } = await sharedVault({ "b.md": "bee\n", "c.md": "sea\n" });
+    const log: string[] = [];
+    const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
+    await owner.engine!.syncNow();
+    let engine = await keyringEngine(reader, vaultId);
+    expect(await reader.adapter.read("c.md")).toBe("sea\n");
+    await engine.stop();
+    // Moved while no engine runs (the app closed, or removed from the vault).
+    await reader.vault.rename(reader.vault.getFileByPath("c.md")!, "moved/c.md");
+
+    engine = await keyringEngine(reader, vaultId);
+    await engine.syncNow();
+    expect(writesIn(log)).toEqual([]);
+    const files = await snapshot(reader.adapter);
+    expect(files["c.md"]).toBe("sea\n");
+    expect(files["moved/c.md"]).toBeUndefined();
+    expect((await reader.state.load(vaultId))!.pending).toEqual([]);
+    expect(engine.status.errors).toEqual([]);
+  });
+
   it("a reader keeps its edit to a removed file and undoes its own moves", async () => {
     // (The edit becomes a local copy and the move is undone on the first
     // sync; the remote delete then removes only synced text.)
