@@ -50,9 +50,13 @@ export interface InviteSecret {
   revoking?: true;
 }
 
-/** A user's keys differ from the pinned ones. */
+/** A user's keys differ from the pinned ones. `keys` are the ones seen
+ * now (from an invite or the chain), when known, for their safety code. */
 export class KeyChangedError extends Error {
-  constructor(readonly userId: string) {
+  constructor(
+    readonly userId: string,
+    readonly keys?: PublicKeys,
+  ) {
     super("This user's keys differ from the ones pinned earlier");
     this.name = "KeyChangedError";
   }

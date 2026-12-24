@@ -27,6 +27,7 @@ import {
   createInvite,
   InviteError,
   parseInviteLink,
+  previewInvite,
   removeMember,
   revokeInvite,
   rotateEpoch,
@@ -72,6 +73,9 @@ async function ownerVault(name = "Team notes") {
 async function memberDevice(name = "Member laptop") {
   return newDevice(await newUser(server), name);
 }
+
+/** A device's public keys. */
+const ownerPublic = (d: Device) => ({ boxPublic: d.account.keys.boxPublic, signPublic: d.account.keys.signPublic });
 
 /** A member's engine running on keys it loaded with its pin. */
 async function startMemberEngine(d: Device, keys: VaultKeys) {
@@ -470,6 +474,44 @@ describe("invites", () => {
     expect((await other.owner.account.api.listInvites(other.vaultId)).map((i) => i.status)).toEqual(["open"]);
   });
 
+  it("previewing an invite reads it and changes nothing", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "reader");
+    const member = await memberDevice();
+    const ring = await Keyring.load(member.account.api, member.account);
+    const version = (await member.account.api.getKeyring()).version;
+    const log: string[] = [];
+    const preview = await previewInvite(hostile(member.account.api, { log }), member.account, ring, link);
+    expect(preview).toEqual({
+      vaultId,
+      vaultName: "Team notes",
+      role: "reader",
+      ownerId: owner.account.userId,
+      ownerBoxPublic: owner.account.keys.boxPublic,
+      ownerSignPublic: owner.account.keys.signPublic,
+    });
+    // Only reads: nothing posted, the keyring neither changed nor saved.
+    expect(log.length).toBeGreaterThan(0);
+    expect(log.filter((l) => !l.startsWith("GET "))).toEqual([]);
+    expect(ring.pins.size).toBe(0);
+    expect(ring.vaults.size).toBe(0);
+    expect(ring.loadedVersion).toBe(version);
+    expect((await member.account.api.getKeyring()).version).toBe(version);
+    expect((await owner.account.api.listInvites(vaultId)).map((i) => i.status)).toEqual(["open"]);
+
+    // A pinned owner with other keys is refused at the preview already.
+    ring.pin(owner.account.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "chain");
+    const refused = previewInvite(member.account.api, member.account, ring, link);
+    await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
+    // It carries the invite's owner keys, for their safety code.
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
+    // The link still works for an untouched keyring.
+    const fresh = await Keyring.load(member.account.api, member.account);
+    expect((await acceptInvite(member.account.api, member.account, fresh, link)).vaultId).toBe(vaultId);
+    // And once accepted, a preview says so.
+    expect(await inviteCode(() => previewInvite(member.account.api, member.account, fresh, link))).toBe("used");
+  });
+
   it("a changed owner key refuses the invite", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
@@ -477,7 +519,9 @@ describe("invites", () => {
     const ring = await Keyring.load(member.account.api, member.account);
     ring.pin(owner.account.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "chain");
 
-    await expect(acceptInvite(member.account.api, member.account, ring, link)).rejects.toBeInstanceOf(KeyChangedError);
+    const refused = acceptInvite(member.account.api, member.account, ring, link);
+    await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
     expect(ring.pinFor(vaultId)).toBeUndefined();
 
     // A device that already trusts another owner for this vault refuses too.
@@ -999,7 +1043,10 @@ describe("roles, removal and transfer", () => {
     const log: string[] = [];
     const api = hostile(owner.api, { log });
     const ring = await Keyring.load(owner.api, owner);
-    await expect(rotateEpoch(api, owner, ring, await t.ownerKeys())).rejects.toBeInstanceOf(KeyChangedError);
+    const refused = rotateEpoch(api, owner, ring, await t.ownerKeys());
+    await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
+    // It carries Bob's keys from the chain, for their safety code.
+    await expect(refused).rejects.toMatchObject({ userId: bob.userId, keys: { boxPublic: bob.d.account.keys.boxPublic, signPublic: bob.d.account.keys.signPublic } });
     expect(notGets(log)).toEqual([]);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
     expect(ring.pins.get(bob.userId)).toMatchObject(other);

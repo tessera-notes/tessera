@@ -73,6 +73,9 @@ const td = new TextDecoder("utf-8", { fatal: true });
 
 const badLink = (message: string) => new InviteError("bad_link", message);
 
+/** Just the public keys of a member (without the role). */
+const publicKeys = (m: PublicKeys): PublicKeys => ({ boxPublic: m.boxPublic, signPublic: m.signPublic });
+
 /** Keyed BLAKE2b-256 of the ASCII label. */
 const derive = (secret: Uint8Array, label: string) => sodium.crypto_generichash(32, te.encode(label), secret);
 
@@ -262,18 +265,13 @@ async function inviteCall<T>(f: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Accept an invite link with this account. The owner and every key come
- * from the payload the link secret opens, never from the server's answers:
- * the owner is pinned (a pin that differs throws `KeyChangedError` and
- * nothing is accepted) and the keyring saved, then every epoch key is sealed
- * to this account and sent with its keys and their MAC. The member is pending
- * until an owner device activates it. */
-export async function acceptInvite(
+/** Fetch the invite a link names and open its payload with the link's
+ * secret. Only reads. */
+async function openInvite(
   api: SyncApi,
   account: SyncAccount,
-  keyring: Keyring,
   link: string,
-): Promise<{ vaultId: string; vaultName: string; role: InviteRole }> {
+): Promise<{ inviteId: string; secret: Uint8Array; payload: InvitePayload }> {
   const { serverUrl, inviteId, secret } = parseInviteLink(link);
   await sodiumReady();
   if (normalizeServerUrl(api.baseUrl) !== serverUrl) {
@@ -293,6 +291,66 @@ export async function acceptInvite(
   const payload = opened;
   if (!payload) throw badLink("This invite link does not open its invite. The link is damaged, or the invite was changed.");
   if (payload.ownerId === account.userId) throw new InviteError("already_member", SERVER_REFUSALS.already_member);
+  return { inviteId, secret, payload };
+}
+
+const sameOwnerAs = (payload: InvitePayload) => (o: OwnerPin) =>
+  o.ownerId === payload.ownerId && equalBytes(o.ownerSignPublic, payload.ownerSignPublic);
+
+/** What an invite offers, to ask the user before accepting it. */
+export interface InvitePreview {
+  vaultId: string;
+  vaultName: string;
+  role: InviteRole;
+  ownerId: string;
+  /** The owner's keys from the payload: their safety code can be compared. */
+  ownerBoxPublic: Uint8Array;
+  ownerSignPublic: Uint8Array;
+}
+
+/** Read an invite without accepting it: nothing is posted and the keyring
+ * is neither changed nor saved. Refuses what `acceptInvite` would refuse
+ * before changing anything: an unusable link or invite (`InviteError`), an
+ * owner whose keys differ from the ones the keyring pins for them or for
+ * the vault (`KeyChangedError`), and a vault this account is already in. */
+export async function previewInvite(api: SyncApi, account: SyncAccount, keyring: Keyring, link: string): Promise<InvitePreview> {
+  const { payload } = await openInvite(api, account, link);
+  const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
+  const known = keyring.vaults.get(payload.vaultId);
+  if (known && !sameOwnerAs(payload)(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
+  const pinned = keyring.pins.get(payload.ownerId);
+  if (pinned && !(equalBytes(pinned.boxPublic, ownerKeys.boxPublic) && equalBytes(pinned.signPublic, ownerKeys.signPublic))) {
+    throw new KeyChangedError(payload.ownerId, ownerKeys);
+  }
+  const listed = await api.vaults();
+  if (Array.isArray(listed) && listed.some((v) => v?.id === payload.vaultId && v.status === "active")) {
+    throw new InviteError("already_member", SERVER_REFUSALS.already_member);
+  }
+  return {
+    vaultId: payload.vaultId,
+    vaultName: payload.vaultName,
+    role: payload.role,
+    ownerId: payload.ownerId,
+    ownerBoxPublic: payload.ownerBoxPublic,
+    ownerSignPublic: payload.ownerSignPublic,
+  };
+}
+
+/** Accept an invite link with this account. The owner and every key come
+ * from the payload the link secret opens, never from the server's answers:
+ * the owner is pinned (a pin that differs throws `KeyChangedError` and
+ * nothing is accepted) and the keyring saved, then every epoch key is sealed
+ * to this account and sent with its keys and their MAC. The member is pending
+ * until an owner device activates it. Ask the user first, with
+ * `previewInvite`. */
+export async function acceptInvite(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  link: string,
+): Promise<{ vaultId: string; vaultName: string; role: InviteRole }> {
+  const { inviteId, secret, payload } = await openInvite(api, account, link);
+  const vaultId = payload.vaultId;
 
   // Refuse any disagreement before changing anything. A vault this account
   // already belongs to (its own above all) is never re-pinned: the server's
@@ -301,14 +359,14 @@ export async function acceptInvite(
   await keyring.save();
   const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
   const known = keyring.vaults.get(vaultId);
-  const sameOwner = (o: OwnerPin) => o.ownerId === payload.ownerId && equalBytes(o.ownerSignPublic, payload.ownerSignPublic);
-  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId);
+  const sameOwner = sameOwnerAs(payload);
+  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
   const listed = await api.vaults();
   if (Array.isArray(listed) && listed.some((v) => v?.id === vaultId && v.status === "active")) {
     throw new InviteError("already_member", SERVER_REFUSALS.already_member);
   }
   const pinned = keyring.pin(payload.ownerId, ownerKeys, "invite");
-  if (pinned === "changed") throw new KeyChangedError(payload.ownerId);
+  if (pinned === "changed") throw new KeyChangedError(payload.ownerId, ownerKeys);
   keyring.vaults.set(vaultId, { ownerId: payload.ownerId, ownerSignPublic: payload.ownerSignPublic });
   const { vaultConflicts } = await keyring.save();
   if (vaultConflicts.includes(vaultId)) {
@@ -317,7 +375,7 @@ export async function acceptInvite(
     keyring.vaults.delete(vaultId);
     if (pinned === "new") keyring.pins.delete(payload.ownerId);
     await keyring.save().catch(() => {});
-    throw new KeyChangedError(payload.ownerId);
+    throw new KeyChangedError(payload.ownerId, ownerKeys);
   }
 
   const mine = { boxPublic: account.keys.boxPublic, signPublic: account.keys.signPublic };
@@ -637,13 +695,13 @@ async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<st
     const p = keyring.pins.get(userId);
     return !p || (equalBytes(p.boxPublic, m.boxPublic) && equalBytes(p.signPublic, m.signPublic));
   };
-  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
+  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
   let pinned = false;
   for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") pinned = true;
   if (!pinned) return;
   await keyring.save();
   // The merge keeps a pin another device made meanwhile: check again.
-  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId);
+  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
 }
 
 const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
