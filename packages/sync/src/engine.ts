@@ -850,9 +850,13 @@ export class SyncEngine {
     const verified = await this.verifyChange(ch);
     if (!verified) return false;
     const { meta, content } = verified;
-    // Left out, and moved here into what is left out: the server's path
-    // does not say where it is.
-    const held = !!prev?.outOfScope && this.localPathOf(ch.fileId) !== prev.path && !this.syncable(this.localPathOf(ch.fileId), prev.kind);
+    // The copy here is in what is left out: it stays as it is, whatever the
+    // server's path says. That is a file moved here into what is left out,
+    // and then one held back with its copy, through every change.
+    const held =
+      !!prev &&
+      (prev.absent ? !!prev.here : !!prev.outOfScope && this.localPathOf(ch.fileId) !== prev.path) &&
+      !this.syncable(this.localPathOf(ch.fileId), prev.kind);
     const absent = prev;
     this.applying = true;
     try {
@@ -871,11 +875,12 @@ export class SyncEngine {
           deleted: ch.deleted,
           absent: true,
           ...(here ? { here } : {}),
+          ...(held ? { outOfScope: true } : {}),
         };
         return true;
       }
-      // Moved on another device out of what is off here: apply it to the
-      // copy this device still has.
+      // The copy here syncs, though the path held for it did not: apply the
+      // change to that copy.
       if (prev?.absent && prev.here) prev = this.st.files[ch.fileId] = { ...prev.here, kind: prev.kind };
       // A local copy in the way of a remote file moves aside.
       if (!ch.deleted && this.isLocalOnly(meta.path)) await this.keepLocalOnly(meta.path);

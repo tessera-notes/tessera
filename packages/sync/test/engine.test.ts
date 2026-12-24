@@ -1622,4 +1622,44 @@ describe("SyncEngine when this device's sync choices change", () => {
     expect(await text(a, `${after}/x.md`)).toBe("x changed\n");
     expect(await text(b, `${after}/x.md`)).toBe("x changed\n");
   });
+
+  it.each([
+    [
+      "an excluded folder was renamed here",
+      { "Priv/x.md": "x\n", "k.md": "k\n" },
+      "Priv/x.md",
+      "Private/x.md",
+      async (b: Device) => {
+        await b.engine!.setOptions(without("Priv"));
+        await b.vault.rename(b.vault.getFolderByPath("Priv")!, "Private");
+      },
+    ],
+    [
+      "a file was moved into a folder excluded before the move uploaded",
+      { "n.md": "x\n", "Priv/y.md": "y\n", "k.md": "k\n" },
+      "n.md",
+      "Priv/n.md",
+      async (b: Device) => {
+        await b.vault.rename(b.vault.getFileByPath("n.md")!, "Priv/n.md");
+        await b.engine!.setOptions(without("Priv"));
+      },
+    ],
+  ])("a file stays held through several changes from elsewhere when %s", async (_name, files, remote, local, arrange) => {
+    const { a, b, vaultId } = await synced(files);
+    await arrange(b);
+    await syncAll(b, a);
+    for (const content of ["x1\n", "x2\n", "x3\n"]) {
+      await change(a, remote, content);
+      await syncAll(a, b, a);
+      expect(await text(b, local)).toBe("x\n");
+      expect(await deletions(a, vaultId)).toBe(0);
+      expect(await text(a, remote)).toBe(content);
+    }
+    // Included again, both devices agree on the move and the newest text.
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await text(a, local)).toBe("x3\n");
+    expect(await text(b, local)).toBe("x3\n");
+    expect(b.engine!.conflicts).toEqual([]);
+  });
 });

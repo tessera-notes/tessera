@@ -41,7 +41,7 @@
 <div class="sync-choices">
   <div class="setting-item setting-item-heading"><div class="setting-item-name">What this device syncs</div></div>
   <p class="setting-item-description">
-    Notes always sync. These choices apply to this device only. Turning something off keeps the files already here and stops syncing them.
+    Notes always sync. These choices apply to this device only. Turning something off keeps the files already here and stops syncing them. Files deleted on other devices meanwhile move to the trash when it is turned back on.
   </p>
   {#each categories as [c, label] (c)}
     <label class="sync-category">
