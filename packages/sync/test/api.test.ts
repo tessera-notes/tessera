@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { SyncApi, SyncApiError } from "../src/api";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { SyncAccount } from "../src/account";
+import { SyncApi, SyncApiError, type SocketState } from "../src/api";
 import { deriveAccountKeys, fromB64u, newAccount } from "../src/crypto";
 import { startServer, type TestServer } from "./helpers/server";
 
@@ -8,6 +9,9 @@ beforeAll(async () => {
   server = await startServer();
 });
 afterAll(() => server.stop());
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("SyncApi", () => {
   it("signs up, logs in, lists devices", async () => {
@@ -48,4 +52,123 @@ describe("SyncApi", () => {
     expect(err).toBeInstanceOf(SyncApiError);
     expect((err as SyncApiError).code).toBe("network");
   });
+
+  it("passes a notice's event on with its vault and seq", async () => {
+    const api = new SyncApi(server.url);
+    const sockets: FakeSocket[] = [];
+    vi.stubGlobal("WebSocket", class extends FakeSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    });
+    const seen: unknown[][] = [];
+    const stop = api.subscribe(["v1"], (...a) => seen.push(a));
+    sockets[0]!.open();
+    sockets[0]!.message({ vaultId: "v1", seq: 4 });
+    sockets[0]!.message({ vaultId: "v1", seq: 4, event: "invite-accepted" });
+    stop();
+    expect(seen).toEqual([["v1", 4], ["v1", 4, "invite-accepted"]]);
+  });
+
+  it("after three failed socket upgrades in a row, a revoked session stops reconnecting and reports revoked", async () => {
+    const e = "socket@example.com";
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "a long password", undefined, { name: "x", platform: "test" });
+    const other = await SyncAccount.logIn(new SyncApi(server.url), e, "a long password", { name: "y", platform: "test" });
+    await other.api.deleteDevice(account.deviceId);
+    let upgrades = 0;
+    const Real = globalThis.WebSocket;
+    vi.stubGlobal("WebSocket", class extends Real {
+      constructor(url: string | URL) {
+        super(url);
+        upgrades++;
+      }
+    });
+    const states: SocketState[] = [];
+    const stop = account.api.subscribe(["v1"], () => {}, (s) => states.push(s), { checkSession: () => account.checkSession() });
+    const end = Date.now() + 10_000;
+    while (!states.includes("revoked") && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+    expect(states.at(-1)).toBe("revoked");
+    expect(states.filter((s) => s === "closed")).toHaveLength(3);
+    expect(account.state).toBe("signed-out");
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(upgrades).toBe(3);
+    stop();
+  });
 });
+
+describe("SyncApi request timeouts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A server that never answers, until the request is aborted. */
+  const silent: typeof fetch = (_input, init) =>
+    new Promise((_ok, fail) => init?.signal?.addEventListener("abort", () => fail(new DOMException("aborted", "AbortError"))));
+
+  it("gives up on a JSON call after 30 seconds, as a network error", async () => {
+    vi.useFakeTimers();
+    const api = new SyncApi("http://127.0.0.1:1", silent);
+    const err = api.me().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(29_000);
+    let settled = false;
+    void err.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const e = await err;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+
+  it("gives a blob transfer 10 minutes", async () => {
+    vi.useFakeTimers();
+    const api = new SyncApi("http://127.0.0.1:1", silent);
+    let settled = false;
+    const up = api.putBlob("v", "b", new Uint8Array(4)).catch((e: unknown) => e).finally(() => (settled = true));
+    const down = api.getBlob("v", "b").catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    for (const e of [await up, await down]) {
+      expect(e).toBeInstanceOf(SyncApiError);
+      expect((e as SyncApiError).code).toBe("network");
+    }
+  });
+
+  it("counts a body that stops arriving against the same limit", async () => {
+    vi.useFakeTimers();
+    const stalled: typeof fetch = async (_input, init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const api = new SyncApi("http://127.0.0.1:1", stalled);
+    const err = api.me().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const e = await err;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+});
+
+/** A WebSocket stand-in that the test drives. */
+class FakeSocket {
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {}
+  send() {}
+  close() {}
+  open() {
+    this.onopen?.();
+  }
+  message(m: unknown) {
+    this.onmessage?.({ data: JSON.stringify(m) });
+  }
+}

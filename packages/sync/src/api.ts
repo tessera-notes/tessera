@@ -44,6 +44,20 @@ export type SocketState = "open" | "closed" | "revoked";
 
 const enc = encodeURIComponent;
 
+/** How long a request may take, body included, before it counts as the
+ * server being unreachable. */
+const JSON_TIMEOUT_MS = 30_000;
+const BLOB_TIMEOUT_MS = 10 * 60_000;
+
+/** Failed socket upgrades in a row before the session is checked. */
+const UPGRADE_FAILURES_BEFORE_CHECK = 3;
+
+interface RequestOptions {
+  body?: unknown;
+  raw?: Uint8Array;
+  timeoutMs?: number;
+}
+
 export class SyncApi {
   token: string | null = null;
   readonly baseUrl: string;
@@ -54,43 +68,56 @@ export class SyncApi {
     this.fetchImpl = fetchImpl ?? ((...args) => fetch(...args));
   }
 
-  private async request(method: string, path: string, body?: unknown, raw?: Uint8Array): Promise<Response> {
+  /** Send a request and read its answer with `read`, all within the
+   * timeout (30 s, or `timeoutMs`); running out of it is a network error. */
+  private async request<T>(method: string, path: string, read: (res: Response) => Promise<T>, opts: RequestOptions = {}): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     let payload: BodyInit | undefined;
-    if (raw) {
+    if (opts.raw) {
       headers["Content-Type"] = "application/octet-stream";
-      payload = raw as unknown as BodyInit;
-    } else if (body !== undefined) {
+      payload = opts.raw as unknown as BodyInit;
+    } else if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      payload = JSON.stringify(body);
+      payload = JSON.stringify(opts.body);
     }
-    let res: Response;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), opts.timeoutMs ?? JSON_TIMEOUT_MS);
     try {
-      res = await this.fetchImpl(`${this.baseUrl}/api/v1${path}`, { method, headers, body: payload });
-    } catch {
-      throw new SyncApiError(0, "network");
-    }
-    if (!res.ok) {
-      let code = "http_" + res.status;
+      let res: Response;
       try {
-        const j = (await res.json()) as { error?: string };
-        if (j.error) code = j.error;
+        res = await this.fetchImpl(`${this.baseUrl}/api/v1${path}`, { method, headers, body: payload, signal: abort.signal });
       } catch {
-        // not JSON
+        throw new SyncApiError(0, "network");
       }
-      throw new SyncApiError(res.status, code);
+      if (!res.ok) {
+        let code = "http_" + res.status;
+        try {
+          const j = (await res.json()) as { error?: string };
+          if (j.error) code = j.error;
+        } catch {
+          // not JSON
+        }
+        throw new SyncApiError(res.status, code);
+      }
+      try {
+        return await read(res);
+      } catch (e) {
+        // Timed out, or the connection broke while the body arrived.
+        if (abort.signal.aborted || e instanceof TypeError) throw new SyncApiError(0, "network");
+        throw e;
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    return res;
   }
 
-  private async json<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const res = await this.request(method, path, body);
-    return (await res.json()) as T;
+  private json<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.request(method, path, (res) => res.json() as Promise<T>, { body });
   }
 
-  private async empty(method: string, path: string, body?: unknown): Promise<void> {
-    await this.request(method, path, body);
+  private empty(method: string, path: string, body?: unknown): Promise<void> {
+    return this.request(method, path, async () => {}, { body });
   }
 
   health(): Promise<{ ok: boolean; version: string; maxFileMB?: number }> {
@@ -146,14 +173,19 @@ export class SyncApi {
     return this.json("GET", `/vaults/${vaultId}/keys`);
   }
 
-  async putBlob(vaultId: string, blobId: string, bytes: Uint8Array): Promise<number> {
-    const res = await this.request("PUT", `/vaults/${vaultId}/blobs/${blobId}`, undefined, bytes);
-    return ((await res.json()) as { size: number }).size;
+  putBlob(vaultId: string, blobId: string, bytes: Uint8Array): Promise<number> {
+    return this.request(
+      "PUT",
+      `/vaults/${vaultId}/blobs/${blobId}`,
+      async (res) => ((await res.json()) as { size: number }).size,
+      { raw: bytes, timeoutMs: BLOB_TIMEOUT_MS },
+    );
   }
 
-  async getBlob(vaultId: string, blobId: string): Promise<Uint8Array> {
-    const res = await this.request("GET", `/vaults/${vaultId}/blobs/${blobId}`);
-    return new Uint8Array(await res.arrayBuffer());
+  getBlob(vaultId: string, blobId: string): Promise<Uint8Array> {
+    return this.request("GET", `/vaults/${vaultId}/blobs/${blobId}`, async (res) => new Uint8Array(await res.arrayBuffer()), {
+      timeoutMs: BLOB_TIMEOUT_MS,
+    });
   }
 
   async commit(vaultId: string, changes: ChangeInput[]): Promise<CommitResult[]> {
@@ -228,31 +260,49 @@ export class SyncApi {
   }
 
   /** Open the push socket and keep it open (reconnecting with backoff up to
-   * 30 s) until the returned function is called. A revoked session stops
-   * reconnecting. */
+   * 30 s) until the returned function is called. A notice with an `event`
+   * (such as "invite-accepted") passes it on; its seq is the vault's head.
+   * A revoked session stops reconnecting: closed by the server with 4001,
+   * or, after three failed upgrades in a row, `checkSession` answering
+   * false (the server refuses the upgrade of a revoked session). */
   subscribe(
     vaultIds: string[],
-    onSeq: (vaultId: string, seq: number) => void,
+    onSeq: (vaultId: string, seq: number, event?: string) => void,
     onState: (state: SocketState) => void = () => {},
+    opts: { checkSession?: () => Promise<boolean> } = {},
   ): () => void {
     let stopped = false;
     let socket: WebSocket | null = null;
     let delay = 500;
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const wsUrl = this.baseUrl.replace(/^http/, "ws") + `/api/v1/ws?token=${encodeURIComponent(this.token ?? "")}`;
+    const revoked = () => {
+      stopped = true;
+      onState("revoked");
+    };
+    const retry = () => {
+      if (stopped) return;
+      timer = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 30_000);
+    };
     const connect = () => {
       if (stopped) return;
       const ws = new WebSocket(wsUrl);
       socket = ws;
+      let opened = false;
       ws.onopen = () => {
+        opened = true;
         delay = 500;
+        failures = 0;
         ws.send(JSON.stringify({ subscribe: vaultIds }));
         onState("open");
       };
       ws.onmessage = (ev) => {
         try {
-          const msg = JSON.parse(String(ev.data)) as { vaultId: string; seq: number };
-          onSeq(msg.vaultId, msg.seq);
+          const msg = JSON.parse(String(ev.data)) as { vaultId: string; seq: number; event?: unknown };
+          if (typeof msg.event === "string") onSeq(msg.vaultId, msg.seq, msg.event);
+          else onSeq(msg.vaultId, msg.seq);
         } catch {
           // ignore malformed notices
         }
@@ -262,12 +312,19 @@ export class SyncApi {
         socket = null;
         if (stopped) return;
         if (ev.code === 4001) {
-          onState("revoked");
+          revoked();
           return;
         }
         onState("closed");
-        timer = setTimeout(connect, delay);
-        delay = Math.min(delay * 2, 30_000);
+        if (!opened && ++failures >= UPGRADE_FAILURES_BEFORE_CHECK && opts.checkSession) {
+          failures = 0;
+          opts.checkSession().then(
+            (ok) => (ok ? retry() : stopped || revoked()),
+            () => retry(),
+          );
+          return;
+        }
+        retry();
       };
       ws.onerror = () => {
         // onclose follows

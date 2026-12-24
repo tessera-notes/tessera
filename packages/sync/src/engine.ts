@@ -353,6 +353,7 @@ export class SyncEngine {
           this.setStatus({ state: "signed-out" });
         }
       },
+      { checkSession: () => this.account.checkSession() },
     );
     this.pollTimer = setInterval(() => void this.enqueue(false), this.pollMs);
     await this.syncNow();
