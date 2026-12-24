@@ -44,10 +44,19 @@ export type SocketState = "open" | "closed" | "revoked";
 
 const enc = encodeURIComponent;
 
-/** How long a request may take, body included, before it counts as the
- * server being unreachable. */
+/** How long a JSON request may take, body included, before it counts as
+ * the server being unreachable. */
 const JSON_TIMEOUT_MS = 30_000;
-const BLOB_TIMEOUT_MS = 10 * 60_000;
+/** A blob upload gets at least this long, more for a large blob... */
+const UPLOAD_MIN_MS = 10 * 60_000;
+/** ...as at this slowest speed the upload is still waited for. */
+const UPLOAD_MIN_BYTES_PER_S = 64 * 1024;
+/** A blob download has no total limit, only one on silence: it gives up
+ * when no data arrived for this long. */
+const DOWNLOAD_IDLE_MS = 2 * 60_000;
+
+/** The time given to upload `bytes`. */
+const uploadTimeout = (bytes: number) => Math.max(UPLOAD_MIN_MS, Math.ceil((bytes / UPLOAD_MIN_BYTES_PER_S) * 1000));
 
 /** Failed socket upgrades in a row before the session is checked. */
 const UPGRADE_FAILURES_BEFORE_CHECK = 3;
@@ -55,7 +64,33 @@ const UPGRADE_FAILURES_BEFORE_CHECK = 3;
 interface RequestOptions {
   body?: unknown;
   raw?: Uint8Array;
+  /** The whole request's limit (30 s by default). */
   timeoutMs?: number;
+  /** Instead of a total limit: the most time with nothing arriving, counted
+   * again each time `read` reports data. */
+  idleMs?: number;
+}
+
+/** Read a body to its end, calling `progress` for every piece. */
+async function readAll(res: Response, progress: () => void): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    size += value.byteLength;
+    progress();
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.byteLength;
+  }
+  return out;
 }
 
 export class SyncApi {
@@ -69,8 +104,15 @@ export class SyncApi {
   }
 
   /** Send a request and read its answer with `read`, all within the
-   * timeout (30 s, or `timeoutMs`); running out of it is a network error. */
-  private async request<T>(method: string, path: string, read: (res: Response) => Promise<T>, opts: RequestOptions = {}): Promise<T> {
+   * timeout (30 s, `timeoutMs`, or `idleMs` of silence, which `read` resets
+   * through its `progress` argument); running out of it is a network
+   * error. */
+  private async request<T>(
+    method: string,
+    path: string,
+    read: (res: Response, progress: () => void) => Promise<T>,
+    opts: RequestOptions = {},
+  ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     let payload: BodyInit | undefined;
@@ -82,7 +124,15 @@ export class SyncApi {
       payload = JSON.stringify(opts.body);
     }
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), opts.timeoutMs ?? JSON_TIMEOUT_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => abort.abort(), ms);
+    };
+    arm(opts.idleMs ?? opts.timeoutMs ?? JSON_TIMEOUT_MS);
+    const progress = () => {
+      if (opts.idleMs !== undefined) arm(opts.idleMs);
+    };
     try {
       let res: Response;
       try {
@@ -101,7 +151,7 @@ export class SyncApi {
         throw new SyncApiError(res.status, code);
       }
       try {
-        return await read(res);
+        return await read(res, progress);
       } catch (e) {
         // Timed out, or the connection broke while the body arrived.
         if (abort.signal.aborted || e instanceof TypeError) throw new SyncApiError(0, "network");
@@ -178,14 +228,12 @@ export class SyncApi {
       "PUT",
       `/vaults/${vaultId}/blobs/${blobId}`,
       async (res) => ((await res.json()) as { size: number }).size,
-      { raw: bytes, timeoutMs: BLOB_TIMEOUT_MS },
+      { raw: bytes, timeoutMs: uploadTimeout(bytes.byteLength) },
     );
   }
 
   getBlob(vaultId: string, blobId: string): Promise<Uint8Array> {
-    return this.request("GET", `/vaults/${vaultId}/blobs/${blobId}`, async (res) => new Uint8Array(await res.arrayBuffer()), {
-      timeoutMs: BLOB_TIMEOUT_MS,
-    });
+    return this.request("GET", `/vaults/${vaultId}/blobs/${blobId}`, readAll, { idleMs: DOWNLOAD_IDLE_MS });
   }
 
   async commit(vaultId: string, changes: ChangeInput[]): Promise<CommitResult[]> {
