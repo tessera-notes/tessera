@@ -17,6 +17,15 @@ describe("normalizeServerUrl", () => {
     }
   });
 
+  it("allows plain http to shared address space, unique local and link-local IPv6 addresses", () => {
+    for (const ok of ["http://100.64.0.1:8484", "http://100.127.255.254", "http://100.100.1.2", "http://[fc00::1]:8484", "http://[fd12:3456::7]", "http://[fe80::1]", "http://[febf::abcd]:8484"]) {
+      expect(normalizeServerUrl(ok), ok).toBe(ok.replace(/\/$/, ""));
+    }
+    for (const bad of ["http://100.63.255.255", "http://100.128.0.1", "http://[fe00::1]", "http://[fec0::1]", "http://[fb00::1]", "http://[2001:db8::1]"]) {
+      expect(() => normalizeServerUrl(bad), bad).toThrow(/https/);
+    }
+  });
+
   it("rejects other schemes and junk", () => {
     expect(() => normalizeServerUrl("ftp://x.example")).toThrow();
     expect(() => normalizeServerUrl("")).toThrow();
