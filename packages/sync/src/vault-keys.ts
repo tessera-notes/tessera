@@ -263,12 +263,19 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
  * Without a pin the head owner must also be this account (a vault handed to
  * someone else needs a pin). A caller who is not in the chain is accepted
  * only with a pin and while the server lists it as pending; it then gets the
- * keys it sealed to itself on accepting, for reading only (`pendingKeys`). */
-export async function loadVaultKeys(
+ * keys it sealed to itself on accepting, for reading only (`pendingKeys`).
+ * One the server lists as active (an owner device added it after the keys
+ * were read) has its keys read once more. */
+export function loadVaultKeys(api: SyncApi, account: SyncAccount, vaultId: string, pin?: OwnerPin): Promise<VaultKeys> {
+  return load(api, account, vaultId, pin, true);
+}
+
+async function load(
   api: SyncApi,
   account: SyncAccount,
   vaultId: string,
-  pin?: OwnerPin,
+  pin: OwnerPin | undefined,
+  retry: boolean,
 ): Promise<VaultKeys> {
   const res = await api.keys(vaultId);
   const { ownerId, takeoverVersion, members, membersAt, ownerAt, hashAt, lastRemoval } = walkChain(res.membership, vaultId);
@@ -334,6 +341,9 @@ export async function loadVaultKeys(
     // Not in the chain: only a pending member, whose owner is pinned.
     if (!pin) throw new TrustError("This account is not a member of the vault");
     const listed = (await api.vaults()).find((v) => v.id === vaultId);
+    // An owner device added this account after its keys were read: the
+    // chain read next holds it.
+    if (listed?.status === "active" && retry) return load(api, account, vaultId, pin, false);
     if (listed?.status !== "pending") throw new TrustError("This account is not a member of the vault");
     role = "pending";
   }

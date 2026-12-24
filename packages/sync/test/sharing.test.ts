@@ -235,6 +235,30 @@ describe("invites", () => {
     expect(await phone.adapter.read("from-member.md")).toBe("written by the member\n");
   });
 
+  it("a member activated while its keys load is not refused", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const member = await memberDevice();
+    const ring = await Keyring.load(member.account.api, member.account);
+    await acceptInvite(member.account.api, member.account, ring, link);
+
+    // The owner's device activates the member between the member's read of
+    // the keys (still pending) and of its vault list (already active).
+    let activated = false;
+    const racing = hooked(member.account.api, async (method, path) => {
+      if (method === "GET" && path === "/vaults" && !activated) {
+        activated = true;
+        const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId);
+        expect((await activatePending(owner.account.api, owner.account, keyring, fresh)).activated).toBe(1);
+      }
+      return undefined;
+    });
+    const loaded = await loadVaultKeys(racing, member.account, vaultId, ring.pinFor(vaultId));
+    expect(activated).toBe(true);
+    expect(loaded).toMatchObject({ role: "editor", pendingKeys: false, needsRotation: false, membershipVersion: 2 });
+    expect(canWrite(loaded)).toBe(true);
+  });
+
   it("a server that swaps the invitee's keys is caught", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
