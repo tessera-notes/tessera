@@ -155,6 +155,16 @@ async function runSeed(seed: number) {
   // The chain and invite list, read as the owner without the gate.
   const observer = ungated(first);
   const observe = async () => {
+    // A path the device's state shows synced is shared from then on: it is
+    // neither still waiting to upload nor allowed to stay only here.
+    for (const d of all) {
+      const st = await d.state.load(vaultId);
+      for (const f of Object.values(st?.files ?? {})) {
+        if (f.deleted || f.absent) continue;
+        d.created.delete(f.path);
+        d.ownNew.delete(f.path);
+      }
+    }
     // Invites first: an activation between the two reads shows in the chain.
     const invites = await observer.listInvites(vaultId);
     const chain = [...(await observer.keys(vaultId)).membership].sort((a, b) => a.version - b.version);
