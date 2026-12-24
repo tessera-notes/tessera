@@ -776,8 +776,10 @@ export class SyncEngine {
     );
     const local = await this.scanLocal();
     if (all.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
-    // Settings stay as the reader set them on this device (never uploaded);
-    // a remote change to one still keeps the reader's text as a local copy.
+    // Settings stay as the reader set them on this device, and are not
+    // uploaded while it is a reader (once it can write they upload like any
+    // edit); a remote change to one still keeps the reader's text as a local
+    // copy.
     const live = all.filter(([id]) => !this.isConfigPath(this.localPathOf(id)) && !this.isConfigPath(this.st.files[id]!.path));
     const now = this.now();
     this.applying = true;
@@ -1108,9 +1110,27 @@ export class SyncEngine {
    * .trash folder), never removing them outright. */
   private async deleteLocal(path: string) {
     const f = this.vault.getAbstractFileByPath(path);
+    const st = f ? null : await this.vault.adapter.stat(path);
     if (f instanceof TFile) await this.vault.trash(f, true);
-    else if (await this.vault.adapter.exists(path)) await this.vault.adapter.remove(path);
+    else if (st?.type === "file" && this.isConfigPath(path)) await this.trashConfigFile(path);
+    else if (st) await this.vault.adapter.remove(path);
     this.hashCache.delete(path);
+  }
+
+  /** Settings files are not vault files: move one to the vault's .trash
+   * folder under its vault-relative path (`.trash/.obsidian/app.json`),
+   * numbered when taken (`app 1.json`). */
+  private async trashConfigFile(path: string) {
+    const slash = path.lastIndexOf("/");
+    const name = path.slice(slash + 1);
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : "";
+    const dir = `.trash/${path.slice(0, slash + 1)}`;
+    let target = `${dir}${name}`;
+    for (let i = 1; await this.vault.adapter.exists(target); i++) target = `${dir}${stem} ${i}${ext}`;
+    await this.ensureAdapterParents(target);
+    await this.vault.adapter.rename(path, target);
   }
 
   /** Every syncable file and folder on disk, with content hashes. */

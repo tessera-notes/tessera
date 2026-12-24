@@ -1142,4 +1142,39 @@ describe("SyncEngine with roles", () => {
     expect((await reader.state.load(vaultId))!.localOnly ?? []).toEqual([]);
     expect(writesIn(log)).toEqual([]);
   });
+
+  it("a remotely deleted settings file goes to the trash", async () => {
+    const { a, b } = await pair({ ".obsidian/app.json": '{"vimMode":true}', "n.md": "note\n" });
+    await b.engine!.syncNow();
+    expect(await b.adapter.read(".obsidian/app.json")).toBe('{"vimMode":true}');
+    await a.adapter.remove(".obsidian/app.json");
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    expect(await b.adapter.exists(".obsidian/app.json")).toBe(false);
+    expect(await b.adapter.read(".trash/.obsidian/app.json")).toBe('{"vimMode":true}');
+    // A second deletion of the same name gets a numbered place.
+    await a.adapter.write(".obsidian/app.json", '{"vimMode":false}');
+    await syncAll(a, b);
+    expect(await b.adapter.read(".obsidian/app.json")).toBe('{"vimMode":false}');
+    await a.adapter.remove(".obsidian/app.json");
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    expect(await b.adapter.read(".trash/.obsidian/app 1.json")).toBe('{"vimMode":false}');
+    expect(await b.adapter.read(".trash/.obsidian/app.json")).toBe('{"vimMode":true}');
+  });
+
+  it("a reader's settings change uploads once promoted", async () => {
+    const { owner, vaultId } = await sharedVault({ "hello.md": "hi\n", ".obsidian/app.json": '{"vimMode":false}' });
+    const { member: reader } = await invitee(owner, vaultId, "reader");
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    await reader.adapter.write(".obsidian/app.json", '{"vimMode":true}');
+    await engine.syncNow();
+    expect(await changesBy(owner.account.api, vaultId, reader.account.userId)).toEqual([]);
+    await changeRole(owner.account.api, owner.account, (await ownerKeys(owner, vaultId)).keys, reader.account.userId, "editor");
+    await engine.syncNow();
+    expect(engine.status.role).toBe("editor");
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read(".obsidian/app.json")).toBe('{"vimMode":true}');
+  });
 });
