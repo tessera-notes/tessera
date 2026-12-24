@@ -1809,6 +1809,36 @@ describe("SyncEngine rejected changes", () => {
 
 });
 
+describe("SyncEngine verification", () => {
+  it("a change verifies against the keys it started with even if they are replaced meanwhile", async () => {
+    const user = await newUser(server);
+    let swap: (() => void) | null = null;
+    const hooked: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (swap && /\/blobs\//.test(String(input)) && (init?.method ?? "GET") === "GET") {
+        swap();
+        swap = null;
+      }
+      return res;
+    };
+    const a = await device(server, user, "Laptop", {});
+    const b = await device(server, user, "Phone", {}, hooked);
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    await joinRemote(b, vaultId);
+    await a.vault.create("late.md", "arrives while the keys change\n");
+    await a.engine!.syncNow();
+    const inner = b.engine as unknown as { vaultKeys: VaultKeys };
+    const real = inner.vaultKeys;
+    // Keys without the epoch key, put in place while the content downloads.
+    swap = () => (inner.vaultKeys = { ...real, epochs: new Map() });
+    await b.engine!.syncNow();
+    inner.vaultKeys = real;
+    expect(b.engine!.rejected).toEqual([]);
+    expect(await text(b, "late.md")).toBe("arrives while the keys change\n");
+  });
+});
+
 describe("SyncEngine settings and unlisted files", () => {
   it("emits config-written for every settings file sync writes or removes", async () => {
     const { a, b } = await pair({ ".obsidian/app.json": '{"vimMode":true}', "n.md": "note\n" });

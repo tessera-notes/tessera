@@ -873,10 +873,13 @@ export class SyncEngine {
         return null;
       }
     }
-    if (this.k.epochSigners.has(ch.epoch) && !this.k.epochs.has(ch.epoch)) throw new KeyNotHeldError(ch.epoch);
-    const record = await verifyRecord(this.k, ch, (blobId) => this.api.getBlob(this.vaultId, blobId));
+    // One set of keys for every check, whatever happens while the content
+    // downloads.
+    const keys = this.k;
+    if (keys.epochSigners.has(ch.epoch) && !keys.epochs.has(ch.epoch)) throw new KeyNotHeldError(ch.epoch);
+    const record = await verifyRecord(keys, ch, (blobId) => this.api.getBlob(this.vaultId, blobId));
     if (!record.ok) return this.reject(ch, record.reason), null;
-    const opened = openContent(this.k, ch, record.meta, record.contentCt);
+    const opened = openContent(keys, ch, record.meta, record.contentCt);
     if (!opened.ok) return this.reject(ch, opened.reason), null;
     return { meta: record.meta, content: opened.content };
   }
