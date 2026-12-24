@@ -39,6 +39,9 @@ function rng(seed: number) {
 
 const timing = { debounceMs: 20, pollMs: 1000 };
 
+/** Users out of the vault at the end of a seed, whose keys were checked. */
+let removedChecked = 0;
+
 /** Where a user stands, as the owner's chain and invite list say. */
 type Standing = Role | "pending" | "out";
 const writes = (s: Standing) => s === "owner" || s === "editor";
@@ -61,6 +64,13 @@ interface SimDevice extends Device {
   user: SimUser;
   /** Paths of local copies here, followed through this device's renames. */
   localOnly: Set<string>;
+  /** Files created here while the user could write, not known yet to be
+   * uploaded; followed through renames. */
+  created: Set<string>;
+  /** Files of the user's own that may stay only here: created while unable
+   * to upload (reader, pending or out), or created as a writer and not
+   * uploaded when a demotion was seen; followed through renames. */
+  ownNew: Set<string>;
 }
 
 interface Token {
@@ -102,7 +112,14 @@ async function runSeed(seed: number) {
     const creds = await newUser(server);
     const user: SimUser = { name, devices: [], link: null, standing: name === "Owner" ? "owner" : "out", lastDemotion: 0, held: [] };
     for (const which of ["laptop", "phone"]) {
-      const d = { online: true, seen: new MemoryKeyringVersionStore(), user, localOnly: new Set<string>() } as SimDevice;
+      const d = {
+        online: true,
+        seen: new MemoryKeyringVersionStore(),
+        user,
+        localOnly: new Set<string>(),
+        created: new Set<string>(),
+        ownNew: new Set<string>(),
+      } as SimDevice;
       const gate: typeof fetch = async (input, init) => {
         if (!d.online) throw new TypeError("offline");
         return fetch(input, init);
@@ -150,7 +167,17 @@ async function runSeed(seed: number) {
       const id = u.devices[0]!.account.userId;
       const standing: Standing =
         roles.get(id) ?? (invites.some((i) => i.status === "accepted" && i.accepted?.userId === id) ? "pending" : "out");
-      if (writes(u.standing) && !writes(standing)) u.lastDemotion = ++tick;
+      if (writes(u.standing) && !writes(standing)) {
+        u.lastDemotion = ++tick;
+        // What was created as a writer and is not synced yet may now stay
+        // only on its device.
+        for (const d of u.devices) {
+          const st = await d.state.load(vaultId);
+          const synced = new Set(Object.values(st?.files ?? {}).filter((f) => !f.deleted).map((f) => f.path));
+          for (const p of d.created) if (!synced.has(p)) d.ownNew.add(p);
+          d.created.clear();
+        }
+      }
       if (standing !== u.standing) trace(`${u.name}: ${u.standing} -> ${standing}`);
       u.standing = standing;
     }
@@ -173,6 +200,16 @@ async function runSeed(seed: number) {
         trace("stale chain, again");
       }
     }
+  };
+  /** Remove a member, keeping every envelope they were served first. */
+  const remove = async (d: SimDevice, u: SimUser) => {
+    const held = await ungated(u.devices[0]!).keys(vaultId);
+    u.held.push(...held.envelopes.map((e) => e.sealed));
+    trace(`${d.name} removes ${u.name}`);
+    await again(async () => {
+      const { ring, keys } = await ownerKeys(d);
+      await removeMember(d.account.api, d.account, ring, keys, u.devices[0]!.account.userId);
+    });
   };
   const invite = async (d: SimDevice, u: SimUser, role: "editor" | "reader") => {
     const { ring, keys } = await ownerKeys(d);
@@ -232,13 +269,7 @@ async function runSeed(seed: number) {
         });
         if (rand() < 0.5) {
           choices.push(async () => {
-            const held = await ungated(u.devices[0]!).keys(vaultId);
-            u.held.push(...held.envelopes.map((e) => e.sealed));
-            trace(`${d.name} removes ${u.name}`);
-            await again(async () => {
-              const { ring, keys } = await ownerKeys(d);
-              await removeMember(d.account.api, d.account, ring, keys, u.devices[0]!.account.userId);
-            });
+            await remove(d, u);
             await invite(d, u, rand() < 0.5 ? "editor" : "reader");
           });
         }
@@ -271,7 +302,10 @@ async function runSeed(seed: number) {
       const files = d.vault.getMarkdownFiles();
       if (action < 0.2) {
         const p = `${pick(["", "notes/", "notes/deep/"])}file${seed}-${counter++}.md`;
-        if (!d.vault.getAbstractFileByPath(p)) await d.vault.create(p, "");
+        if (!d.vault.getAbstractFileByPath(p)) {
+          (writes(d.user.standing) ? d.created : d.ownNew).add(p);
+          await d.vault.create(p, "");
+        }
         trace(`${d.name} create ${p}`);
       } else if (action < 0.55 && files.length) {
         const f = pick(files);
@@ -285,6 +319,7 @@ async function runSeed(seed: number) {
         trace(`${d.name} rename ${f.path} -> ${to}`);
         if (!d.vault.getAbstractFileByPath(to)) {
           if (isLocalOnly(d, f.path)) d.localOnly.add(to);
+          for (const set of [d.created, d.ownNew]) if (set.delete(f.path)) set.add(to);
           await d.vault.rename(f, to);
         }
       } else if (action < 0.8 && files.length) {
@@ -307,6 +342,13 @@ async function runSeed(seed: number) {
     // Everyone online; the owner's devices first, so activations happen.
     for (const d of all) d.online = true;
     await observe();
+    // In every third seed a member leaves for good, so that the checks on
+    // removed users always run.
+    const staying = members.filter((u) => u.standing === "editor" || u.standing === "reader");
+    if (seed % 3 === 1 && staying.length > 0) {
+      await remove(first, pick(staying));
+      await observe();
+    }
     // Each engine's status as its last cycle left it, read before a cycle
     // started by a push notice can begin.
     const after = new Map<SimDevice, { state: string; pending: number; errors: unknown[] }>();
@@ -329,16 +371,22 @@ async function runSeed(seed: number) {
     const snaps = new Map<SimDevice, Record<string, string>>();
     for (const d of all) snaps.set(d, await snapshot(d.adapter));
     const reference = snaps.get(first)!;
+    // The owner's devices were online for the final rounds: every accepted
+    // invite was activated.
+    expect(
+      users.filter((u) => u.standing === "pending").map((u) => u.name),
+      `seed ${seed}: still pending`,
+    ).toEqual([]);
     for (const u of users) {
-      if (u.standing === "out" || u.standing === "pending") continue;
+      if (u.standing === "out") continue;
       for (const d of u.devices) {
         const st = (await d.state.load(vaultId))!;
         const tracked = new Set(Object.values(st.files).filter((f) => !f.deleted && f.kind === "file").map((f) => f.path));
         const localOnly = new Set(st.localOnly ?? []);
-        // A reader's own new files stay on its device, never uploaded.
-        const shared = Object.fromEntries(
-          Object.entries(snaps.get(d)!).filter(([p]) => !localOnly.has(p) && (u.standing !== "reader" || tracked.has(p))),
-        );
+        // Local copies stay on their device, and so do a reader's own new
+        // files that never reached the server. Every other file must match.
+        const ownOnly = (p: string) => u.standing === "reader" && !tracked.has(p) && d.ownNew.has(p);
+        const shared = Object.fromEntries(Object.entries(snaps.get(d)!).filter(([p]) => !localOnly.has(p) && !ownOnly(p)));
         expect(shared, `seed ${seed}: ${d.name} (${u.standing}) differs`).toEqual(reference);
         expect(d.engine!.rejected, `seed ${seed}: ${d.name} rejected changes`).toEqual([]);
         expect(after.get(d)!, `seed ${seed}: ${d.name} state`).toMatchObject({ state: "idle", errors: [] });
@@ -370,6 +418,7 @@ async function runSeed(seed: number) {
     const changes = (await observer.changes(vaultId, 0)).changes.filter((c) => c.epoch === newest);
     for (const u of members) {
       if (u.standing !== "out") continue;
+      removedChecked++;
       const d = u.devices[0]!;
       const refused = await ungated(d).keys(vaultId).catch((e: unknown) => e);
       expect(refused, `seed ${seed}: ${u.name} still gets keys`).toBeInstanceOf(SyncApiError);
@@ -393,8 +442,13 @@ async function runSeed(seed: number) {
 }
 
 describe("sharing simulation", () => {
-  const seeds = Number(process.env.SIM_SEEDS ?? 10);
+  const raw = process.env.SIM_SEEDS ?? "10";
+  const seeds = Number(raw);
+  if (!Number.isInteger(seeds) || seeds < 1) throw new Error(`SIM_SEEDS must be a whole number of seeds, at least 1, not "${raw}"`);
   for (let seed = 1; seed <= seeds; seed++) {
     it(`shared vault converges through role changes and removal (seed ${seed})`, () => runSeed(seed), 120_000);
   }
+  it("checked at least one removed user across the seeds", () => {
+    expect(removedChecked).toBeGreaterThan(0);
+  });
 });
