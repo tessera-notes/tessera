@@ -49,7 +49,9 @@ import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 
-export type SyncUiState = SyncStatus["state"] | "off";
+/** `log-in`: this folder syncs, but no account is signed in on this device
+ * (with no system keystore, a session is not kept between starts). */
+export type SyncUiState = SyncStatus["state"] | "off" | "log-in";
 
 export interface RemoteVault {
   id: string;
@@ -210,8 +212,16 @@ export class SyncController {
   /** What the status icon shows. */
   get uiState(): SyncUiState {
     if (this.account && this.accountState === "signed-out") return "signed-out";
+    if (!this.account && this.connection) return "log-in";
     if (!this.engine) return "off";
     return this.status.state;
+  }
+
+  /** Open Sync settings at the login form. */
+  openLogIn(): void {
+    this.panelOpen = false;
+    this.app.settingsTab = "sync";
+    this.app.settingsOpen = true;
   }
 
   private get secrets() {

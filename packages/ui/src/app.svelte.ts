@@ -118,6 +118,8 @@ export class TesseraApp {
   notices = $state<Notice[]>([]);
   confirmRequest = $state<ConfirmRequest | null>(null);
   settingsOpen = $state(false);
+  /** The settings tab to show when settings open next (then cleared). */
+  settingsTab = $state<string | null>(null);
   menu = $state<MenuRequest | null>(null);
   /** Start accepting an invite link (set by the app shell). */
   onInvite: ((link: string) => void) | null = null;

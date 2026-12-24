@@ -95,12 +95,16 @@ afterEach(async () => {
   }
 });
 
-async function instance(files: Record<string, string> = {}): Promise<Instance> {
+/** Electron flags for a device without a system keystore: Chromium's plain
+ * text store, which the app does not count as one. */
+const NO_KEYSTORE = ["--password-store=basic"];
+
+async function instance(files: Record<string, string> = {}, flags: string[] = []): Promise<Instance> {
   const v = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-sync-v-"));
   const u = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-sync-u-"));
   for (const [rel, text] of Object.entries(files)) await fsp.writeFile(path.join(v, rel), text);
   const a = await electron.launch({
-    args: [APP_DIR],
+    args: [...flags, APP_DIR],
     executablePath: ELECTRON,
     env: { ...process.env, TESSERA_OPEN_VAULT: v, TESSERA_USER_DATA: u },
   });
@@ -247,6 +251,37 @@ describe("sync in the app", () => {
     await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "idle once back");
     await a.win.click(".status-bar .sync-status");
     await waitFor(async () => (await a.win.locator(".sync-panel .sync-activity:has-text('While closed.md')").count()) > 0, 10_000, "uploaded");
+  });
+
+  test("without a system keystore, a connected folder asks to log in at start", async () => {
+    const email = nextEmail();
+    const a = await instance({ "Start.md": "start\n" }, NO_KEYSTORE);
+    const keystore = await a.win.evaluate(() =>
+      (window as unknown as { require(m: string): typeof import("electron") }).require("electron").ipcRenderer.invoke("secret:available"),
+    );
+    expect(keystore).toBe(false);
+    await signUp(a.win, email);
+    await confirmRecovery(a.win);
+    await a.win.click(".sync-connect button:has-text('Create remote vault')");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle");
+    await a.app.close();
+    a.app = await electron.launch({
+      args: [...NO_KEYSTORE, APP_DIR],
+      executablePath: ELECTRON,
+      env: { ...process.env, TESSERA_OPEN_VAULT: a.vault, TESSERA_USER_DATA: a.userData },
+    });
+    a.win = await a.app.firstWindow();
+    await a.win.waitForSelector(".nav-files-container");
+    await waitFor(async () => (await syncState(a.win)) === "log-in", 10_000, "log in shown");
+    expect(await a.win.textContent(".status-bar .sync-status")).toContain("Log in to sync");
+    await a.win.click(".status-bar .sync-status");
+    await a.win.waitForSelector(".sync-settings input[name=password]");
+    expect(await a.win.textContent(".sync-settings .sync-log-in-note")).toContain("no system keystore");
+    expect(await a.win.inputValue(".sync-settings input[name=server]")).toBe(server.url);
+    await a.win.fill(".sync-settings input[name=email]", email);
+    await a.win.fill(".sync-settings input[name=password]", "e2e password long");
+    await a.win.click(".sync-settings .sync-submit");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle after login");
   });
 
   test("after the password changes elsewhere, logging in again runs one clean sync", async () => {

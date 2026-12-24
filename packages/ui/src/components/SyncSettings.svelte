@@ -52,6 +52,7 @@
     "signed-out": "Signed out",
     removed: "You were removed from this vault; your files here stay as they are",
     off: "Not syncing",
+    "log-in": "Log in to sync",
   };
 </script>
 
@@ -75,6 +76,8 @@
   {#if !signedIn}
     {#if sync.account && sync.accountState === "signed-out"}
       <p class="sync-note">This device was signed out (the password may have changed on another device). Log in again to keep syncing. Your files here are untouched.</p>
+    {:else if sync.connection}
+      <p class="sync-note sync-log-in-note">Log in to keep syncing this folder with "{sync.connection.vaultName}".{#if !app.platform.secrets} This device has no system keystore to keep you signed in, so the password is asked for each time the app starts.{/if}</p>
     {/if}
     <div class="sync-auth-mode" role="tablist">
       <button class={{ "mod-cta": mode === "login" }} role="tab" aria-selected={mode === "login"} onclick={() => (mode = "login")}>Log in</button>

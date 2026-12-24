@@ -1541,6 +1541,12 @@ select.dropdown:focus {
   margin-left: 4px;
   font-size: var(--font-ui-smaller);
 }
+.sync-status .sync-log-in {
+  margin-left: 4px;
+}
+.sync-status[data-state="log-in"] {
+  color: var(--text-accent);
+}
 .sync-status[data-state="error"],
 .sync-status[data-state="signed-out"] {
   color: var(--text-error);
