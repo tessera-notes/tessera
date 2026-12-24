@@ -403,11 +403,20 @@ export async function acceptInvite(
 
 // ----- activating -----
 
+/** An invitee whose keys differ from the ones pinned for them: the keys
+ * that accepted the invite, and the email the server reports (unsigned). */
+export interface ChangedInvitee extends PublicKeys {
+  userId: string;
+  email?: string;
+}
+
 export interface ActivationResult {
   /** Members added this time. */
   activated: number;
   /** Plain-language problems to show the owner. */
   warnings: string[];
+  /** Invitees not added because their keys differ from the pinned ones. */
+  keyChanges: ChangedInvitee[];
 }
 
 /** The invitee keys the server reports, or null when malformed. */
@@ -448,11 +457,12 @@ export async function activatePending(
 ): Promise<ActivationResult> {
   await sodiumReady();
   const warnings: string[] = [];
+  const keyChanges: ChangedInvitee[] = [];
   let activated = 0;
   const vaultId = keys.vaultId;
   const fit = (k: VaultKeys) => k.role === "owner" && k.ownerId === account.userId && !k.needsRotation;
   const entries = () => [...keyring.invites].filter(([, i]) => i.vaultId === vaultId);
-  if (!fit(keys) || entries().length === 0) return { activated, warnings };
+  if (!fit(keys) || entries().length === 0) return { activated, warnings, keyChanges };
 
   const saveKeyring = async () => {
     const { conflicts, vaultConflicts } = await keyring.save();
@@ -604,6 +614,12 @@ export async function activatePending(
     }
     if (keyring.pin(invitee.userId, invitee, "invite") === "changed") {
       warnings.push(`${who} accepted an invite with keys that differ from the ones pinned for them earlier. They were not added.`);
+      keyChanges.push({
+        userId: invitee.userId,
+        ...(typeof inv.accepted?.email === "string" && { email: inv.accepted.email }),
+        boxPublic: invitee.boxPublic,
+        signPublic: invitee.signPublic,
+      });
       continue;
     }
 
@@ -629,7 +645,7 @@ export async function activatePending(
     if (outcome === "other") await withdraw(id, otherKeys(who));
     else await finish(id, invitee);
   }
-  return { activated, warnings };
+  return { activated, warnings, keyChanges };
 }
 
 

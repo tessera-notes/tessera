@@ -140,7 +140,11 @@ describe("keyring", () => {
     first.pin("friend", remote, "invite");
     second.pin("friend", someKeys(), "invite");
     await first.save();
+    const reported: unknown[] = [];
+    second.onConflicts = (r) => reported.push(r);
     expect(await second.save()).toEqual({ conflicts: ["friend"], vaultConflicts: [] });
+    // Also handed to the listener, for saves made inside other calls.
+    expect(reported).toEqual([{ conflicts: ["friend"], vaultConflicts: [] }]);
     expect(second.pins.get("friend")!.boxPublic).toEqual(remote.boxPublic);
     expect((await Keyring.load(a.api, a)).pins.get("friend")!.signPublic).toEqual(remote.signPublic);
   });

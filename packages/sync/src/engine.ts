@@ -14,7 +14,7 @@ import {
   ownerDuties,
   RemovedError,
 } from "./engine-sharing";
-import { Keyring, MemoryKeyringVersionStore, type KeyringVersionStore } from "./keyring";
+import { KeyChangedError, Keyring, MemoryKeyringVersionStore, safetyCode, type KeyringVersionStore, type PublicKeys } from "./keyring";
 import {
   conflictCopyPath,
   isMergeable,
@@ -64,6 +64,31 @@ export interface Activity {
   message?: string;
 }
 
+/** A sharing problem an owner device found while syncing, for the app to
+ * show with names and safety codes. Each distinct one is reported once. */
+export type SharingAlert =
+  | {
+      /** A member's or invitee's keys differ from the pinned ones: nothing
+       * was sealed or added for them. */
+      kind: "key-changed";
+      vaultId: string;
+      userId: string;
+      /** As the server reports it: unsigned. */
+      email?: string;
+      /** Of the pinned keys (null when none was pinned). */
+      pinnedCode: string | null;
+      /** Of the keys the chain or the invite shows now. */
+      newCode: string | null;
+    }
+  | {
+      /** A keyring save found disagreements with another of this
+       * account's devices (see `Keyring.save`). */
+      kind: "keyring-conflict";
+      vaultId: string;
+      conflicts: string[];
+      vaultConflicts: string[];
+    };
+
 export interface EngineOptions {
   vault: Vault;
   api: SyncApi;
@@ -95,7 +120,7 @@ export interface EngineOptions {
   pollMs?: number;
 }
 
-type EngineEvent = "status" | "activity" | "error";
+type EngineEvent = "status" | "activity" | "error" | "sharing";
 
 interface LocalEntry {
   path: string;
@@ -171,6 +196,10 @@ export class SyncEngine {
   readonly rejected: RejectedChange[] = [];
   readonly conflicts: ConflictCopy[] = [];
   readonly activity: Activity[] = [];
+  /** Sharing problems found by this engine, each once (see `SharingAlert`);
+   * every new one is also emitted as a "sharing" event. */
+  readonly alerts: SharingAlert[] = [];
+  private alertKeys = new Set<string>();
 
   private readonly vault: Vault;
   private readonly api: SyncApi;
@@ -543,6 +572,7 @@ export class SyncEngine {
     this.keysFresh = false;
     if (this.useKeyring) {
       this.ring = await Keyring.load(this.api, this.account, this.keyringSeen);
+      this.ring.onConflicts = (r) => this.alert({ kind: "keyring-conflict", vaultId: this.vaultId, ...r });
       await this.reloadKeys();
       return;
     }
@@ -568,9 +598,13 @@ export class SyncEngine {
     let warnings: string[];
     let changed = false;
     try {
-      ({ warnings, changed } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys));
+      let keyChanges;
+      ({ warnings, changed, keyChanges } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys));
+      for (const k of keyChanges) this.keyChanged(k.userId, k, k.email);
     } catch (e) {
       if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401)) throw e;
+      // A rotation refused for a member's changed keys.
+      if (e instanceof KeyChangedError) this.keyChanged(e.userId, e.keys ?? this.vaultKeys.members.get(e.userId) ?? null);
       warnings = [e instanceof Error ? e.message : String(e)];
     }
     if (changed) await this.reloadKeys();
@@ -583,6 +617,27 @@ export class SyncEngine {
       this.emit("activity", a);
     }
     this.shownWarnings = new Set(warnings);
+  }
+
+  private keyChanged(userId: string, now: PublicKeys | null, email?: string) {
+    const pinned = this.ring?.pins.get(userId);
+    this.alert({
+      kind: "key-changed",
+      vaultId: this.vaultId,
+      userId,
+      ...(email !== undefined && { email }),
+      pinnedCode: pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null,
+      newCode: now ? safetyCode(now.boxPublic, now.signPublic) : null,
+    });
+  }
+
+  /** Record and emit a sharing alert, once per distinct one. */
+  private alert(a: SharingAlert) {
+    const key = JSON.stringify(a);
+    if (this.alertKeys.has(key)) return;
+    this.alertKeys.add(key);
+    this.alerts.push(a);
+    this.emit("sharing", a);
   }
 
   /** Files known but never written here because their category or folder

@@ -224,6 +224,9 @@ export class Keyring {
   private readonly conflicts = new Set<string>();
   private readonly vaultConflicts = new Set<string>();
   private saving: Promise<unknown> = Promise.resolve();
+  /** Also told about every save's disagreements, including saves made
+   * inside other calls (sharing calls, the engine's owner duties). */
+  onConflicts: ((r: { conflicts: string[]; vaultConflicts: string[] }) => void) | null = null;
 
   private constructor(
     private readonly api: SyncApi,
@@ -311,6 +314,13 @@ export class Keyring {
       const result = { conflicts: [...this.conflicts], vaultConflicts: [...this.vaultConflicts] };
       this.conflicts.clear();
       this.vaultConflicts.clear();
+      if (result.conflicts.length > 0 || result.vaultConflicts.length > 0) {
+        try {
+          this.onConflicts?.({ conflicts: [...result.conflicts], vaultConflicts: [...result.vaultConflicts] });
+        } catch {
+          // A listener never fails the save.
+        }
+      }
       return result;
     }
   }

@@ -216,7 +216,7 @@ describe("invites", () => {
     const phone = await newDevice(user, "Owner phone");
     const phoneRing = await Keyring.load(phone.account.api, phone.account);
     const phoneKeys = await loadVaultKeys(phone.account.api, phone.account, vaultId);
-    expect(await activatePending(phone.account.api, phone.account, phoneRing, phoneKeys)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(phone.account.api, phone.account, phoneRing, phoneKeys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     expect(phoneRing.invites.size).toBe(0);
     expect((await Keyring.load(owner.account.api, owner.account)).invites.size).toBe(0);
     expect(phoneRing.pins.get(member.account.userId)).toMatchObject({
@@ -226,7 +226,7 @@ describe("invites", () => {
     });
     expect(await phone.account.api.listInvites(vaultId)).toEqual([]);
     expect((await member.account.api.vaults()).find((v) => v.id === vaultId)?.status).toBe("active");
-    expect(await activatePending(phone.account.api, phone.account, phoneRing, phoneKeys)).toEqual({ activated: 0, warnings: [] });
+    expect(await activatePending(phone.account.api, phone.account, phoneRing, phoneKeys)).toEqual({ activated: 0, warnings: [], keyChanges: [] });
 
     // The member's next load is owner-signed, and an editor writes.
     const active = await memberKeys(member, ring, vaultId);
@@ -283,6 +283,7 @@ describe("invites", () => {
     const result = await activatePending(swapped, owner.account, keyring, keys);
     expect(result.activated).toBe(0);
     expect(result.warnings).toHaveLength(1);
+    expect(result.keyChanges).toEqual([]);
     expect(writes(log)).toEqual([]);
     expect(await head(owner.account.api, vaultId)).toBe(1);
     expect(keyring.pins.has(member.account.userId)).toBe(false);
@@ -310,7 +311,7 @@ describe("invites", () => {
     expect((await Keyring.load(second.account.api, second.account)).vaults.size).toBe(0);
 
     // Nothing changed for the first member, who is still activated.
-    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     const firstKeys = await loadVaultKeys(first.account.api, first.account, vaultId, {
       ownerId: owner.account.userId,
       ownerSignPublic: owner.account.keys.signPublic,
@@ -407,7 +408,7 @@ describe("invites", () => {
         for (const i of body as InviteSummary[]) Object.assign(i, { role: "editor", expiresAt: Date.now() + 365 * DAY });
       },
     });
-    expect(await activatePending(escalate, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(escalate, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     const chain = (await owner.account.api.keys(vaultId)).membership;
     expect(chain.find((m) => m.version === 2)?.record).toMatchObject({ op: "add", role: "reader", userId: member.account.userId });
     const active = await memberKeys(member, ring, vaultId);
@@ -430,6 +431,7 @@ describe("invites", () => {
     const result = await activatePending(hostile(owner.account.api, { log }), owner.account, fresh, keys);
     expect(result.activated).toBe(0);
     expect(result.warnings).toHaveLength(1);
+    expect(result.keyChanges).toEqual([]);
     expect(writes(log)).toEqual([]);
     expect(await head(owner.account.api, vaultId)).toBe(1);
     expect(fresh.invites.has(inviteId)).toBe(false);
@@ -541,7 +543,7 @@ describe("invites", () => {
     const member = await memberDevice();
     await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), first);
     const accepted = (await owner.account.api.listInvites(vaultId))[0]!;
-    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
 
     // The server replays the first acceptance, under its own id and under a
     // new invite's id (as an editor this time).
@@ -558,6 +560,7 @@ describe("invites", () => {
     const result = await activatePending(replay, owner.account, keyring, fresh);
     expect(result.activated).toBe(0);
     expect(result.warnings).toHaveLength(1);
+    expect(result.keyChanges).toEqual([]);
     expect(writes(log)).toEqual([]);
     expect(await head(owner.account.api, vaultId)).toBe(2);
     expect(keyring.invites.has(second.inviteId)).toBe(false);
@@ -574,7 +577,7 @@ describe("invites", () => {
     };
     const a = await join("editor");
     const b = await join("reader");
-    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 2, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 2, warnings: [], keyChanges: [] });
     expect(await head(owner.account.api, vaultId)).toBe(3);
 
     // `keys` still says head 1: the append is stale, reloaded and retried.
@@ -582,6 +585,7 @@ describe("invites", () => {
     expect(await activatePending(owner.account.api, owner.account, await Keyring.load(owner.account.api, owner.account), keys)).toEqual({
       activated: 1,
       warnings: [],
+      keyChanges: [],
     });
     expect(await head(owner.account.api, vaultId)).toBe(4);
     for (const [x, role] of [
@@ -618,7 +622,7 @@ describe("invites", () => {
 
     // A member never activates, whatever the server lists.
     const res = await activatePending(member.account.api, member.account, ring, editor);
-    expect(res).toEqual({ activated: 0, warnings: [] });
+    expect(res).toEqual({ activated: 0, warnings: [], keyChanges: [] });
     // Thirty days is the longest.
     const long = parseInviteLink(await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "reader", 30));
     expect(keyring.invites.get(long.inviteId)!.expiresAt).toBeGreaterThan(Date.now() + 29 * DAY);
@@ -788,7 +792,7 @@ describe("own vaults and interrupted activations", () => {
     const later = await Keyring.load(owner.account.api, owner.account);
     expect(later.invites.get(inviteId)?.accepted?.userId).toBe(member.account.userId);
     const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId);
-    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     expect(later.invites.has(inviteId)).toBe(false);
     expect(await head(owner.account.api, vaultId)).toBe(2);
     const done = await memberKeys(member, ring, vaultId);
@@ -821,7 +825,7 @@ describe("own vaults and interrupted activations", () => {
 
     const later = await Keyring.load(owner.account.api, owner.account);
     const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId, later.pinFor(vaultId));
-    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     const done = await memberKeys(member, ring, vaultId);
     expect(done).toMatchObject({ role: "editor", pendingKeys: false, currentEpoch: 2 });
     expect(canWrite(done)).toBe(true);
@@ -841,6 +845,9 @@ describe("own vaults and interrupted activations", () => {
     const result = await activatePending(hostile(owner.account.api, { log }), owner.account, keyring, keys);
     expect(result.activated).toBe(0);
     expect(result.warnings).toHaveLength(1);
+    expect(result.keyChanges).toEqual([
+      { userId: member.account.userId, email: member.account.email, boxPublic: member.account.keys.boxPublic, signPublic: member.account.keys.signPublic },
+    ]);
     expect(writes(log)).toEqual([]);
     expect(await head(owner.account.api, vaultId)).toBe(1);
     expect(keyring.invites.has(inviteId)).toBe(true);
@@ -854,7 +861,7 @@ describe("own vaults and interrupted activations", () => {
     keyring.invites.set(open.inviteId, { ...keyring.invites.get(open.inviteId)!, expiresAt: Date.now() - 1000 });
     await keyring.save();
 
-    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 0, warnings: [] });
+    expect(await activatePending(owner.account.api, owner.account, keyring, keys)).toEqual({ activated: 0, warnings: [], keyChanges: [] });
     expect([...keyring.invites.keys()]).toEqual([live.inviteId]);
     expect([...(await Keyring.load(owner.account.api, owner.account)).invites.keys()]).toEqual([live.inviteId]);
     expect((await owner.account.api.listInvites(vaultId)).map((i) => i.id)).toEqual([live.inviteId]);
@@ -886,7 +893,7 @@ async function join(owner: Device, ownerRing: Keyring, vaultId: string, role: "e
   const ring = await Keyring.load(d.account.api, d.account);
   await acceptInvite(d.account.api, d.account, ring, link);
   const fresh = await memberKeys(owner, ownerRing, vaultId);
-  expect(await activatePending(owner.account.api, owner.account, ownerRing, fresh)).toEqual({ activated: 1, warnings: [] });
+  expect(await activatePending(owner.account.api, owner.account, ownerRing, fresh)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
   return { d, ring, userId: d.account.userId };
 }
 
@@ -1270,7 +1277,7 @@ describe("roles, removal and transfer", () => {
     const dave = await memberDevice("Dave");
     const daveRing = await Keyring.load(dave.account.api, dave.account);
     await acceptInvite(dave.account.api, dave.account, daveRing, link);
-    expect(await activatePending(owner.api, owner, t.keyring, await t.ownerKeys())).toEqual({ activated: 1, warnings: [] });
+    expect(await activatePending(owner.api, owner, t.keyring, await t.ownerKeys())).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     const revoked = await revokeInvite(owner.api, owner, t.keyring, rotated, inviteId);
     expect(revoked).toMatchObject({ needsRotation: false, currentEpoch: 3, membershipVersion: 5 });
     expect((await epochRecords(owner.api, t.vaultId))[2]!.members).toContain(dave.account.userId);
@@ -1383,6 +1390,7 @@ describe("roles, removal and transfer", () => {
     expect(await activatePending(hostile(owner.api, { log }), owner, ring, await memberKeys(o.owner, ring, o.vaultId))).toEqual({
       activated: 0,
       warnings: [],
+      keyChanges: [],
     });
     expect(writes(log)).toEqual([]);
     expect(log).toContain(`DELETE /vaults/${o.vaultId}/invites/${inviteId}`);
@@ -1442,6 +1450,7 @@ describe("roles, removal and transfer", () => {
     expect(await activatePending(owner.api, owner, other, await memberKeys(o.owner, other, o.vaultId))).toEqual({
       activated: 0,
       warnings: [],
+      keyChanges: [],
     });
     expect(await head(owner.api, o.vaultId)).toBe(1);
     expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
@@ -1474,6 +1483,7 @@ describe("roles, removal and transfer", () => {
     expect(await activatePending(watched, owner, ring, await memberKeys(o.owner, ring, o.vaultId))).toEqual({
       activated: 0,
       warnings: [],
+      keyChanges: [],
     });
     expect(marked).toBe(true);
     expect(writes(log)).toEqual([]);

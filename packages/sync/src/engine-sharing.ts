@@ -7,7 +7,7 @@ import type { SyncAccount } from "./account";
 import { SyncApiError, type SyncApi } from "./api";
 import { equalBytes } from "./crypto";
 import type { Keyring } from "./keyring";
-import { activatePending, rotateEpoch } from "./sharing";
+import { activatePending, rotateEpoch, type ChangedInvitee } from "./sharing";
 import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
 
 /** The server no longer knows this account as a member of the vault: it
@@ -114,10 +114,12 @@ export async function ownerDuties(
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
-): Promise<{ changed: boolean; warnings: string[] }> {
-  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys) return { changed: false, warnings: [] };
+): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[] }> {
+  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys) {
+    return { changed: false, warnings: [], keyChanges: [] };
+  }
   let current = keys;
   if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current);
-  const { activated, warnings } = await activatePending(api, account, keyring, current);
-  return { changed: current !== keys || activated > 0, warnings };
+  const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);
+  return { changed: current !== keys || activated > 0, warnings, keyChanges };
 }

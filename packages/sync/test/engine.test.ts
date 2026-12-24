@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
-import { b64u, canonicalJson, encrypt, newAccount, randomId, sha256, sign } from "../src/crypto";
+import { b64u, canonicalJson, encrypt, newAccount, randomBytes, randomId, sha256, sign } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine, type Activity, type SyncOptions } from "../src/engine";
-import { Keyring, MemoryKeyringVersionStore } from "../src/keyring";
+import { Keyring, MemoryKeyringVersionStore, safetyCode } from "../src/keyring";
 import type { KeysResponse } from "../src/protocol";
 import { CHANGE_DOMAIN } from "../src/records";
 import {
@@ -18,7 +18,7 @@ import {
 import type { VaultSyncState } from "../src/state";
 import { loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, snapshot, syncAll, type Device } from "./helpers/devices";
-import { addMember, memberOf, newUser as newAccountUser, rotate } from "./helpers/sharing";
+import { addMember, appendRecord, memberOf, newUser as newAccountUser, rotate } from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -582,8 +582,106 @@ describe("SyncEngine with roles", () => {
     expect(engine.keys?.members.has(member.account.userId)).toBe(true);
   });
 
+  it("reports an invitee's changed keys once, naming them, with both safety codes", async () => {
+    const { owner, vaultId } = await sharedVault();
+    await owner.engine!.stop();
+    const { member } = await invitee(owner, vaultId, "editor");
+    // Another device pinned other keys for this person earlier.
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    const earlier = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    ring.replacePin(member.account.userId, earlier, "safety-code");
+    await ring.save();
+
+    const seen: unknown[] = [];
+    const engine = await keyringEngine(owner, vaultId);
+    engine.on("sharing", (a) => seen.push(a));
+    await engine.syncNow();
+    await engine.syncNow();
+    const alert = {
+      kind: "key-changed",
+      vaultId,
+      userId: member.account.userId,
+      email: member.account.email,
+      pinnedCode: safetyCode(earlier.boxPublic, earlier.signPublic),
+      newCode: safetyCode(member.account.keys.boxPublic, member.account.keys.signPublic),
+    };
+    // Found by the first cycle (inside start), then once however many
+    // cycles see it again.
+    expect(engine.alerts).toEqual([alert]);
+    expect(seen).toEqual([]);
+    expect(await vaultStatus(member, vaultId)).toBe("pending");
+  });
+
+  it("emits a member's changed keys found by a rotation, with both safety codes", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const keys = await loadVaultKeys(owner.account.api, owner.account, vaultId);
+    const leaving = await newAccountUser(server, "leaving");
+    const staying = await newAccountUser(server, "staying");
+    await addMember(owner.account, vaultId, keys.epochs, leaving, "reader");
+    await addMember(owner.account, vaultId, keys.epochs, staying, "reader");
+    // A removal whose rotation did not happen: the next owner cycle rotates.
+    await appendRecord(owner.account, vaultId, "remove", memberOf(leaving), "reader");
+    await owner.engine!.stop();
+    // Another of the owner's devices pinned other keys for the one staying.
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    const earlier = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    ring.replacePin(staying.userId, earlier, "safety-code");
+    await ring.save();
+
+    const engine = await keyringEngine(owner, vaultId);
+    const seen: unknown[] = [];
+    engine.on("sharing", (a) => seen.push(a));
+    await engine.syncNow();
+    expect(engine.alerts).toEqual([
+      {
+        kind: "key-changed",
+        vaultId,
+        userId: staying.userId,
+        pinnedCode: safetyCode(earlier.boxPublic, earlier.signPublic),
+        newCode: safetyCode(staying.keys.boxPublic, staying.keys.signPublic),
+      },
+    ]);
+    expect(seen).toEqual([]);
+    expect(engine.keys?.needsRotation).toBe(true);
+  });
+
+  it("emits keyring disagreements its own saves find", async () => {
+    let before: (() => Promise<void>) | null = null;
+    const hooked: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (before && (init?.method ?? "GET") === "GET" && /\/vaults\/[^/]+\/invites$/.test(path)) {
+        const run = before;
+        before = null;
+        await run();
+      }
+      return fetch(input, init);
+    };
+    const { owner, vaultId, user } = await sharedVault(undefined, hooked);
+    await owner.engine!.stop();
+    const { member } = await invitee(owner, vaultId, "editor");
+    // While this device adds the member, another of the owner's devices
+    // pins other keys for them.
+    const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    before = async () => {
+      const phone = await device(server, user, "Owner phone");
+      const ring = await Keyring.load(phone.account.api, phone.account);
+      ring.pin(member.account.userId, other, "safety-code");
+      await ring.save();
+    };
+
+    const engine = await keyringEngine(owner, vaultId);
+    expect(before).toBeNull();
+    expect(engine.alerts).toContainEqual({ kind: "keyring-conflict", vaultId, conflicts: [member.account.userId], vaultConflicts: [] });
+    const seen: unknown[] = [];
+    engine.on("sharing", (a) => seen.push(a));
+    await engine.syncNow();
+    expect(seen).toEqual([]);
+  });
+
   it("syncs with the keyring when none could be loaded yet", async () => {
     const { owner, vaultId } = await sharedVault();
+    // Not activated meanwhile by the owner's polling engine.
+    await owner.engine!.stop();
     const { member } = await invitee(owner, vaultId, "editor");
     await member.state.save({ vaultId, serverUrl: member.account.api.baseUrl, cursor: 0, files: {}, pending: [] });
     const seen = new MemoryKeyringVersionStore();
