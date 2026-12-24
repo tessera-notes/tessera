@@ -250,7 +250,14 @@ export class SyncEngine {
   private stopped = false;
   private socketOpen = false;
   private running = false;
+  /** The highest seq a push notice named, once the server's head covers it
+   * (see `pull`). */
   private noticeSeq = 0;
+  /** Push notices received so far. */
+  private notices = 0;
+  /** A push notice said an invite was accepted: an owner device activates
+   * the new member in the next cycle. */
+  private inviteAccepted = false;
   private unsubscribe: (() => void) | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -338,7 +345,15 @@ export class SyncEngine {
     );
     this.unsubscribe = this.api.subscribe(
       [this.vaultId],
-      (_vault, seq) => {
+      (_vault, seq, event) => {
+        this.notices++;
+        if (event === "invite-accepted") {
+          // The head did not move: a cycle is wanted all the same.
+          this.inviteAccepted = true;
+          if (!this.running) void this.enqueue(false);
+          return;
+        }
+        if (event !== undefined) return;
         this.noticeSeq = Math.max(this.noticeSeq, seq);
         if (seq > this.st.cursor && !this.running) void this.enqueue(false);
       },
@@ -551,6 +566,7 @@ export class SyncEngine {
     }
     this.running = true;
     let ok = false;
+    this.inviteAccepted = false;
     this.setStatus({ state: "syncing" });
     try {
       await this.refreshKeys();
@@ -605,7 +621,7 @@ export class SyncEngine {
       await this.store.save(this.st);
       // Only after a successful cycle: a failing one (offline) retries on
       // the poll timer, never in a tight loop.
-      if (ok && this.noticeSeq > this.st.cursor && !this.stopped) void this.enqueue(false);
+      if (ok && (this.noticeSeq > this.st.cursor || this.inviteAccepted) && !this.stopped) void this.enqueue(false);
     }
   }
 
@@ -764,8 +780,13 @@ export class SyncEngine {
   // ----- pulling -----
 
   private async pull(): Promise<void> {
+    const notices = this.notices;
     for (;;) {
       const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500));
+      // A notice of a seq beyond the head the server reports, received
+      // before this pull, names nothing to fetch: it is dropped, so it does
+      // not start cycle after cycle. One received since may be newer.
+      if (this.notices === notices) this.noticeSeq = Math.min(this.noticeSeq, res.headSeq);
       const staleFolders = new Set<string>();
       for (const ch of res.changes) {
         await this.applySafely(ch, staleFolders);

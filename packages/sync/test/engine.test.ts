@@ -1663,3 +1663,59 @@ describe("SyncEngine when this device's sync choices change", () => {
     expect(b.engine!.conflicts).toEqual([]);
   });
 });
+
+// ----- smaller fixes from earlier reviews -----
+
+/** Wait until `fn` holds, checking every 20 ms, for at most `ms`. */
+async function until(fn: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  for (;;) {
+    if (await fn()) return true;
+    if (Date.now() > end) return false;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+
+describe("SyncEngine push notices", () => {
+  it("a notice above the head the server reports does not start cycle after cycle", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "a.md": "x\n" });
+    engines.push(a);
+    const vaultId = await createRemote(a);
+    await a.engine!.stop();
+    let notify: ((vaultId: string, seq: number) => void) | null = null;
+    a.account.api.subscribe = (_ids, onSeq) => {
+      notify = onSeq;
+      return () => {};
+    };
+    a.engine = new SyncEngine({
+      vault: a.vault, api: a.account.api, account: a.account, keys: await loadVaultKeys(a.account.api, a.account, vaultId),
+      state: a.state, deviceName: a.name, options: ALL_ON, debounceMs: 20, pollMs: 60_000,
+    });
+    await a.engine.start();
+    let cycles = 0;
+    a.engine.on("status", (s) => {
+      if ((s as { state: string }).state === "syncing") cycles++;
+    });
+    notify!(vaultId, 1_000_000);
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(cycles).toBeGreaterThan(0);
+    expect(cycles).toBeLessThanOrEqual(2);
+  });
+
+  it("an owner device activates an accepted invitee when told, without waiting for the poll", async () => {
+    const { owner, vaultId } = await sharedVault();
+    await owner.engine!.stop();
+    owner.engine = new SyncEngine({
+      vault: owner.vault, api: owner.account.api, account: owner.account, state: owner.state, deviceName: owner.name,
+      options: ALL_ON, keyring: await Keyring.load(owner.account.api, owner.account), vaultId, debounceMs: 20, pollMs: 60_000,
+    });
+    await owner.engine.start();
+    expect(await until(() => (owner.engine as unknown as { socketOpen: boolean }).socketOpen, 5000)).toBe(true);
+    // Settle the cycle the socket's opening started.
+    await owner.engine.syncNow();
+    const { member } = await invitee(owner, vaultId, "editor");
+    expect(await until(async () => (await vaultStatus(member, vaultId)) === "active", 5000)).toBe(true);
+  });
+});
