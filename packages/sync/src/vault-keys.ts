@@ -406,8 +406,9 @@ async function load(
   const needsRotation =
     newestVersion < takeoverVersion || lastRemoval > newestVersion || !(legacy || namesChain(newestRecord, newestVersion));
   let currentEpoch: number;
-  if (role === "pending" || needsRotation) {
-    // Reading only.
+  if (pendingKeys || needsRotation) {
+    // Reading only. A member added but not granted yet (pending keys) may
+    // lack an epoch made while it waited, the newest among them.
     currentEpoch = Math.max(...epochs.keys());
   } else {
     if (!epochs.has(newest)) throw new TrustError("No key for the vault's newest epoch");

@@ -752,6 +752,37 @@ describe("own vaults and interrupted activations", () => {
     expect(canWrite(done)).toBe(true);
   });
 
+  it("an added member waiting for its grant reads with the keys it holds", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const member = await memberDevice();
+    const ring = await Keyring.load(member.account.api, member.account);
+    await acceptInvite(member.account.api, member.account, ring, link);
+    // A new epoch while the member waits: sealed to members only.
+    const rotated = await rotateEpoch(owner.account.api, owner.account, keyring, keys);
+    expect(rotated.currentEpoch).toBe(2);
+
+    // Added, with the grant not made yet (it failed, or comes next).
+    const flaky = hostile(owner.account.api, {
+      intercept: (method, path) => (method === "POST" && path.endsWith("/grants") ? json({ error: "internal" }, 500) : undefined),
+    });
+    await expect(activatePending(flaky, owner.account, keyring, rotated)).rejects.toBeInstanceOf(SyncApiError);
+    expect(await head(owner.account.api, vaultId)).toBe(2);
+
+    // Only the keys the invite carried, for reading.
+    const waiting = await memberKeys(member, ring, vaultId);
+    expect(waiting).toMatchObject({ role: "editor", pendingKeys: true, currentEpoch: 1 });
+    expect([...waiting.epochs.keys()]).toEqual([1]);
+    expect(canWrite(waiting)).toBe(false);
+
+    const later = await Keyring.load(owner.account.api, owner.account);
+    const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId, later.pinFor(vaultId));
+    expect(await activatePending(owner.account.api, owner.account, later, fresh)).toEqual({ activated: 1, warnings: [] });
+    const done = await memberKeys(member, ring, vaultId);
+    expect(done).toMatchObject({ role: "editor", pendingKeys: false, currentEpoch: 2 });
+    expect(canWrite(done)).toBe(true);
+  });
+
   it("an invitee whose pinned keys changed is skipped with a warning", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");

@@ -629,8 +629,9 @@ export class SyncEngine {
       if (isFatal(e)) throw e;
       this.applying = false;
       if (!(this.st.failed ?? []).includes(ch.seq)) this.st.failed = [...(this.st.failed ?? []), ch.seq];
-      // Waiting for the keys is what a pending member does: no error.
-      if (e instanceof KeyNotHeldError && this.k.role === "pending") this.fileErrors.delete(`change ${ch.seq}`);
+      // Waiting for the keys is what a member not granted them yet does
+      // (pending, or added but not granted): no error.
+      if (e instanceof KeyNotHeldError && this.k.pendingKeys) this.fileErrors.delete(`change ${ch.seq}`);
       else this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
