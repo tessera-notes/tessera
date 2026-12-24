@@ -6,7 +6,15 @@ import { connectExistingVault, connectNewVault, SyncEngine, type Activity, type 
 import { Keyring, MemoryKeyringVersionStore } from "../src/keyring";
 import type { KeysResponse } from "../src/protocol";
 import { CHANGE_DOMAIN } from "../src/records";
-import { acceptInvite, changeRole, createInvite, parseInviteLink, removeMember, transferOwnership } from "../src/sharing";
+import {
+  acceptInvite,
+  changeRole,
+  createInvite,
+  parseInviteLink,
+  removeMember,
+  rotateEpoch,
+  transferOwnership,
+} from "../src/sharing";
 import type { VaultSyncState } from "../src/state";
 import { loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, snapshot, syncAll, type Device } from "./helpers/devices";
@@ -540,6 +548,40 @@ describe("SyncEngine with roles", () => {
     await owner.engine!.syncNow();
     expect(await owner.adapter.read("from-member.md")).toBe("written while pending\n");
     expect(await owner.adapter.read("hello.md")).toBe("hi from the owner\nand the member\n");
+  });
+
+  it("a pending member gets changes made under a key it receives at activation", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    await owner.engine!.stop();
+    const { member } = await invitee(owner, vaultId, "editor");
+    const engine = await keyringEngine(member, vaultId);
+    expect(engine.status.role).toBe("pending");
+
+    // While the member waits, the owner makes a new epoch (sealed to the
+    // members only) and writes with it from a device that activates no one.
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    const rotated = await rotateEpoch(owner.account.api, owner.account, ring, keys);
+    expect(rotated.currentEpoch).toBe(2);
+    const phone = await device(server, user, "Owner phone");
+    engines.push(phone);
+    await joinRemote(phone, vaultId);
+    await phone.vault.create("new-epoch.md", "written under epoch 2\n");
+    await phone.engine!.syncNow();
+    expect((await owner.account.api.changes(vaultId, 0)).changes.some((c) => c.epoch === 2)).toBe(true);
+
+    // The member cannot read it yet, and does not take it for a forgery.
+    await engine.syncNow();
+    expect(engine.rejected).toEqual([]);
+    expect(await member.adapter.exists("new-epoch.md")).toBe(false);
+
+    // Once activated, the member has the key and the change.
+    await keyringEngine(owner, vaultId);
+    expect(await vaultStatus(member, vaultId)).toBe("active");
+    await engine.syncNow();
+    expect(engine.status.role).toBe("editor");
+    expect(engine.rejected).toEqual([]);
+    expect(engine.status.errors).toEqual([]);
+    expect(await member.adapter.read("new-epoch.md")).toBe("written under epoch 2\n");
   });
 
   it("reader cannot upload and converges", async () => {

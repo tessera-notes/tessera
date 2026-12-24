@@ -147,6 +147,16 @@ function stopsCycle(e: unknown): boolean {
   );
 }
 
+/** A change is encrypted under a verified epoch whose key this account does
+ * not hold yet: a pending member receives every key at activation. Not a
+ * forgery, so the change is retried instead of rejected. */
+class KeyNotHeldError extends Error {
+  constructor(epoch: number) {
+    super(`The key for epoch ${epoch} has not reached this device yet`);
+    this.name = "KeyNotHeldError";
+  }
+}
+
 /** Without a keyring, own-vault keys are reloaded at least this often. */
 const KEYS_EVERY = 10;
 
@@ -619,7 +629,9 @@ export class SyncEngine {
       if (isFatal(e)) throw e;
       this.applying = false;
       if (!(this.st.failed ?? []).includes(ch.seq)) this.st.failed = [...(this.st.failed ?? []), ch.seq];
-      this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
+      // Waiting for the keys is what a pending member does: no error.
+      if (e instanceof KeyNotHeldError && this.k.role === "pending") this.fileErrors.delete(`change ${ch.seq}`);
+      else this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
   }
@@ -645,7 +657,8 @@ export class SyncEngine {
   }
 
   /** Check a change's signature, author role, epoch and hashes (design
-   * 6.3a). Returns its decrypted meta and content, or null if rejected. */
+   * 6.3a). Returns its decrypted meta and content, or null if rejected.
+   * Throws `KeyNotHeldError` for a verified epoch whose key is not here. */
   private async verifyChange(ch: RemoteChange): Promise<{ meta: FileMeta; content: Uint8Array | null } | null> {
     if (!this.k.membersAt.has(ch.membershipVersion) || !this.k.epochs.has(ch.epoch)) {
       try {
@@ -656,6 +669,7 @@ export class SyncEngine {
         return null;
       }
     }
+    if (this.k.epochSigners.has(ch.epoch) && !this.k.epochs.has(ch.epoch)) throw new KeyNotHeldError(ch.epoch);
     const record = await verifyRecord(this.k, ch, (blobId) => this.api.getBlob(this.vaultId, blobId));
     if (!record.ok) return this.reject(ch, record.reason), null;
     const opened = openContent(this.k, ch, record.meta, record.contentCt);
