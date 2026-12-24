@@ -10,8 +10,15 @@ export interface SyncedFile {
   base?: string;
   deleted?: boolean;
   mtime?: number;
-  /** Known on the server but never written here (its category is off). */
+  /** Known on the server but not written here (its category or folder is
+   * off). */
   absent?: boolean;
+  /** On an `absent` file this device still has: what it last synced for it,
+   * the starting point once it syncs here again. */
+  here?: { path: string; version: number; sha256: string; base?: string };
+  /** Left out by this device's sync choices: not compared with the disk, so
+   * nothing done to it here meanwhile is uploaded. */
+  outOfScope?: boolean;
 }
 
 export interface PendingChange {

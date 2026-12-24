@@ -120,7 +120,9 @@ export interface EngineOptions {
   pollMs?: number;
 }
 
-type EngineEvent = "status" | "activity" | "error" | "sharing";
+/** `options` carries the new `SyncOptions` when a local rename moved an
+ * excluded folder, for the app to save. */
+type EngineEvent = "status" | "activity" | "error" | "sharing" | "options";
 
 interface LocalEntry {
   path: string;
@@ -210,6 +212,8 @@ export class SyncEngine {
   private readonly store: SyncState;
   private readonly deviceName: string;
   private options: SyncOptions;
+  /** Choices set but not applied yet (they apply between cycles). */
+  private readonly queuedOptions = new Set<{ options: SyncOptions }>();
   private readonly useKeyring: boolean;
   private readonly keyringSeen: KeyringVersionStore | undefined;
   /** Loaded afresh at the start of every cycle. */
@@ -317,6 +321,7 @@ export class SyncEngine {
       files: {},
       pending: [],
     };
+    this.markOutOfScope();
     // Hashes from the last session, so a restart does not re-read every file.
     for (const [path, h] of Object.entries(this.st.hashes ?? {})) this.hashCache.set(path, h);
     const v = this.vault;
@@ -379,12 +384,58 @@ export class SyncEngine {
 
   /** Change this device's sync choices (design 8.6), between cycles. Files
    * of a category or folder switched on are downloaded; files newly left
-   * out stay on disk and are no longer uploaded. */
+   * out stay on disk and are no longer uploaded, whatever is done to them. */
   setOptions(options: SyncOptions): Promise<void> {
+    const queued = { options };
+    this.queuedOptions.add(queued);
     this.chain = this.chain.then(() => {
-      this.options = options;
+      this.queuedOptions.delete(queued);
+      const before = this.options;
+      this.options = queued.options;
+      this.markOutOfScope(before);
     });
     return this.enqueue(false);
+  }
+
+  /** Flag the files the choices leave out. `before`: the choices replaced,
+   * so a file moved here into a folder excluded just now is flagged too. */
+  private markOutOfScope(before?: SyncOptions) {
+    if (!this.st) return;
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (e.deleted || e.absent) continue;
+      const lp = this.localPathOf(id);
+      if (!this.syncable(e.path, e.kind) || (before && !this.syncable(lp, e.kind) && shouldSync(lp, e.kind, before, this.configDir))) {
+        e.outOfScope = true;
+      }
+    }
+  }
+
+  /** Whether a tracked file syncs here: both where the server has it and
+   * where it is on this device. */
+  private inScope(id: string, e: SyncedFile): boolean {
+    return this.syncable(e.path, e.kind) && this.syncable(this.localPathOf(id), e.kind);
+  }
+
+  /** Excluded folders follow a rename made here, so that nothing in them
+   * starts uploading under the new name. */
+  private followExcludedFolders(from: string, to: string) {
+    const follow = (options: SyncOptions): SyncOptions => {
+      let moved = false;
+      const excludedFolders = options.excludedFolders.map((f) => {
+        const folder = f.replace(/\/+$/, "");
+        if (folder !== from && !folder.startsWith(from + "/")) return f;
+        moved = true;
+        return to + folder.slice(from.length);
+      });
+      return moved ? { ...options, excludedFolders } : options;
+    };
+    for (const q of this.queuedOptions) q.options = follow(q.options);
+    const next = follow(this.options);
+    if (next === this.options) return;
+    this.markOutOfScope();
+    this.options = next;
+    // The newest choices, for the app to save.
+    this.emit("options", [...this.queuedOptions].at(-1)?.options ?? next);
   }
 
   private enqueue(flush: boolean): Promise<void> {
@@ -400,6 +451,8 @@ export class SyncEngine {
   }
 
   private onLocalRename(file: TAbstractFile, oldPath: string) {
+    // Whatever else is going on: sync itself never renames a folder.
+    if (file instanceof TFolder) this.followExcludedFolders(oldPath, file.path);
     if (this.applying || !this.st) return;
     // A local copy keeps its exclusion under its new name.
     if (this.st.localOnly) {
@@ -408,7 +461,7 @@ export class SyncEngine {
       );
     }
     for (const [id, e] of Object.entries(this.st.files)) {
-      if (e.deleted) continue;
+      if (e.deleted && !e.here) continue;
       const lp = this.localPathOf(id);
       if (lp === oldPath) this.setPendingPath(id, file.path);
       else if (lp.startsWith(oldPath + "/")) this.setPendingPath(id, file.path + lp.slice(oldPath.length));
@@ -434,13 +487,14 @@ export class SyncEngine {
   }
 
   private localPathOf(fileId: string): string {
-    return this.pendingPathOf(fileId) ?? this.st.files[fileId]!.path;
+    const e = this.st.files[fileId]!;
+    return this.pendingPathOf(fileId) ?? e.here?.path ?? e.path;
   }
 
   private setPendingPath(fileId: string, path: string) {
     this.st.pending = this.st.pending.filter((p) => p.fileId !== fileId);
     const entry = this.st.files[fileId];
-    if (entry && entry.path === path) return;
+    if (entry && (entry.here?.path ?? entry.path) === path) return;
     this.st.pending.push({ fileId, path, op: "upsert", queuedAt: this.now() });
   }
 
@@ -649,12 +703,31 @@ export class SyncEngine {
     this.emit("sharing", a);
   }
 
-  /** Files known but never written here because their category or folder
-   * was off: once synced again, fetch the newest version that verifies. */
-  private async downloadReenabled(): Promise<void> {
+  /** A file left out by the choices that syncs again: compared with the disk
+   * as before, unless it is gone from here, which is no deletion: it is
+   * downloaded again. */
+  private async takeBackIntoScope(): Promise<void> {
     for (const [id, e] of Object.entries(this.st.files)) {
-      if (!e.absent || !this.syncable(e.path, e.kind)) continue;
-      if (e.deleted) {
+      if (!e.outOfScope) continue;
+      if (!e.deleted) {
+        if (!this.inScope(id, e)) continue;
+        if (!(await this.readLocal(this.localPathOf(id)))) {
+          e.absent = true;
+          this.clearPending(id);
+        }
+      }
+      delete e.outOfScope;
+    }
+  }
+
+  /** Files not written here because their category or folder was off: once
+   * synced again, fetch the newest version that verifies. One this device
+   * still has takes it as any change since what was last synced here. */
+  private async downloadReenabled(): Promise<void> {
+    await this.takeBackIntoScope();
+    for (const [id, e] of Object.entries(this.st.files)) {
+      if (!e.absent || !this.inScope(id, e)) continue;
+      if (e.deleted && !e.here) {
         delete e.absent;
         continue;
       }
@@ -666,11 +739,12 @@ export class SyncEngine {
           .filter((c) => c.fileId === id && c.version >= e.version)
           .sort((a, b) => b.version - a.version);
         for (const ch of versions) {
-          delete this.st.files[id];
+          if (e.here) this.st.files[id] = { ...e.here, kind: e.kind };
+          else delete this.st.files[id];
           try {
             done = await this.applyRemote(ch, stale);
           } finally {
-            this.st.files[id] ??= e;
+            if (!done) this.st.files[id] = e;
           }
           if (done) break;
         }
@@ -771,24 +845,47 @@ export class SyncEngine {
 
   /** Apply one change; false when it was rejected. */
   private async applyRemote(ch: RemoteChange, staleFolders: Set<string>): Promise<boolean> {
-    const prev = this.st.files[ch.fileId];
+    let prev = this.st.files[ch.fileId];
     if (prev && prev.version >= ch.version) return true;
     const verified = await this.verifyChange(ch);
     if (!verified) return false;
     const { meta, content } = verified;
+    // Left out, and moved here into what is left out: the server's path
+    // does not say where it is.
+    const held = !!prev?.outOfScope && this.localPathOf(ch.fileId) !== prev.path && !this.syncable(this.localPathOf(ch.fileId), prev.kind);
+    const absent = prev;
     this.applying = true;
     try {
-      if (!this.syncable(meta.path, meta.kind) && !(prev && this.syncable(prev.path, prev.kind))) {
-        // A category switched off on this device: track it, never touch it.
-        this.st.files[ch.fileId] = { path: meta.path, version: ch.version, sha256: meta.sha256 ?? "", kind: meta.kind, deleted: ch.deleted, absent: true };
+      if (held || (!this.syncable(meta.path, meta.kind) && !(prev && this.syncable(prev.path, prev.kind)))) {
+        // Switched off on this device: track it, never touch it, and keep
+        // what was last synced for a file still here.
+        let here = prev?.absent ? prev.here : undefined;
+        if (prev && !prev.absent && !prev.deleted && prev.kind === "file" && (await this.readLocal(this.localPathOf(ch.fileId)))?.kind === "file") {
+          here = { path: prev.path, version: prev.version, sha256: prev.sha256, ...(prev.base !== undefined ? { base: prev.base } : {}) };
+        }
+        this.st.files[ch.fileId] = {
+          path: meta.path,
+          version: ch.version,
+          sha256: meta.sha256 ?? "",
+          kind: meta.kind,
+          deleted: ch.deleted,
+          absent: true,
+          ...(here ? { here } : {}),
+        };
         return true;
       }
+      // Moved on another device out of what is off here: apply it to the
+      // copy this device still has.
+      if (prev?.absent && prev.here) prev = this.st.files[ch.fileId] = { ...prev.here, kind: prev.kind };
       // A local copy in the way of a remote file moves aside.
       if (!ch.deleted && this.isLocalOnly(meta.path)) await this.keepLocalOnly(meta.path);
       if (this.k.role === "reader") await this.keepLocalEdits(ch, meta, prev);
       if (ch.deleted) await this.applyDelete(ch, meta, prev, staleFolders);
       else if (meta.kind === "folder") await this.applyFolder(ch, meta, prev, staleFolders);
       else await this.applyFile(ch, meta, content!, prev);
+    } catch (e) {
+      if (absent?.here) this.st.files[ch.fileId] = absent;
+      throw e;
     } finally {
       this.applying = false;
     }
@@ -838,7 +935,7 @@ export class SyncEngine {
    * are files in the config folder. */
   private async putBackReaderEdits(flush: boolean): Promise<void> {
     const all = Object.entries(this.st.files).filter(
-      ([, e]) => !e.deleted && !e.absent && e.kind === "file" && this.syncable(e.path, "file"),
+      ([, e]) => !e.deleted && !e.absent && !e.outOfScope && e.kind === "file" && this.syncable(e.path, "file"),
     );
     const local = await this.scanLocal();
     if (all.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
@@ -1243,7 +1340,7 @@ export class SyncEngine {
     const claimed = new Set<string>();
     const missing: string[] = [];
     for (const [id, e] of Object.entries(this.st.files)) {
-      if (!this.syncable(e.path, e.kind)) continue;
+      if (e.outOfScope || !this.syncable(e.path, e.kind)) continue;
       const lp = this.localPathOf(id);
       const l = local.get(lp);
       if (e.absent) {
@@ -1307,7 +1404,7 @@ export class SyncEngine {
     let ops = this.reconcile(local);
     // A vault folder that is suddenly empty (an unmounted drive, a broken
     // folder) must not delete everything on every device.
-    const liveFiles = Object.values(this.st.files).filter((e) => !e.deleted && !e.absent && e.kind === "file" && this.syncable(e.path, "file")).length;
+    const liveFiles = Object.values(this.st.files).filter((e) => !e.deleted && !e.absent && !e.outOfScope && e.kind === "file" && this.syncable(e.path, "file")).length;
     const localFiles = [...local.values()].filter((l) => l.kind === "file").length;
     if (localFiles === 0 && liveFiles >= 3) {
       ops = ops.filter((op) => !op.deleted);

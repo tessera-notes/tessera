@@ -1506,3 +1506,120 @@ describe("SyncEngine.fileIdOf", () => {
     expect(a.engine!.fileIdOf("b.md")).toBeNull();
   });
 });
+
+describe("SyncEngine when this device's sync choices change", () => {
+  const without = (...excludedFolders: string[]) => ({ ...ALL_ON, excludedFolders });
+  const noImages = { ...ALL_ON, categories: { ...ALL_ON.categories, images: false } };
+
+  async function deletions(d: Device, vaultId: string) {
+    return (await d.account.api.changes(vaultId, 0)).changes.filter((c) => c.deleted).length;
+  }
+
+  async function synced(files: Record<string, string>) {
+    const p = await pair(files);
+    await p.b.engine!.syncNow();
+    return p;
+  }
+
+  const drop = (d: Device, path: string) => d.vault.delete(d.vault.getFileByPath(path)!);
+  const change = (d: Device, path: string, content: string) => d.vault.modify(d.vault.getFileByPath(path)!, content);
+
+  it.each([
+    ["a folder is excluded", without("Big"), "Big/one.md"],
+    ["a category is off", noImages, "p.png"],
+  ])("files deleted while %s come back instead of being deleted everywhere", async (_name, off, path) => {
+    const { a, b, vaultId } = await synced({ "Big/one.md": "one\n", "p.png": "png bytes", "keep.md": "k\n", "x.md": "x\n" });
+    const before = await text(a, path);
+    await b.engine!.setOptions(off);
+    await drop(b, path);
+    await b.engine!.syncNow();
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await deletions(a, vaultId)).toBe(0);
+    expect(await text(a, path)).toBe(before);
+    expect(await text(b, path)).toBe(before);
+  });
+
+  it("including a folder again takes the newer version of an unchanged file", async () => {
+    const { a, b } = await synced({ "W/n.md": "line one\n", "k.md": "k\n" });
+    await b.engine!.setOptions(without("W"));
+    await change(a, "W/n.md", "line one\nline two\n");
+    await syncAll(a, b);
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await text(a, "W/n.md")).toBe("line one\nline two\n");
+    expect(await text(b, "W/n.md")).toBe("line one\nline two\n");
+    expect((await b.adapter.list("W")).files).toEqual(["W/n.md"]);
+    expect(b.engine!.conflicts).toEqual([]);
+  });
+
+  it("including a folder again merges a file edited on both devices", async () => {
+    const { a, b } = await synced({ "W/n.md": "l1\nl2\nl3\n", "k.md": "k\n" });
+    await b.engine!.setOptions(without("W"));
+    await change(a, "W/n.md", "L1\nl2\nl3\n");
+    await change(b, "W/n.md", "l1\nl2\nL3\n");
+    await syncAll(a, b);
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await text(a, "W/n.md")).toBe("L1\nl2\nL3\n");
+    expect(await text(b, "W/n.md")).toBe("L1\nl2\nL3\n");
+    expect(b.engine!.conflicts).toEqual([]);
+  });
+
+  it("turning a category on again takes a newer attachment without a conflict copy", async () => {
+    const { a, b } = await synced({ "p.png": "old bytes", "k.md": "k\n" });
+    await b.engine!.setOptions(noImages);
+    await change(a, "p.png", "new bytes");
+    await syncAll(a, b);
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await text(a, "p.png")).toBe("new bytes");
+    expect(await text(b, "p.png")).toBe("new bytes");
+    expect(b.engine!.conflicts).toEqual([]);
+  });
+
+  it("including a folder again does not bring back a file deleted elsewhere", async () => {
+    const { a, b } = await synced({ "W/n.md": "note\n", "k.md": "k\n" });
+    await b.engine!.setOptions(without("W"));
+    await drop(a, "W/n.md");
+    await syncAll(a, b);
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await a.adapter.exists("W/n.md")).toBe(false);
+    expect(await b.adapter.exists("W/n.md")).toBe(false);
+  });
+
+  it.each([
+    ["the folder itself", "Priv", "Priv", "Private", "Private"],
+    ["a folder above it", "Top/Priv", "Top", "Moved", "Moved/Priv"],
+  ])("an exclusion follows a rename of %s", async (_name, excluded, from, to, after) => {
+    const { a, b, vaultId } = await synced({ [`${excluded}/x.md`]: "x\n", "k.md": "k\n" });
+    const seen: SyncOptions[] = [];
+    b.engine!.on("options", (o) => seen.push(o as SyncOptions));
+    await b.engine!.setOptions(without(excluded));
+    await b.vault.create(`${excluded}/secret.md`, "secret on phone\n");
+    await b.engine!.syncNow();
+    await b.vault.rename(b.vault.getFolderByPath(from)!, to);
+    await syncAll(b, a);
+    expect(seen.at(-1)?.excludedFolders).toEqual([after]);
+    expect(await a.adapter.exists(`${after}/secret.md`)).toBe(false);
+    expect(await a.adapter.exists(`${after}/x.md`)).toBe(false);
+    expect(await text(a, `${excluded}/x.md`)).toBe("x\n");
+    expect(await deletions(a, vaultId)).toBe(0);
+
+    // A change from elsewhere to the old path neither writes into the
+    // excluded folder nor turns into a deletion.
+    await change(a, `${excluded}/x.md`, "x changed\n");
+    await syncAll(a, b);
+    expect(await text(b, `${after}/x.md`)).toBe("x\n");
+    expect(await deletions(a, vaultId)).toBe(0);
+    expect(await text(a, `${excluded}/x.md`)).toBe("x changed\n");
+
+    // Included again, the move and the files reach the other device.
+    await b.engine!.setOptions(ALL_ON);
+    await syncAll(b, a);
+    expect(await text(a, `${after}/secret.md`)).toBe("secret on phone\n");
+    expect(await text(a, `${after}/x.md`)).toBe("x changed\n");
+    expect(await text(b, `${after}/x.md`)).toBe("x changed\n");
+  });
+});
