@@ -1141,7 +1141,8 @@ export class SyncEngine {
 
   // ----- pushing -----
 
-  /** Compare disk with the synced state and decide what to upload. */
+  /** Compare disk with the synced state and decide what to upload. A synced
+   * file found at another path has its queued path updated to it. */
   private reconcile(local: Map<string, LocalEntry>): Op[] {
     const ops: Op[] = [];
     const claimed = new Set<string>();
@@ -1185,6 +1186,9 @@ export class SyncEngine {
       });
       if (i >= 0) {
         const id = missing.splice(i, 1)[0]!;
+        // Moved while no event reached the engine: the queue names the
+        // path it is at now, so the upload there clears it.
+        this.setPendingPath(id, p);
         ops.push({ fileId: id, path: p, kind: l.kind, deleted: false, baseVersion: this.st.files[id]!.version, local: l });
       } else {
         ops.push({ fileId: randomId(), path: p, kind: l.kind, deleted: false, baseVersion: 0, local: l });

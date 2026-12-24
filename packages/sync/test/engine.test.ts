@@ -155,6 +155,31 @@ describe("SyncEngine", () => {
     expect((await b.adapter.stat("c/d.md"))!.mtime).toBe(before.d);
   });
 
+  it("a queued move followed by another while stopped uploads once", async () => {
+    const { a, b, vaultId } = await pair({ "x.md": "the note\n" });
+    await b.engine!.syncNow();
+    // Moved while the engine runs (queued), then moved again while it is
+    // stopped (as while removed from a vault, or the app closed).
+    await a.vault.rename(a.vault.getFileByPath("x.md")!, "y.md");
+    await a.engine!.stop();
+    expect((await a.state.load(vaultId))!.pending.map((p) => p.path)).toEqual(["y.md"]);
+    await a.vault.rename(a.vault.getFileByPath("y.md")!, "z.md");
+
+    const again = new SyncEngine({
+      vault: a.vault, api: a.account.api, account: a.account, keys: await loadVaultKeys(a.account.api, a.account, vaultId),
+      state: a.state, deviceName: a.name, options: ALL_ON, ...fast,
+    });
+    a.engine = again;
+    await again.start();
+    await again.syncNow();
+    await again.syncNow();
+    const versions = (await a.account.api.changes(vaultId, 0)).changes.filter((c) => c.userId === a.account.userId);
+    expect(versions.map((c) => c.version)).toEqual([1, 2]);
+    expect((await a.state.load(vaultId))!.pending).toEqual([]);
+    await b.engine!.syncNow();
+    expect(Object.keys(await snapshot(b.adapter))).toEqual(["z.md"]);
+  });
+
   it("queue survives restart and retries", async () => {
     const user = await newUser(server);
     let failCommits = true;
