@@ -5,7 +5,7 @@
 import { mergeText, TFile, TFolder, type EventRef, type TAbstractFile, type Vault } from "@tessera-notes/core";
 import type { SyncAccount } from "./account";
 import { SyncApi, SyncApiError } from "./api";
-import { b64u, canonicalJson, decrypt, encrypt, fromB64u, randomId, sha256, sign, verify } from "./crypto";
+import { b64u, canonicalJson, encrypt, randomId, sha256, sign } from "./crypto";
 import {
   asMember,
   ChainRollbackError,
@@ -18,7 +18,6 @@ import { Keyring, MemoryKeyringVersionStore, type KeyringVersionStore } from "./
 import {
   conflictCopyPath,
   isMergeable,
-  isSafePath,
   localCopyPath,
   numberedPath,
   shouldSync,
@@ -28,6 +27,7 @@ import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import type { SyncedFile, SyncState, VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
+import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
 export { ChainRollbackError, RemovedError } from "./engine-sharing";
@@ -656,51 +656,11 @@ export class SyncEngine {
         return null;
       }
     }
-    const members = this.k.membersAt.get(ch.membershipVersion);
-    const author = members?.get(ch.userId);
-    if (!author) return this.reject(ch, "author is not a member"), null;
-    if (author.role !== "owner" && author.role !== "editor") return this.reject(ch, "author cannot write"), null;
-    const key = this.k.epochs.get(ch.epoch);
-    if (!key) return this.reject(ch, "unknown key epoch"), null;
-    // A change cannot predate the epoch that encrypts it.
-    const signedAt = this.k.epochSigners.get(ch.epoch);
-    if (signedAt === undefined || ch.membershipVersion < signedAt) return this.reject(ch, "older than its key epoch"), null;
-    if (ch.version !== ch.baseVersion + 1) return this.reject(ch, "bad version"), null;
-    const metaCt = fromB64u(ch.meta);
-    let contentCt: Uint8Array | null = null;
-    if (ch.contentBlobId) contentCt = await this.api.getBlob(this.vaultId, ch.contentBlobId);
-    const record: ChangeRecord = {
-      vaultId: this.vaultId,
-      fileId: ch.fileId,
-      version: ch.version,
-      baseVersion: ch.baseVersion,
-      epoch: ch.epoch,
-      deleted: ch.deleted,
-      metaHash: b64u(sha256(metaCt)),
-      contentHash: contentCt ? b64u(sha256(contentCt)) : null,
-      userId: ch.userId,
-      membershipVersion: ch.membershipVersion,
-    };
-    if (!verify(CHANGE_DOMAIN, record, fromB64u(ch.signature), author.signPublic)) {
-      return this.reject(ch, "bad signature"), null;
-    }
-    let meta: FileMeta;
-    try {
-      meta = JSON.parse(new TextDecoder().decode(decrypt(key, metaCt, `${this.vaultId}|${ch.fileId}|${ch.version}`))) as FileMeta;
-    } catch {
-      return this.reject(ch, "metadata does not decrypt"), null;
-    }
-    if (!isSafePath(meta.path) || (meta.kind !== "file" && meta.kind !== "folder")) return this.reject(ch, "bad path"), null;
-    if (ch.deleted || meta.kind === "folder") return { meta, content: null };
-    if (!contentCt || meta.blobId !== ch.contentBlobId) return this.reject(ch, "content missing"), null;
-    let content: Uint8Array;
-    try {
-      content = decrypt(key, contentCt, `${this.vaultId}|${ch.fileId}|${meta.blobId}`);
-    } catch {
-      return this.reject(ch, "content does not decrypt"), null;
-    }
-    if (b64u(sha256(content)) !== meta.sha256) return this.reject(ch, "content hash mismatch"), null;
-    return { meta, content };
+    const record = await verifyRecord(this.k, ch, (blobId) => this.api.getBlob(this.vaultId, blobId));
+    if (!record.ok) return this.reject(ch, record.reason), null;
+    const opened = openContent(this.k, ch, record.meta, record.contentCt);
+    if (!opened.ok) return this.reject(ch, opened.reason), null;
+    return { meta: record.meta, content: opened.content };
   }
 
   /** Apply one change; false when it was rejected. */
