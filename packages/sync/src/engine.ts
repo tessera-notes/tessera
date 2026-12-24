@@ -200,6 +200,8 @@ export class SyncEngine {
   private hashCache = new Map<string, { mtime: number; size: number; sha: string }>();
   private hashesDirty = false;
   private oversized = new Map<string, string>();
+  /** Paths whose last commit the server refused, reported in `fileErrors`. */
+  private refused = new Set<string>();
   private fileErrors = new Map<string, string>();
   private applying = false;
   private started = false;
@@ -1220,6 +1222,13 @@ export class SyncEngine {
     } else {
       this.fileErrors.delete("");
     }
+    // A refusal is reported while its path still has something to upload.
+    const wanted = new Set(ops.map((op) => op.path));
+    for (const path of [...this.refused]) {
+      if (wanted.has(path)) continue;
+      this.refused.delete(path);
+      this.fileErrors.delete(path);
+    }
     let deferred = false;
     if (!flush) {
       const now = this.now();
@@ -1259,6 +1268,7 @@ export class SyncEngine {
         if (r.ok) {
           committed = true;
           this.fileErrors.delete(op.path);
+          this.refused.delete(op.path);
           this.st.files[op.fileId] = { ...entry, version: r.version! };
           if (this.pendingPathOf(op.fileId) === op.path || op.deleted) this.clearPending(op.fileId);
           this.lastEdit.delete(op.path);
@@ -1268,6 +1278,7 @@ export class SyncEngine {
           stale = true;
         } else {
           this.fileErrors.set(op.path, `The server refused this file (${r.error})`);
+          this.refused.add(op.path);
         }
       });
       batch.length = 0;

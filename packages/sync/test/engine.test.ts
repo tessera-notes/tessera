@@ -180,6 +180,33 @@ describe("SyncEngine", () => {
     expect(Object.keys(await snapshot(b.adapter))).toEqual(["z.md"]);
   });
 
+  it("a refusal stops being reported once its file needs no upload", async () => {
+    const user = await newUser(server);
+    let refuse = false;
+    const refusing: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (!refuse || !String(input).endsWith("/commit")) return res;
+      const { results } = (await res.json()) as { results: { fileId: string }[] };
+      // As after a demotion the keys had not caught up with yet.
+      const refused = results.map((r) => ({ fileId: r.fileId, ok: false, error: "forbidden" }));
+      return new Response(JSON.stringify({ results: refused }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const a = await device(server, user, "Laptop", {}, refusing);
+    engines.push(a);
+    await createRemote(a);
+    refuse = true;
+    await a.vault.create("n.md", "refused\n");
+    await a.engine!.syncNow();
+    expect(a.engine!.status.errors).toEqual([{ path: "n.md", message: "The server refused this file (forbidden)" }]);
+
+    // The file goes away: nothing is left to upload, and nothing to report.
+    refuse = false;
+    await a.vault.delete(a.vault.getFileByPath("n.md")!);
+    await a.engine!.syncNow();
+    expect(a.engine!.status.errors).toEqual([]);
+    expect(a.engine!.status.state).toBe("idle");
+  });
+
   it("queue survives restart and retries", async () => {
     const user = await newUser(server);
     let failCommits = true;
