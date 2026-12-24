@@ -190,6 +190,11 @@ class KeyNotHeldError extends Error {
 
 const WAITING_FOR_KEYS = "Waiting for the key to this vault's newest changes";
 
+const STILL_STALE = "Another device kept changing this file while it uploaded, so it is not uploaded yet. The next sync tries again.";
+
+/** Push rounds in one cycle: commits refused as stale pull and try again. */
+const PUSH_ROUNDS = 6;
+
 /** Without a keyring, own-vault keys are reloaded at least this often. */
 const KEYS_EVERY = 10;
 
@@ -580,13 +585,21 @@ export class SyncEngine {
       await this.downloadReenabled();
       await this.pull();
       if (this.k.role === "reader") await this.putBackReaderEdits(flush);
-      for (let round = 0; round < 6; round++) {
+      let stuck: string[] = [];
+      for (let round = 0; round < PUSH_ROUNDS; round++) {
         const { stale, deferred, committed } = await this.push(flush);
         if (deferred) this.schedule();
         // Pull again to move the cursor past our own commits (and anything
         // that raced them), so their push notices need no extra cycle.
-        if (stale || committed) await this.pull();
-        if (!stale) break;
+        if (stale.length || committed) await this.pull();
+        stuck = stale;
+        if (!stale.length) break;
+      }
+      // Still stale after the last round: reported (until it uploads or
+      // needs no upload) rather than shown as synced.
+      for (const path of stuck) {
+        this.fileErrors.set(path, STILL_STALE);
+        this.refused.add(path);
       }
       this.status.errors = [
         ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
@@ -1426,7 +1439,8 @@ export class SyncEngine {
     });
   }
 
-  private async push(flush: boolean): Promise<{ stale: boolean; deferred: boolean; committed: boolean }> {
+  /** `stale`: the paths whose commit was refused as stale. */
+  private async push(flush: boolean): Promise<{ stale: string[]; deferred: boolean; committed: boolean }> {
     const local = await this.scanLocal();
     let ops = this.reconcile(local);
     // A vault folder that is suddenly empty (an unmounted drive, a broken
@@ -1465,16 +1479,16 @@ export class SyncEngine {
       }
     }
     this.setStatus({ pending: ops.length });
-    if (ops.length === 0) return { stale: false, deferred, committed: false };
+    if (ops.length === 0) return { stale: [], deferred, committed: false };
     // Encrypt only with the newest epoch, and only in a role that writes.
     if (!this.keysFresh && this.canReload()) await this.reloadKeys();
     // Pending, a reader, or waiting for the owner's new epoch: the edits
     // stay on disk and upload once the keys allow it.
-    if (!canWrite(this.k)) return { stale: false, deferred, committed: false };
+    if (!canWrite(this.k)) return { stale: [], deferred, committed: false };
 
     const epoch = this.k.currentEpoch;
     const key = this.k.epochs.get(epoch)!;
-    let stale = false;
+    const stale: string[] = [];
     let committed = false;
     const batch: { op: Op; change: ChangeInput; entry: SyncedFile }[] = [];
     const flushBatch = async () => {
@@ -1492,7 +1506,7 @@ export class SyncEngine {
           this.log(op.deleted ? "delete" : "upload", op.path);
           this.status.pending = Math.max(0, this.status.pending - 1);
         } else if (r.error === "stale") {
-          stale = true;
+          stale.push(op.path);
         } else {
           this.fileErrors.set(op.path, `The server refused this file (${r.error})`);
           this.refused.add(op.path);

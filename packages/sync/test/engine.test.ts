@@ -1719,3 +1719,30 @@ describe("SyncEngine push notices", () => {
     expect(await until(async () => (await vaultStatus(member, vaultId)) === "active", 5000)).toBe(true);
   });
 });
+
+describe("SyncEngine commits that stay stale", () => {
+  it("a file whose commit stays stale every round is reported, not shown as synced", async () => {
+    const user = await newUser(server);
+    let stale = false;
+    const staleCommits: typeof fetch = async (input, init) => {
+      if (!stale || !String(input).endsWith("/commit")) return fetch(input, init);
+      const { changes } = JSON.parse(String(init!.body)) as { changes: { fileId: string }[] };
+      const results = changes.map((c) => ({ fileId: c.fileId, ok: false, error: "stale" }));
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const a = await device(server, user, "Laptop", {}, staleCommits);
+    engines.push(a);
+    await createRemote(a);
+    stale = true;
+    await a.vault.create("stuck.md", "never commits\n");
+    await a.engine!.syncNow();
+    expect(a.engine!.status.state).toBe("error");
+    expect(a.engine!.status.errors.map((e) => e.path)).toEqual(["stuck.md"]);
+
+    stale = false;
+    await a.engine!.syncNow();
+    expect(a.engine!.status.state).toBe("idle");
+    expect(a.engine!.status.errors).toEqual([]);
+  });
+
+});
