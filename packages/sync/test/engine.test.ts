@@ -1863,9 +1863,17 @@ describe("SyncEngine verification", () => {
     const inner = b.engine as unknown as { vaultKeys: VaultKeys };
     const real = inner.vaultKeys;
     // Keys without the epoch key, put in place while the content downloads.
-    swap = () => (inner.vaultKeys = { ...real, epochs: new Map() });
+    let swappedIn = false;
+    swap = () => {
+      const fake = { ...real, epochs: new Map() };
+      inner.vaultKeys = fake;
+      // The field swapped is the one the engine's keys come from.
+      swappedIn = b.engine!.keys === fake;
+    };
     await b.engine!.syncNow();
     inner.vaultKeys = real;
+    expect(swap).toBeNull();
+    expect(swappedIn).toBe(true);
     expect(b.engine!.rejected).toEqual([]);
     expect(await text(b, "late.md")).toBe("arrives while the keys change\n");
   });
