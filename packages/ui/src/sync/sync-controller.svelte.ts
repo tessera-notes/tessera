@@ -212,7 +212,8 @@ export class SyncController {
   /** What the status icon shows. */
   get uiState(): SyncUiState {
     if (this.account && this.accountState === "signed-out") return "signed-out";
-    if (!this.account && this.connection) return "log-in";
+    // Only once a saved session had its chance to be restored.
+    if (!this.account && this.connection && this.ready) return "log-in";
     if (!this.engine) return "off";
     return this.status.state;
   }
