@@ -570,6 +570,42 @@ const changesBy = async (api: SyncApi, vaultId: string, userId: string) =>
 const vaultStatus = async (d: Device, vaultId: string) => (await d.account.api.vaults()).find((v) => v.id === vaultId)?.status;
 
 describe("SyncEngine with roles", () => {
+  it("exposes the keys it last verified", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "reader");
+    const engine = await keyringEngine(member, vaultId);
+    expect(engine.keys?.vaultId).toBe(vaultId);
+    expect(engine.keys?.role).toBe("pending");
+    await keyringEngine(owner, vaultId);
+    await engine.syncNow();
+    expect(engine.keys?.role).toBe("reader");
+    expect(engine.keys?.members.has(member.account.userId)).toBe(true);
+  });
+
+  it("syncs with the keyring when none could be loaded yet", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor");
+    await member.state.save({ vaultId, serverUrl: member.account.api.baseUrl, cursor: 0, files: {}, pending: [] });
+    const seen = new MemoryKeyringVersionStore();
+    member.engine = new SyncEngine({
+      vault: member.vault,
+      api: member.account.api,
+      account: member.account,
+      state: member.state,
+      deviceName: member.name,
+      options: ALL_ON,
+      vaultId,
+      useKeyring: true,
+      keyringSeen: seen,
+      ...fast,
+    });
+    await member.engine.start();
+    // Only the keyring's pin lets a vault owned by someone else load.
+    expect(member.engine.status.role).toBe("pending");
+    expect(member.engine.keys).not.toBeNull();
+    expect(await seen.get()).toBeGreaterThan(0);
+  });
+
   it("pending member edits upload after activation", async () => {
     const { owner, vaultId } = await sharedVault();
     // Every owner device is offline while the member accepts.

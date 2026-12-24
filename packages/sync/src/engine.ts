@@ -81,6 +81,10 @@ export interface EngineOptions {
    * keeps that pin current, and does the owner's duties on an owner device.
    * Without it only vaults this account owns load. */
   keyring?: Keyring;
+  /** Sync with the keyring as when `keyring` is given, for a caller that
+   * could not load one yet (offline at start): the engine loads it on every
+   * cycle anyway. Give `keyringSeen` with it. */
+  useKeyring?: boolean;
   /** Remembers the newest keyring version seen on this device. Without it
    * the engine keeps one in memory, from the given keyring's version. */
   keyringSeen?: KeyringVersionStore;
@@ -171,7 +175,7 @@ export class SyncEngine {
   private readonly vault: Vault;
   private readonly api: SyncApi;
   private readonly account: SyncAccount;
-  private keys: VaultKeys | null;
+  private vaultKeys: VaultKeys | null;
   readonly vaultId: string;
   private maxFileBytes: number | null = null;
   private readonly store: SyncState;
@@ -222,18 +226,19 @@ export class SyncEngine {
     this.vault = opts.vault;
     this.api = opts.api;
     this.account = opts.account;
-    this.keys = opts.keys ?? null;
+    this.vaultKeys = opts.keys ?? null;
     const vaultId = opts.keys?.vaultId ?? opts.vaultId;
     if (!vaultId) throw new Error("SyncEngine needs keys or a vault id");
     this.vaultId = vaultId;
     this.store = opts.state;
     this.deviceName = opts.deviceName;
     this.options = opts.options;
-    this.useKeyring = !!opts.keyring;
+    this.useKeyring = !!opts.keyring || !!opts.useKeyring;
     // Without a store of its own, the engine remembers the newest version
     // itself, starting from the given keyring's, so that a replayed older
     // keyring (one without a revocation mark, say) is refused.
-    this.keyringSeen = opts.keyringSeen ?? (opts.keyring ? new MemoryKeyringVersionStore(opts.keyring.loadedVersion) : undefined);
+    this.keyringSeen =
+      opts.keyringSeen ?? (this.useKeyring ? new MemoryKeyringVersionStore(opts.keyring?.loadedVersion ?? 0) : undefined);
     this.keysUnchecked = !!opts.keys;
     if (opts.keys) this.status.role = opts.keys.role;
     this.now = opts.now ?? Date.now;
@@ -433,7 +438,14 @@ export class SyncEngine {
   }
 
   private get k(): VaultKeys {
-    return this.keys!;
+    return this.vaultKeys!;
+  }
+
+  /** The vault's keys as last verified (null before they first load): for
+   * the members list, sharing calls and history, so nothing loads them
+   * again unpinned. Never encrypt with them unless `canWrite`. */
+  get keys(): VaultKeys | null {
+    return this.vaultKeys;
   }
 
   // ----- the cycle -----
@@ -511,7 +523,7 @@ export class SyncEngine {
   private async reloadKeys(): Promise<void> {
     const { keys, head } = await loadEngineKeys(this.api, this.account, this.vaultId, this.ring, this.st.chainHead);
     this.st.chainHead = head;
-    this.keys = keys;
+    this.vaultKeys = keys;
     this.keysFresh = true;
     this.cyclesSinceKeys = 0;
     this.setStatus({ role: keys.role });
@@ -534,17 +546,17 @@ export class SyncEngine {
       await this.reloadKeys();
       return;
     }
-    if (this.keys && this.keysUnchecked) {
+    if (this.vaultKeys && this.keysUnchecked) {
       this.keysUnchecked = false;
       try {
-        this.st.chainHead = checkHead(this.keys, this.st.chainHead);
+        this.st.chainHead = checkHead(this.vaultKeys, this.st.chainHead);
       } catch (e) {
         // Behind what this device verified before: load them again instead.
-        this.keys = null;
+        this.vaultKeys = null;
         throw e;
       }
     }
-    if (!this.keys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
+    if (!this.vaultKeys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
   }
 
   /** On an owner device with a keyring: make a missing epoch, add accepted
@@ -552,11 +564,11 @@ export class SyncEngine {
    * list). A failure here never stops the vault from syncing. */
   private async ownerDuties(): Promise<void> {
     this.warnings = [];
-    if (!this.ring || !this.keys) return;
+    if (!this.ring || !this.vaultKeys) return;
     let warnings: string[];
     let changed = false;
     try {
-      ({ warnings, changed } = await ownerDuties(this.api, this.account, this.ring, this.keys));
+      ({ warnings, changed } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys));
     } catch (e) {
       if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401)) throw e;
       warnings = [e instanceof Error ? e.message : String(e)];
