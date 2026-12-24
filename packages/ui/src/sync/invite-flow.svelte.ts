@@ -208,6 +208,8 @@ export class InviteFlow {
     const generation = this.generation;
     try {
       const keyring = await loadKeyring(account, (r) => this.conflicts.push(r));
+      // Closed or replaced meanwhile: nothing of this link is kept.
+      if (generation !== this.generation) return;
       this.keyring = keyring;
       const p = await previewInvite(account.api, account, keyring, link);
       if (generation !== this.generation) return;
@@ -244,6 +246,12 @@ export class InviteFlow {
       if (generation !== this.generation) return;
       // Used: forget the secret.
       this.link = null;
+      if (vault.vaultId !== shown.vaultId) {
+        // The invite opened to another vault than the one the user agreed
+        // to join: connect nothing.
+        this.fail(new Error("The invite now leads to another vault than the one you were shown, so no folder was connected to it. Ask the owner for a new invite."));
+        return;
+      }
       this.vault = { ...vault, ownerCode: shown.ownerCode };
       this.step = "choose";
       this.busy = false;
