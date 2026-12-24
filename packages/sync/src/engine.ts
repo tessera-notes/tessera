@@ -115,8 +115,11 @@ export interface EngineOptions {
 }
 
 /** `options` carries the new `SyncOptions` when a local rename moved an
- * excluded folder, for the app to save. */
-type EngineEvent = "status" | "activity" | "error" | "sharing" | "options";
+ * excluded folder, for the app to save. `config-written` carries the path of
+ * a settings file in the config folder that sync wrote, moved or removed
+ * (they are not vault files, so the vault reports nothing), for the app to
+ * load again. */
+type EngineEvent = "status" | "activity" | "error" | "sharing" | "options" | "config-written";
 
 interface LocalEntry {
   path: string;
@@ -1332,6 +1335,7 @@ export class SyncEngine {
       await this.ensureAdapterParents(path);
       if (text !== null) await this.vault.adapter.write(path, text);
       else await this.vault.adapter.writeBinary(path, buf);
+      this.emit("config-written", path);
     } else {
       await this.vault.writeFromSync(path, text ?? buf);
     }
@@ -1345,25 +1349,32 @@ export class SyncEngine {
     } else {
       await this.ensureAdapterParents(to);
       await this.vault.adapter.rename(from, to);
+      for (const p of [from, to]) if (this.isConfigPath(p)) this.emit("config-written", p);
     }
     this.hashCache.delete(from);
   }
 
   /** Remote deletions move files to the trash (system trash, or the vault's
-   * .trash folder), never removing them outright. */
+   * .trash folder), never removing them outright. That includes a file the
+   * vault tree does not list (where nothing watches the disk, as on
+   * Android). */
   private async deleteLocal(path: string) {
     const f = this.vault.getAbstractFileByPath(path);
     const st = f ? null : await this.vault.adapter.stat(path);
     if (f instanceof TFile) await this.vault.trash(f, true);
-    else if (st?.type === "file" && this.isConfigPath(path)) await this.trashConfigFile(path);
+    else if (st?.type === "file") await this.trashUnlisted(path);
     else if (st) await this.vault.adapter.remove(path);
     this.hashCache.delete(path);
   }
 
-  /** Settings files are not vault files: move one to the vault's .trash
-   * folder under its vault-relative path (`.trash/.obsidian/app.json`),
-   * numbered when taken (`app 1.json`). */
-  private async trashConfigFile(path: string) {
+  /** Trash a file that is not a vault file: a settings file, or one the tree
+   * does not list. A note tries the system trash first, as the vault does;
+   * otherwise the file moves to the vault's .trash folder under its
+   * vault-relative path (`.trash/.obsidian/app.json`), numbered when taken
+   * (`app 1.json`). */
+  private async trashUnlisted(path: string) {
+    const config = this.isConfigPath(path);
+    if (!config && (await this.vault.adapter.trashSystem(path))) return;
     const slash = path.lastIndexOf("/");
     const name = path.slice(slash + 1);
     const dot = name.lastIndexOf(".");
@@ -1374,6 +1385,7 @@ export class SyncEngine {
     for (let i = 1; await this.vault.adapter.exists(target); i++) target = `${dir}${stem} ${i}${ext}`;
     await this.ensureAdapterParents(target);
     await this.vault.adapter.rename(path, target);
+    if (config) this.emit("config-written", path);
   }
 
   /** Every syncable file and folder on disk, with content hashes. */

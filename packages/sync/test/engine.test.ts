@@ -1808,3 +1808,41 @@ describe("SyncEngine rejected changes", () => {
   });
 
 });
+
+describe("SyncEngine settings and unlisted files", () => {
+  it("emits config-written for every settings file sync writes or removes", async () => {
+    const { a, b } = await pair({ ".obsidian/app.json": '{"vimMode":true}', "n.md": "note\n" });
+    const written: unknown[] = [];
+    b.engine!.on("config-written", (p) => written.push(p));
+    await a.adapter.write(".obsidian/app.json", '{"vimMode":false}');
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    expect(await b.adapter.read(".obsidian/app.json")).toBe('{"vimMode":false}');
+    expect(written).toEqual([".obsidian/app.json"]);
+    await a.adapter.remove(".obsidian/app.json");
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    expect(written).toEqual([".obsidian/app.json", ".obsidian/app.json"]);
+    // Notes are vault files, which the vault reports itself.
+    await a.vault.modify(a.vault.getFileByPath("n.md")!, "changed\n");
+    await syncAll(a, b);
+    expect(written).toHaveLength(2);
+  });
+
+  it("a remote delete moves a file the vault tree does not list to the trash", async () => {
+    const { a, b, vaultId } = await pair({ "a.md": "on disk only\n", "k.md": "k\n" });
+    await b.engine!.syncNow();
+    // As on Android, which has no watcher: the file is back on disk but the
+    // tree does not know it.
+    await b.engine!.stop();
+    await b.vault.delete(b.vault.getFileByPath("a.md")!);
+    await b.adapter.write("a.md", "on disk only\n");
+    expect(b.vault.getFileByPath("a.md")).toBeNull();
+    await a.vault.delete(a.vault.getFileByPath("a.md")!);
+    await a.engine!.syncNow();
+    await joinRemote(b, vaultId);
+    expect(await b.adapter.exists("a.md")).toBe(false);
+    expect(await b.adapter.read(".trash/a.md")).toBe("on disk only\n");
+  });
+
+});
