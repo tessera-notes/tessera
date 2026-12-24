@@ -45,6 +45,7 @@ import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
+import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 
 export type SyncUiState = SyncStatus["state"] | "off";
@@ -103,19 +104,6 @@ export interface DeletedRow extends DeletedEntry {
 }
 
 export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
-
-/** The bytes as text, or null when writing that text back would not give the
- * same bytes (an attachment). */
-export function textOf(bytes: Uint8Array): string | null {
-  if (bytes.includes(0)) return null;
-  try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
-const bufferOf = (bytes: Uint8Array) => bytes.slice().buffer as ArrayBuffer;
 
 /** Plain-language messages for server error codes. */
 export function describeError(e: unknown): string {
@@ -531,6 +519,9 @@ export class SyncController {
       engine.on("status", refresh),
       engine.on("activity", refresh),
       engine.on("error", refresh),
+      engine.on("options", (o) => {
+        if (this.engine === engine) this.followOptions(engine, o as SyncOptions);
+      }),
       engine.on("sharing", (a) => {
         if (this.engine === engine) void this.engineAlert(a as SharingAlert);
       }),
@@ -805,27 +796,33 @@ export class SyncController {
     if (access !== "edit") throw new Error(ACCESS_NOTICE[access]);
   }
 
+  /** Where a restore over `file` will keep what it holds now. */
+  async keptWhere(file: TFile): Promise<string> {
+    const current = this.app.vault.getFileByPath(file.path);
+    if (!current) return "";
+    const text = textOf(new Uint8Array(await this.app.vault.readBinary(current)));
+    return text !== null && this.app.recovery
+      ? "The current content is first saved as a file recovery snapshot on this device, or, if that fails, as a copy in the vault's .trash folder."
+      : "The current content is first copied to the vault's .trash folder on this device.";
+  }
+
   /** Put a version's bytes into `file` as an ordinary edit, which the engine
-   * then uploads under the current key. */
-  async restoreVersion(file: TFile, bytes: Uint8Array): Promise<void> {
+   * then uploads under the current key. What `file` held is kept first. */
+  async restoreVersion(file: TFile, bytes: Uint8Array): Promise<Kept | null> {
     this.checkMayRestore();
     const { vault, workspace, recovery } = this.app;
     // Unsaved typing is written first, so it cannot overwrite the restore.
     await workspace.flushAll();
-    const text = textOf(bytes);
     if (vault.getFileByPath(file.path) !== file) {
       // Deleted while the history was open.
+      const text = textOf(bytes);
       if (text !== null) await vault.create(file.path, text);
       else await vault.createBinary(file.path, bufferOf(bytes));
-      return;
+      return null;
     }
-    if (text === null) {
-      await vault.modifyBinary(file, bufferOf(bytes));
-      return;
-    }
-    await recovery?.snapshotContent(file.path, await vault.read(file), true).catch(() => {});
-    await vault.modify(file, text);
+    const kept = await overwriteKeeping(vault, recovery, file, bytes);
     await workspace.reload(file);
+    return kept;
   }
 
   /** Create a deleted file again, at its path or at `name 1.ext` when that
@@ -867,9 +864,29 @@ export class SyncController {
   async setSyncOptions(options: SyncOptions): Promise<void> {
     if (!this.connection) return;
     this.connection = { ...this.connection, options };
+    this.error = null;
     const applied = this.engine?.setOptions(options);
-    await saveConnection(this.app.vaultPath, this.connection);
-    await applied;
+    try {
+      await this.saveOptions();
+      await applied;
+    } catch (e) {
+      this.error = `Could not save what this device syncs: ${describeError(e)}`;
+    }
+  }
+
+  private saveOptions(): Promise<void> {
+    return saveConnection(this.app.vaultPath, this.connection);
+  }
+
+  /** An excluded folder was renamed here: the choices follow it. */
+  private followOptions(engine: SyncEngine, options: SyncOptions) {
+    const c = this.connection;
+    if (!c || c.vaultId !== engine.vaultId) return;
+    this.connection = { ...c, options };
+    void this.saveOptions().catch((e) => {
+      this.error = `Could not save what this device syncs: ${describeError(e)}`;
+      this.app.notice(this.error, 10_000);
+    });
   }
 
   dispose(): void {

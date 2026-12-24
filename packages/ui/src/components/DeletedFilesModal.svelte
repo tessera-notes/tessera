@@ -57,7 +57,7 @@
           <div class="deleted-entry">
             <div class="deleted-entry-info">
               <div>{d.path}</div>
-              <div class="history-meta">Deleted {new Date(d.deletedAt).toLocaleString()} by:</div>
+              <div class="history-meta">Deleted {new Date(d.deletedAt).toLocaleString()} (as reported by the server) by:</div>
               <VersionAuthor version={d.deletion} />
             </div>
             <button disabled={access !== "edit" || restoring} onclick={() => void restore(d)}>Restore</button>

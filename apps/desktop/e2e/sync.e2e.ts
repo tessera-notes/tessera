@@ -624,7 +624,9 @@ describe("history in the app", () => {
     // Newest first: the last entry is the first version.
     await a.win.locator(`${modal} .version-entry`).last().click();
     await a.win.waitForSelector(`${modal} .file-recovery-diff .diff-added:has-text('first')`);
+    expect(await a.win.locator(`${modal} .version-entry > div`).first().textContent()).toContain("(as reported by the server)");
     await a.win.click(`${modal} button:has-text('Restore')`);
+    await a.win.waitForSelector(".modal.mod-confirmation :text('saved as a file recovery snapshot')");
     await a.win.click(".modal.mod-confirmation button:has-text('Restore')");
     await a.win.waitForSelector(modal, { state: "detached" });
     await waitFor(async () => (await readText(path.join(a.vault, "Note.md"))) === "first version\n", 10_000, "restored on disk");
@@ -643,6 +645,7 @@ describe("history in the app", () => {
       await runCommand(a.win, "Show deleted files");
       await a.win.waitForSelector(`${modal} .deleted-entry:has-text('Gone.md')`, { timeout: 15_000 });
       expect(await a.win.textContent(modal)).toContain(`${a.email} (as reported by the server)`);
+      expect(await a.win.textContent(`${modal} .deleted-entry`)).toContain("(as reported by the server) by:");
       await a.win.click(`${modal} .deleted-entry:has-text('Gone.md') button:has-text('Restore')`);
     };
     await restore();
@@ -699,6 +702,45 @@ describe("history in the app", () => {
     await b.win.check(".sync-settings input[name=sync-images]");
     await waitFor(() => fileExists(path.join(b.vault, "from-a.png")), 15_000, "from-a.png on B");
     await waitFor(() => fileExists(path.join(a.vault, "from-b.png")), 15_000, "from-b.png on A");
+
+    // Renaming the excluded folder here keeps it excluded, and saved so.
+    expect(await b.win.textContent(".sync-choices")).toContain("removes it from your other devices");
+    await closeSettings(b.win);
+    await b.win.click('.nav-folder-title[data-path="Private"]', { button: "right" });
+    await b.win.click(".menu-item:has-text('Rename')");
+    await b.win.fill(".nav-rename-input", "Secret");
+    await b.win.press(".nav-rename-input", "Enter");
+    const savedExclusions = () =>
+      b.win.evaluate(
+        () =>
+          new Promise<string[]>((resolve, reject) => {
+            const r = indexedDB.open("tessera-sync");
+            r.onsuccess = () => {
+              const all = r.result.transaction("connections").objectStore("connections").getAll();
+              all.onsuccess = () => resolve((all.result as { options: { excludedFolders: string[] } }[]).flatMap((c) => c.options.excludedFolders));
+              all.onerror = () => reject(all.error);
+            };
+            r.onerror = () => reject(r.error);
+          }),
+      );
+    await waitFor(async () => (await savedExclusions()).join() === "Secret", 10_000, "renamed exclusion saved");
+    await fsp.writeFile(path.join(b.vault, "Secret", "diary.md"), "only here\n");
+    await fsp.writeFile(path.join(b.vault, "Marker 2.md"), "marker\n");
+    await waitFor(() => fileExists(path.join(a.vault, "Marker 2.md")), 15_000, "Marker 2.md on A");
+    expect(await fileExists(path.join(a.vault, "Secret", "diary.md"))).toBe(false);
+
+    // A choice that cannot be saved is reported.
+    await openSyncSettings(b.win);
+    expect(await b.win.isChecked('.sync-settings .sync-excluded-folders input[value="Secret"]')).toBe(true);
+    await b.win.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
+        if (this.name === "connections") throw new Error("disk full");
+        return put.apply(this, args);
+      };
+    });
+    await b.win.click(".sync-settings input[name=sync-audio]");
+    await b.win.waitForSelector(".sync-settings .sync-error:has-text('disk full')");
   });
 
   test("a reader can view history but not restore", async () => {

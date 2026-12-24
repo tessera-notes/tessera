@@ -3,7 +3,8 @@
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
   import { ACCESS_NOTICE } from "../sync/access-notice";
-  import { describeError, textOf, type VersionRow } from "../sync/sync-controller.svelte";
+  import { describeError, type VersionRow } from "../sync/sync-controller.svelte";
+  import { textOf } from "../sync/keep-current";
   import DiffPreview from "./DiffPreview.svelte";
   import Icon from "./Icon.svelte";
   import VersionAuthor from "./VersionAuthor.svelte";
@@ -69,16 +70,13 @@
   async function restore() {
     const bytes = preview?.bytes;
     if (!bytes) return;
-    const ok = await app.confirm(
-      "Restore version",
-      `Replace the current content of "${file.path}" with this ${preview!.label}? The current content stays in the history.`,
-      "Restore",
-    );
-    if (!ok) return;
+    const label = preview!.label;
     restoring = true;
     try {
-      await app.sync.restoreVersion(file, bytes);
-      app.notice(`Restored "${file.path}".`);
+      const where = await app.sync.keptWhere(file);
+      if (!(await app.confirm("Restore version", `Replace the current content of "${file.path}" with this ${label}? ${where}`, "Restore"))) return;
+      const kept = await app.sync.restoreVersion(file, bytes);
+      app.notice(`Restored "${file.path}".${kept && "trash" in kept ? ` The previous content is in "${kept.trash}".` : ""}`, 8000);
       onClose();
     } catch (e) {
       error = describeError(e);
@@ -110,7 +108,7 @@
           {#each versions as v (v.version)}
             <div class={["history-entry version-entry is-clickable", { "is-unverified": !v.verified, "is-active": preview?.source === v }]}
               role="button" tabindex="0" onclick={() => void showVersion(v)} onkeydown={(e) => e.key === "Enter" && void showVersion(v)}>
-              <div>{when(v.time)}</div>
+              <div>{when(v.time)} <span class="history-meta">(as reported by the server)</span></div>
               <div class="history-meta">{v.deleted ? "Deleted" : size(v.size)}{v.path && v.path !== path ? `, as ${v.path}` : ""}</div>
               <VersionAuthor version={v} />
               {#if !v.verified}<div class="history-meta">Could not be verified</div>{/if}
