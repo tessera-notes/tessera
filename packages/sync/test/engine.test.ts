@@ -1047,4 +1047,99 @@ describe("SyncEngine with roles", () => {
     expect(await reader.adapter.exists("hello (local copy).md")).toBe(false);
     expect((await reader.state.load(vaultId))!.localOnly ?? []).toEqual([]);
   });
+
+  for (const mode of ["no version", "a server error"] as const) {
+    it(`a failed put-back never becomes a deletion after promotion (${mode})`, async () => {
+      const { owner, vaultId } = await sharedVault({ "pic.png": "image bytes", "a.md": "a\n" });
+      const { member: reader } = await invitee(owner, vaultId, "reader");
+      await owner.engine!.syncNow();
+      const engine = await keyringEngine(reader, vaultId);
+      await reader.vault.modify(reader.vault.getFileByPath("pic.png")!, "reader scribble");
+      const versions = reader.account.api.versions.bind(reader.account.api);
+      reader.account.api.versions =
+        mode === "no version"
+          ? async () => []
+          : async () => {
+              throw new SyncApiError(500, "internal");
+            };
+      await engine.syncNow();
+      expect(engine.status.errors.map((e) => e.path)).toContain("pic.png");
+      const texts = Object.values(await snapshot(reader.adapter));
+      expect(texts).toContain("reader scribble");
+
+      await changeRole(owner.account.api, owner.account, (await ownerKeys(owner, vaultId)).keys, reader.account.userId, "editor");
+      await engine.syncNow();
+      expect(engine.status.role).toBe("editor");
+      reader.account.api.versions = versions;
+      await engine.syncNow();
+      await owner.engine!.syncNow();
+      const mine = await changesBy(owner.account.api, vaultId, reader.account.userId);
+      expect(mine.some((c) => c.deleted)).toBe(false);
+      expect(Object.values(await snapshot(reader.adapter))).toContain("reader scribble");
+    });
+  }
+
+  it("a file written during the put-back download is kept", async () => {
+    const { owner, vaultId } = await sharedVault({ "pic.png": "image bytes", "a.md": "a\n" });
+    const { member: reader } = await invitee(owner, vaultId, "reader");
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    await reader.vault.delete(reader.vault.getFileByPath("pic.png")!);
+    const versions = reader.account.api.versions.bind(reader.account.api);
+    let wrote = false;
+    reader.account.api.versions = async (...a: Parameters<typeof versions>) => {
+      const r = await versions(...a);
+      if (!wrote) {
+        wrote = true;
+        await reader.vault.create("pic.png", "the user's brand new file");
+      }
+      return r;
+    };
+    await engine.syncNow();
+    expect(wrote).toBe(true);
+    expect(await reader.adapter.read("pic.png")).toBe("image bytes");
+    expect(await reader.adapter.read("pic (local copy).png")).toBe("the user's brand new file");
+  });
+
+  it("a file renamed onto an absent file's path is not deleted", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "W/n.md": "old\n", "z.md": "zed text\n" });
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    await joinRemote(b, vaultId);
+    await b.engine!.syncNow();
+    await b.engine!.setOptions({ ...ALL_ON, excludedFolders: ["W"] });
+    await a.vault.modify(a.vault.getFileByPath("W/n.md")!, "newer\n");
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    b.account.api.versions = async () => {
+      throw new SyncApiError(500, "internal");
+    };
+    await b.engine!.setOptions(ALL_ON);
+    await b.engine!.syncNow();
+    await b.vault.delete(b.vault.getFileByPath("W/n.md")!);
+    await b.vault.rename(b.vault.getFileByPath("z.md")!, "W/n.md");
+    await b.engine!.syncNow();
+    await a.engine!.syncNow();
+    const changes = (await a.account.api.changes(vaultId, 0)).changes;
+    expect(changes.some((c) => c.deleted)).toBe(false);
+    expect(Object.values(await snapshot(a.adapter))).toContain("zed text\n");
+  });
+
+  it("a reader's settings changes stay local", async () => {
+    const { owner, vaultId } = await sharedVault({ "hello.md": "hi\n", ".obsidian/app.json": '{"vimMode":false}' });
+    const log: string[] = [];
+    const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    expect(await reader.adapter.read(".obsidian/app.json")).toBe('{"vimMode":false}');
+    await reader.adapter.write(".obsidian/app.json", '{"vimMode":true}');
+    await engine.syncNow();
+    await engine.syncNow();
+    expect(await reader.adapter.read(".obsidian/app.json")).toBe('{"vimMode":true}');
+    expect(await reader.adapter.exists(".obsidian/app (local copy).json")).toBe(false);
+    expect((await reader.state.load(vaultId))!.localOnly ?? []).toEqual([]);
+    expect(writesIn(log)).toEqual([]);
+  });
 });

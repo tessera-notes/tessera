@@ -768,13 +768,17 @@ export class SyncEngine {
    * is written back (from the stored base when it is that text, otherwise
    * downloaded and verified); one moved or deleted here comes back to its
    * synced path. Edits younger than the debounce wait, as uploads would. A
-   * vault folder that looks empty (an unmounted drive) is left alone. */
+   * vault folder that looks empty (an unmounted drive) is left alone, and so
+   * are files in the config folder. */
   private async putBackReaderEdits(flush: boolean): Promise<void> {
-    const live = Object.entries(this.st.files).filter(
+    const all = Object.entries(this.st.files).filter(
       ([, e]) => !e.deleted && !e.absent && e.kind === "file" && this.syncable(e.path, "file"),
     );
     const local = await this.scanLocal();
-    if (live.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
+    if (all.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
+    // Settings stay as the reader set them on this device (never uploaded);
+    // a remote change to one still keeps the reader's text as a local copy.
+    const live = all.filter(([id]) => !this.isConfigPath(this.localPathOf(id)) && !this.isConfigPath(this.st.files[id]!.path));
     const now = this.now();
     this.applying = true;
     try {
@@ -797,22 +801,27 @@ export class SyncEngine {
     }
   }
 
-  /** Put the synced version of one file back at its path; true when done. */
+  /** Put the synced version of one file back at its path; true when done.
+   * The synced bytes are obtained first: if they cannot be (no version, one
+   * that does not verify, a server error), nothing here is moved and the
+   * caller records the error, so the reader's text stays at its path and a
+   * later promotion never sees a missing file to delete. */
   private async putBack(id: string, e: SyncedFile, lp: string): Promise<boolean> {
     const here = await this.readLocal(lp);
     if (lp === e.path && here?.kind === "file" && here.sha === e.sha256) return true;
-    if (here?.kind === "file") {
-      if (here.sha !== e.sha256) {
-        await this.keepLocalOnly(lp);
-      } else if (!(await this.vault.adapter.exists(e.path))) {
-        // Only moved here: move it back.
-        await this.moveLocal(lp, e.path);
-        this.clearPending(id);
-        this.log("rename", e.path);
-        return true;
-      } else {
-        await this.deleteLocal(lp);
-      }
+    if (here?.kind === "file" && here.sha === e.sha256 && !(await this.vault.adapter.exists(e.path))) {
+      // Only moved here: move it back.
+      await this.moveLocal(lp, e.path);
+      this.clearPending(id);
+      this.log("rename", e.path);
+      return true;
+    }
+    const synced = await this.syncedBytes(id, e);
+    // Read again: the user may have written meanwhile.
+    const now = await this.readLocal(lp);
+    if (now?.kind === "file") {
+      if (now.sha !== e.sha256) await this.keepLocalOnly(lp);
+      else if (lp !== e.path) await this.deleteLocal(lp);
     }
     this.clearPending(id);
     const at = await this.readLocal(e.path);
@@ -829,27 +838,27 @@ export class SyncEngine {
       }
       await this.keepLocalOnly(e.path);
     }
-    await this.writeSynced(id, e);
+    await this.writeLocal(e.path, synced.bytes, synced.text);
     this.log("download", e.path);
     return true;
   }
 
-  /** Write the synced version of a file: the stored base when it hashes to
-   * the synced content, otherwise that version from the server, verified. */
-  private async writeSynced(id: string, e: SyncedFile): Promise<void> {
+  /** The synced version of a file: the stored base when it hashes to the
+   * synced content, otherwise that version from the server, verified and
+   * checked against the synced hash. Throws when neither is available. */
+  private async syncedBytes(id: string, e: SyncedFile): Promise<{ bytes: Uint8Array; text: string | null }> {
     if (e.base !== undefined) {
       const bytes = te.encode(e.base);
-      if (b64u(sha256(bytes)) === e.sha256) {
-        await this.writeLocal(e.path, bytes, e.base);
-        return;
-      }
+      if (b64u(sha256(bytes)) === e.sha256) return { bytes, text: e.base };
     }
     const ch = (await this.api.versions(this.vaultId, id)).find((c) => c.fileId === id && c.version === e.version);
     if (!ch) throw new Error("the server no longer has it");
     const verified = await this.verifyChange(ch);
-    if (!verified?.content || verified.meta.sha256 !== e.sha256) throw new Error("it could not be verified");
-    const content = verified.content;
-    await this.writeLocal(e.path, content, isMergeable(e.path) ? asText(content) : null);
+    if (!verified?.content || verified.meta.sha256 !== e.sha256 || b64u(sha256(verified.content)) !== e.sha256) {
+      throw new Error("it could not be verified");
+    }
+    const bytes = verified.content;
+    return { bytes, text: isMergeable(e.path) ? asText(bytes) : null };
   }
 
   /** Move a file to `Name (local copy).ext` (the first free such name) and
@@ -1149,8 +1158,12 @@ export class SyncEngine {
       if (e.absent) {
         // Never downloaded here (its category or folder was off): neither a
         // local deletion nor an edit. A file at its path stays out of upload
-        // until the download (with the usual merge) succeeds.
-        if (l) claimed.add(lp);
+        // until the download (with the usual merge) succeeds, unless another
+        // synced file was moved there.
+        const movedThere = Object.keys(this.st.files).some(
+          (o) => o !== id && !this.st.files[o]!.deleted && !this.st.files[o]!.absent && this.localPathOf(o) === lp,
+        );
+        if (l && !movedThere) claimed.add(lp);
         continue;
       }
       if (e.deleted) {
