@@ -45,6 +45,7 @@ import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
+import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 
@@ -531,6 +532,8 @@ export class SyncController {
       engine.on("sharing", (a) => {
         if (this.engine === engine) void this.engineAlert(a as SharingAlert);
       }),
+      // The running app takes in settings sync wrote.
+      followConfigWrites(engine, this.app.config),
     );
     // Found before this controller listened (the first sync of a connect).
     for (const a of engine.alerts) void this.engineAlert(a);
