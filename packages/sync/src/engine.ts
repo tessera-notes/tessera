@@ -257,6 +257,8 @@ export class SyncEngine {
   /** A push notice said an invite was accepted: an owner device activates
    * the new member in the next cycle. */
   private inviteAccepted = false;
+  /** Names for conflict copies, looked up at most once per cycle. */
+  private copyNames: { devices?: Map<string, string>; members?: Map<string, string> } = {};
   private unsubscribe: (() => void) | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -566,6 +568,7 @@ export class SyncEngine {
     }
     this.running = true;
     let ok = false;
+    this.copyNames = {};
     this.inviteAccepted = false;
     this.setStatus({ state: "syncing" });
     try {
@@ -1158,7 +1161,7 @@ export class SyncEngine {
         local = null;
       }
       if (local && local.kind === "file") {
-        if (local.sha !== remoteSha) await this.resolveBoth(out, local, "", content, remoteText, meta);
+        if (local.sha !== remoteSha) await this.resolveBoth(ch, out, local, "", content, remoteText, meta);
       } else {
         await this.writeLocal(out, content, remoteText);
         this.log("download", out);
@@ -1191,15 +1194,26 @@ export class SyncEngine {
         this.log("download", out);
       }
     } else if (local.sha !== remoteSha) {
-      await this.resolveBoth(out, local, prev.deleted ? "" : (prev.base ?? ""), content, remoteText, meta);
+      await this.resolveBoth(ch, out, local, prev.deleted ? "" : (prev.base ?? ""), content, remoteText, meta);
     }
     record(out);
   }
 
-  /** Both sides changed the file at `path` (design 8.3). */
-  private async resolveBoth(path: string, local: LocalEntry, base: string, content: Uint8Array, remoteText: string | null, meta: FileMeta) {
+  /** Both sides changed the file at `path` (design 8.3). A conflict copy is
+   * named after whoever wrote what it holds: the author of `ch` for the
+   * remote version, this device for its own. */
+  private async resolveBoth(
+    ch: RemoteChange,
+    path: string,
+    local: LocalEntry,
+    base: string,
+    content: Uint8Array,
+    remoteText: string | null,
+    meta: FileMeta,
+  ) {
     const localBytes = new Uint8Array(await this.vault.adapter.readBinary(path));
     const localText = remoteText !== null ? asText(localBytes) : null;
+    const copyFor = (name: string) => conflictCopyPath(path, name, new Date(this.now()), (p) => this.pathTaken(p));
     if (remoteText !== null && localText !== null) {
       const merged = mergeText(base, localText, remoteText);
       if (merged.clean) {
@@ -1207,19 +1221,44 @@ export class SyncEngine {
         this.log("download", path);
         return;
       }
-      const copy = conflictCopyPath(path, this.deviceName, new Date(this.now()), (p) => this.pathTaken(p));
+      const copy = copyFor(await this.authorName(ch));
       await this.writeLocal(copy, content, remoteText);
       this.noteConflict(path, copy);
       return;
     }
-    const copy = conflictCopyPath(path, this.deviceName, new Date(this.now()), (p) => this.pathTaken(p));
-    if (meta.mtime > local.mtime) {
+    const remoteWins = meta.mtime > local.mtime;
+    const copy = copyFor(remoteWins ? this.deviceName : await this.authorName(ch));
+    if (remoteWins) {
       await this.writeLocal(copy, localBytes, null);
       await this.writeLocal(path, content, null);
     } else {
       await this.writeLocal(copy, content, null);
     }
     this.noteConflict(path, copy);
+  }
+
+  /** Who wrote a remote change, for a conflict copy's name: another member
+   * by the name part of their email (as the server reports it), or the
+   * first characters of their user id; another device of this account by
+   * its name. Falls back to this device's name. */
+  private async authorName(ch: RemoteChange): Promise<string> {
+    const own = ch.userId === this.account.userId;
+    try {
+      if (own) {
+        if (ch.deviceId === this.account.deviceId) return this.deviceName;
+        this.copyNames.devices ??= new Map((await this.api.devices()).map((d) => [d.id, d.name]));
+        return this.copyNames.devices.get(ch.deviceId)?.trim() || this.deviceName;
+      }
+      this.copyNames.members ??= new Map(
+        (await this.api.members(this.vaultId)).filter((m) => typeof m.email === "string").map((m) => [m.userId, m.email]),
+      );
+      const email = this.copyNames.members.get(ch.userId) ?? "";
+      const at = email.indexOf("@");
+      return (at >= 0 ? email.slice(0, at) : email).trim() || ch.userId.slice(0, 6);
+    } catch {
+      // Only a name: the copy is made all the same.
+      return own ? this.deviceName : ch.userId.slice(0, 6);
+    }
   }
 
   private noteConflict(path: string, copyPath: string) {

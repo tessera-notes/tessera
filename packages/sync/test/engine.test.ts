@@ -1677,6 +1677,37 @@ async function until(fn: () => boolean | Promise<boolean>, ms: number): Promise<
 }
 
 
+describe("SyncEngine conflict copies", () => {
+  /** Both devices change one line of `a.md`; `first` uploads first, so
+   * `second` makes the conflict copy, holding what `first` wrote. */
+  async function conflict(first: Device, second: Device) {
+    await first.vault.modify(first.vault.getFileByPath("a.md")!, "one\nTWO from the first\nthree\n");
+    await second.vault.modify(second.vault.getFileByPath("a.md")!, "one\n2 from the second\nthree\n");
+    await first.engine!.syncNow();
+    await second.engine!.syncNow();
+    const copies = Object.keys(await snapshot(second.adapter)).filter((p) => p.startsWith("a (conflicted copy "));
+    expect(copies).toHaveLength(1);
+    expect(await text(second, copies[0]!)).toBe("one\nTWO from the first\nthree\n");
+    return copies[0]!;
+  }
+
+  it("names a copy after the other device of the same account", async () => {
+    const { a, b } = await pair({ "a.md": "one\ntwo\nthree\n" });
+    await b.engine!.syncNow();
+    expect(await conflict(a, b)).toMatch(/^a \(conflicted copy Laptop \d{12}\)\.md$/);
+  });
+
+  it("names a copy after another member by the name part of their email", async () => {
+    const { owner, vaultId, user } = await sharedVault({ "a.md": "one\ntwo\nthree\n" });
+    const { member } = await invitee(owner, vaultId, "editor");
+    await keyringEngine(owner, vaultId);
+    await keyringEngine(member, vaultId);
+    expect(member.engine!.status.role).toBe("editor");
+    const name = user.email.slice(0, user.email.indexOf("@"));
+    expect(await conflict(owner, member)).toMatch(new RegExp(`^a \\(conflicted copy ${name} \\d{12}\\)\\.md$`));
+  });
+});
+
 describe("SyncEngine push notices", () => {
   it("a notice above the head the server reports does not start cycle after cycle", async () => {
     const user = await newUser(server);
