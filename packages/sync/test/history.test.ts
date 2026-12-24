@@ -132,8 +132,19 @@ describe("history", () => {
     const all = await fileVersions(a.account.api, a.account, k, goneId);
     expect(all.map((v) => [v.deleted, v.verified])).toEqual([[false, true], [false, true], [true, true]]);
     expect(deleted[0]!.deletedAt).toBe(all[2]!.time);
+    expect([deleted[0]!.deletion.version, deleted[0]!.deletion.verified, deleted[0]!.deletion.author.userId]).toEqual([3, true, a.account.userId]);
     expect(td.decode(await readVersion(a.account.api, k, deleted[0]!.lastVersion))).toBe("last words");
     await expect(readVersion(a.account.api, k, all[2]!)).rejects.toThrow(/no content/);
+  });
+
+  it("leaves deleted folders out of the deleted files", async () => {
+    const { a, vaultId, keys } = await setup({ "Dir/inner.md": "inner" });
+    await remove(a, "Dir/inner.md");
+    await a.vault.delete(a.vault.getFolderByPath("Dir")!);
+    await a.engine!.syncNow();
+    expect((await a.account.api.deleted(vaultId)).length).toBe(2);
+    const deleted = await deletedFiles(a.account.api, a.account, await keys());
+    expect(deleted.map((d) => [d.path, d.lastVersion.kind])).toEqual([["Dir/inner.md", "file"]]);
   });
 
   it("a forged version is listed as unverified", async () => {

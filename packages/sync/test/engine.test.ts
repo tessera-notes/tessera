@@ -1488,3 +1488,21 @@ describe("SyncEngine with roles", () => {
     expect(await owner.adapter.read(".obsidian/app.json")).toBe('{"vimMode":true}');
   });
 });
+
+describe("SyncEngine.fileIdOf", () => {
+  it("names a synced file by its current path, and nothing else", async () => {
+    const { a, vaultId } = await pair({ "a.md": "x" });
+    const [id] = (await liveEntries(a, vaultId))[0]!;
+    expect(a.engine!.fileIdOf("a.md")).toBe(id);
+    expect(a.engine!.fileIdOf("missing.md")).toBeNull();
+    await a.vault.create("new.md", "not uploaded");
+    expect(a.engine!.fileIdOf("new.md")).toBeNull();
+    // A move not uploaded yet is followed.
+    await a.vault.rename(a.vault.getFileByPath("a.md")!, "b.md");
+    expect(a.engine!.fileIdOf("b.md")).toBe(id);
+    expect(a.engine!.fileIdOf("a.md")).toBeNull();
+    await a.vault.delete(a.vault.getFileByPath("b.md")!);
+    await a.engine!.syncNow();
+    expect(a.engine!.fileIdOf("b.md")).toBeNull();
+  });
+});

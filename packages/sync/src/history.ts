@@ -17,6 +17,8 @@ export interface VersionEntry {
   deleted: boolean;
   /** "" when the metadata does not decrypt. */
   path: string;
+  /** "file" when the version does not verify. */
+  kind: "file" | "folder";
   size: number;
   /** `email` is the server's word, absent for someone no longer listed. */
   author: { userId: string; email?: string };
@@ -32,6 +34,8 @@ export interface DeletedEntry {
   fileId: string;
   path: string;
   deletedAt: number;
+  /** The verified deletion itself: who deleted it. */
+  deletion: VersionEntry;
   /** The newest verified version with the file still there. */
   lastVersion: VersionEntry;
 }
@@ -73,6 +77,7 @@ async function entryOf(api: SyncApi, keys: VaultKeys, ch: RemoteChange, emails: 
     time: ch.time,
     deleted: ch.deleted,
     path,
+    kind: checked?.verified ? checked.meta.kind : "file",
     size,
     author: { userId: ch.userId, ...(email !== undefined ? { email } : {}) },
     deviceId: ch.deviceId,
@@ -124,8 +129,9 @@ export async function deletedFiles(api: SyncApi, _account: SyncAccount, keys: Va
     const verified = (await entries(api, keys, fileId, emails)).filter((v) => v.verified);
     const last = verified[verified.length - 1];
     const lastVersion = [...verified].reverse().find((v) => !v.deleted);
-    if (!last?.deleted || !lastVersion) continue;
-    out.push({ fileId, path: lastVersion.path, deletedAt: last.time, lastVersion });
+    // A folder has nothing to restore: restoring its files brings it back.
+    if (!last?.deleted || !lastVersion || lastVersion.kind === "folder") continue;
+    out.push({ fileId, path: lastVersion.path, deletedAt: last.time, deletion: last, lastVersion });
   }
   return out;
 }

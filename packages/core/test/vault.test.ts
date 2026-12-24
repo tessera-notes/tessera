@@ -49,6 +49,18 @@ describe("loading", () => {
 });
 
 describe("writing", () => {
+  test("modifyBinary overwrites the bytes and reports an ordinary edit", async () => {
+    const vault = new Vault(new MemoryAdapter());
+    await vault.load();
+    const f = await vault.createBinary("a.bin", new Uint8Array([1, 2]).buffer);
+    const events: string[] = [];
+    vault.on("modify", (x, i) => events.push(`${x.path} ${i.external} ${!!i.fromSync}`));
+    await vault.modifyBinary(f, new Uint8Array([3, 4, 5]).buffer);
+    expect(new Uint8Array(await vault.readBinary(f))).toEqual(new Uint8Array([3, 4, 5]));
+    expect(f.stat.size).toBe(3);
+    expect(events).toEqual(["a.bin true false"]);
+  });
+
   test("create, read, modify, events", async () => {
     const { vault } = await makeVault({});
     const events: string[] = [];

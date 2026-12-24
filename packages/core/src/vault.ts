@@ -250,6 +250,16 @@ export class Vault extends Events<VaultEvents> {
     this.trigger("modify", file, { external: false });
   }
 
+  /** Overwrite a file's bytes as an edit made here. Reported as `external`,
+   * since no editor holds these bytes, so open ones reload them. */
+  async modifyBinary(file: TFile, data: ArrayBuffer): Promise<void> {
+    this.ownWrites.delete(file.path);
+    await this.adapter.writeBinary(file.path, data);
+    await this.refreshStat(file);
+    this.contentCache.delete(file.path);
+    this.trigger("modify", file, { external: true });
+  }
+
   /**
    * Write a file received from sync: atomic, creates missing parent folders,
    * and reported as an external change marked `fromSync` so open editors

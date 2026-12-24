@@ -477,6 +477,15 @@ export class SyncEngine {
     return this.vaultKeys;
   }
 
+  /** The id of the synced file at this vault path (following a move not
+   * uploaded yet), or null for a file never synced here: what version
+   * history is asked about. */
+  fileIdOf(path: string): string | null {
+    if (!this.st) return null;
+    const id = this.trackedAt(path);
+    return id !== undefined && !this.st.files[id]!.absent ? id : null;
+  }
+
   // ----- the cycle -----
 
   private async cycle(flush: boolean): Promise<void> {
