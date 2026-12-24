@@ -621,10 +621,12 @@ describe("SyncEngine with roles", () => {
     await phone.engine!.syncNow();
     expect((await owner.account.api.changes(vaultId, 0)).changes.some((c) => c.epoch === 2)).toBe(true);
 
-    // The member cannot read it yet, and does not take it for a forgery.
+    // The member cannot read it yet, does not take it for a forgery, and
+    // says it waits.
     await engine.syncNow();
     expect(engine.rejected).toEqual([]);
     expect(await member.adapter.exists("new-epoch.md")).toBe(false);
+    expect(engine.status.errors).toEqual([{ path: "", message: "Waiting for the key to this vault's newest changes" }]);
 
     // Once activated, the member has the key and the change.
     await keyringEngine(owner, vaultId);
@@ -634,6 +636,56 @@ describe("SyncEngine with roles", () => {
     expect(engine.rejected).toEqual([]);
     expect(engine.status.errors).toEqual([]);
     expect(await member.adapter.read("new-epoch.md")).toBe("written under epoch 2\n");
+  });
+
+  it("changes held back for a missing key do not reload the keys once each", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    await owner.engine!.stop();
+    const log: string[] = [];
+    const { member } = await invitee(owner, vaultId, "editor", logging(log));
+    const engine = await keyringEngine(member, vaultId);
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    await rotateEpoch(owner.account.api, owner.account, ring, keys);
+    const phone = await device(server, user, "Owner phone");
+    engines.push(phone);
+    await joinRemote(phone, vaultId);
+    for (const n of [1, 2, 3]) await phone.vault.create(`held-${n}.md`, `held back ${n}\n`);
+    await phone.engine!.syncNow();
+
+    // Each cycle starts by reading the keyring (a poll may add a cycle).
+    const count = (from: number, line: string) => log.slice(from).filter((l) => l === line).length;
+    for (let round = 0; round < 2; round++) {
+      const at = log.length;
+      await engine.syncNow();
+      const cycles = count(at, "GET /me/keyring");
+      expect(cycles).toBeGreaterThan(0);
+      // Each cycle's own load of the keys, and no more.
+      expect(count(at, `GET /vaults/${vaultId}/keys`)).toBe(cycles);
+    }
+    expect((await member.state.load(vaultId))!.failed).toHaveLength(3);
+    expect(engine.rejected).toEqual([]);
+  });
+
+  it("a change under an epoch the chain does not hold is rejected, not retried", async () => {
+    const user = await newUser(server);
+    let tamper = false;
+    const lying: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (!tamper || !/\/changes\?/.test(String(input))) return res;
+      const body = (await res.json()) as { changes: { epoch: number }[] };
+      for (const c of body.changes) c.epoch = 7;
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const a = await device(server, user, "Laptop", { "a.md": "real\n" });
+    const b = await device(server, user, "Phone", {}, lying);
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    tamper = true;
+    await joinRemote(b, vaultId);
+    await b.engine!.syncNow();
+    expect(b.engine!.rejected.map((r) => r.reason)).toEqual(["unknown key epoch"]);
+    expect((await b.state.load(vaultId))!.failed ?? []).toEqual([]);
+    expect(await b.adapter.exists("a.md")).toBe(false);
   });
 
   it("reader cannot upload and converges", async () => {

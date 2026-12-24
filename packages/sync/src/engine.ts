@@ -157,6 +157,8 @@ class KeyNotHeldError extends Error {
   }
 }
 
+const WAITING_FOR_KEYS = "Waiting for the key to this vault's newest changes";
+
 /** Without a keyring, own-vault keys are reloaded at least this often. */
 const KEYS_EVERY = 10;
 
@@ -200,6 +202,9 @@ export class SyncEngine {
   private hashCache = new Map<string, { mtime: number; size: number; sha: string }>();
   private hashesDirty = false;
   private oversized = new Map<string, string>();
+  /** Some change this cycle waits for a key this account is still to be
+   * granted. */
+  private waitingForKeys = false;
   /** Paths whose last commit the server refused, reported in `fileErrors`. */
   private refused = new Set<string>();
   private fileErrors = new Map<string, string>();
@@ -449,6 +454,7 @@ export class SyncEngine {
         const h = await this.api.health();
         this.maxFileBytes = h.maxFileMB ? h.maxFileMB * 1024 * 1024 : Number.POSITIVE_INFINITY;
       }
+      this.waitingForKeys = false;
       await this.retryFailed();
       await this.downloadReenabled();
       await this.pull();
@@ -464,6 +470,7 @@ export class SyncEngine {
       this.status.errors = [
         ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
         ...this.warnings.map((message) => ({ path: "", message })),
+        ...(this.waitingForKeys ? [{ path: "", message: WAITING_FOR_KEYS }] : []),
       ];
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
@@ -632,9 +639,11 @@ export class SyncEngine {
       this.applying = false;
       if (!(this.st.failed ?? []).includes(ch.seq)) this.st.failed = [...(this.st.failed ?? []), ch.seq];
       // Waiting for the keys is what a member not granted them yet does
-      // (pending, or added but not granted): no error.
-      if (e instanceof KeyNotHeldError && this.k.pendingKeys) this.fileErrors.delete(`change ${ch.seq}`);
-      else this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
+      // (pending, or added but not granted): one note for all, no error.
+      if (e instanceof KeyNotHeldError && this.k.pendingKeys) {
+        this.fileErrors.delete(`change ${ch.seq}`);
+        this.waitingForKeys = true;
+      } else this.fileErrors.set(`change ${ch.seq}`, `Could not apply a change from another device: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
   }
@@ -663,7 +672,11 @@ export class SyncEngine {
    * 6.3a). Returns its decrypted meta and content, or null if rejected.
    * Throws `KeyNotHeldError` for a verified epoch whose key is not here. */
   private async verifyChange(ch: RemoteChange): Promise<{ meta: FileMeta; content: Uint8Array | null } | null> {
-    if (!this.k.membersAt.has(ch.membershipVersion) || !this.k.epochs.has(ch.epoch)) {
+    // Keys loaded this cycle that know the epoch but not its key: a reload
+    // would not bring the key (it comes with activation), so none is made
+    // for each held-back change.
+    const heldBack = this.keysFresh && this.k.membersAt.has(ch.membershipVersion) && this.k.epochSigners.has(ch.epoch);
+    if (!heldBack && (!this.k.membersAt.has(ch.membershipVersion) || !this.k.epochs.has(ch.epoch))) {
       try {
         await this.reloadKeys();
       } catch (e) {
