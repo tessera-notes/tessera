@@ -14,7 +14,7 @@ import {
   ownerDuties,
   RemovedError,
 } from "./engine-sharing";
-import { Keyring, type KeyringVersionStore } from "./keyring";
+import { Keyring, MemoryKeyringVersionStore, type KeyringVersionStore } from "./keyring";
 import {
   conflictCopyPath,
   isMergeable,
@@ -81,7 +81,8 @@ export interface EngineOptions {
    * keeps that pin current, and does the owner's duties on an owner device.
    * Without it only vaults this account owns load. */
   keyring?: Keyring;
-  /** Remembers the newest keyring version seen on this device. */
+  /** Remembers the newest keyring version seen on this device. Without it
+   * the engine keeps one in memory, from the given keyring's version. */
   keyringSeen?: KeyringVersionStore;
   now?: () => number;
   /** Wait this long after the last edit of a file before uploading it. */
@@ -133,6 +134,17 @@ function isNetwork(e: unknown): boolean {
 /** Errors that end the cycle instead of failing one file or change. */
 function isFatal(e: unknown): boolean {
   return e instanceof SyncApiError || e instanceof RemovedError || e instanceof ChainRollbackError;
+}
+
+/** Errors that end the cycle even where a server refusal fails one file:
+ * offline, signed out, removed, or keys gone back. */
+function stopsCycle(e: unknown): boolean {
+  return (
+    isNetwork(e) ||
+    (e instanceof SyncApiError && e.status === 401) ||
+    e instanceof RemovedError ||
+    e instanceof ChainRollbackError
+  );
 }
 
 /** Without a keyring, own-vault keys are reloaded at least this often. */
@@ -201,7 +213,10 @@ export class SyncEngine {
     this.deviceName = opts.deviceName;
     this.options = opts.options;
     this.useKeyring = !!opts.keyring;
-    this.keyringSeen = opts.keyringSeen;
+    // Without a store of its own, the engine remembers the newest version
+    // itself, starting from the given keyring's, so that a replayed older
+    // keyring (one without a revocation mark, say) is refused.
+    this.keyringSeen = opts.keyringSeen ?? (opts.keyring ? new MemoryKeyringVersionStore(opts.keyring.loadedVersion) : undefined);
     this.keysUnchecked = !!opts.keys;
     if (opts.keys) this.status.role = opts.keys.role;
     this.now = opts.now ?? Date.now;
@@ -425,6 +440,7 @@ export class SyncEngine {
       await this.retryFailed();
       await this.downloadReenabled();
       await this.pull();
+      if (this.k.role === "reader") await this.putBackReaderEdits(flush);
       for (let round = 0; round < 6; round++) {
         const { stale, deferred, committed } = await this.push(flush);
         if (deferred) this.schedule();
@@ -547,13 +563,13 @@ export class SyncEngine {
         delete e.absent;
         continue;
       }
-      // Never older than the version already seen: the cursor is past it.
-      const versions = (await this.api.versions(this.vaultId, id))
-        .filter((c) => c.fileId === id && c.version >= e.version)
-        .sort((a, b) => b.version - a.version);
       const stale = new Set<string>();
       let done = false;
       try {
+        // Never older than the version already seen: the cursor is past it.
+        const versions = (await this.api.versions(this.vaultId, id))
+          .filter((c) => c.fileId === id && c.version >= e.version)
+          .sort((a, b) => b.version - a.version);
         for (const ch of versions) {
           delete this.st.files[id];
           try {
@@ -566,7 +582,8 @@ export class SyncEngine {
         if (done) this.fileErrors.delete(e.path);
         else this.fileErrors.set(e.path, "No version of this file from the server could be verified, so it was not downloaded");
       } catch (err) {
-        if (isFatal(err)) throw err;
+        // One file's history failing never stops the rest: it stays absent.
+        if (stopsCycle(err)) throw err;
         this.applying = false;
         this.fileErrors.set(e.path, `Could not download this file: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -723,7 +740,9 @@ export class SyncEngine {
       const lp = this.localPathOf(ch.fileId);
       const here = await this.readLocal(lp);
       if (here && here.kind === "file") {
-        if (here.sha !== synced.sha256) await this.keepLocalOnly(lp);
+        const ownText = here.sha !== synced.sha256 && (ch.deleted || here.sha !== meta.sha256);
+        if (ownText) await this.keepLocalOnly(lp);
+        // Moved here, with text the server has (synced, or the incoming one).
         else if (lp !== synced.path) await this.deleteLocal(lp);
       }
       this.clearPending(ch.fileId);
@@ -742,6 +761,95 @@ export class SyncEngine {
       if (!ch.deleted && here.sha === meta.sha256) continue;
       await this.keepLocalOnly(p);
     }
+  }
+
+  /** A reader's device equals the server (design 8.3): on every cycle, a
+   * tracked file changed here moves to its local copy and the synced version
+   * is written back (from the stored base when it is that text, otherwise
+   * downloaded and verified); one moved or deleted here comes back to its
+   * synced path. Edits younger than the debounce wait, as uploads would. A
+   * vault folder that looks empty (an unmounted drive) is left alone. */
+  private async putBackReaderEdits(flush: boolean): Promise<void> {
+    const live = Object.entries(this.st.files).filter(
+      ([, e]) => !e.deleted && !e.absent && e.kind === "file" && this.syncable(e.path, "file"),
+    );
+    const local = await this.scanLocal();
+    if (live.length >= 3 && ![...local.values()].some((l) => l.kind === "file")) return;
+    const now = this.now();
+    this.applying = true;
+    try {
+      for (const [id, e] of live) {
+        const lp = this.localPathOf(id);
+        const t = this.lastEdit.get(lp);
+        if (!flush && t !== undefined && now - t < this.debounceMs) {
+          this.schedule();
+          continue;
+        }
+        try {
+          if (await this.putBack(id, e, lp)) this.fileErrors.delete(e.path);
+        } catch (err) {
+          if (stopsCycle(err)) throw err;
+          this.fileErrors.set(e.path, `Could not restore the synced version: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  /** Put the synced version of one file back at its path; true when done. */
+  private async putBack(id: string, e: SyncedFile, lp: string): Promise<boolean> {
+    const here = await this.readLocal(lp);
+    if (lp === e.path && here?.kind === "file" && here.sha === e.sha256) return true;
+    if (here?.kind === "file") {
+      if (here.sha !== e.sha256) {
+        await this.keepLocalOnly(lp);
+      } else if (!(await this.vault.adapter.exists(e.path))) {
+        // Only moved here: move it back.
+        await this.moveLocal(lp, e.path);
+        this.clearPending(id);
+        this.log("rename", e.path);
+        return true;
+      } else {
+        await this.deleteLocal(lp);
+      }
+    }
+    this.clearPending(id);
+    const at = await this.readLocal(e.path);
+    if (at?.kind === "folder") {
+      this.fileErrors.set(e.path, "A folder is where this file belongs, so its synced version was not restored");
+      return false;
+    }
+    if (at?.kind === "file") {
+      if (at.sha === e.sha256) return true;
+      const other = Object.keys(this.st.files).some((o) => o !== id && !this.st.files[o]!.deleted && this.localPathOf(o) === e.path);
+      if (other) {
+        this.fileErrors.set(e.path, "Another synced file is where this file belongs, so its synced version was not restored");
+        return false;
+      }
+      await this.keepLocalOnly(e.path);
+    }
+    await this.writeSynced(id, e);
+    this.log("download", e.path);
+    return true;
+  }
+
+  /** Write the synced version of a file: the stored base when it hashes to
+   * the synced content, otherwise that version from the server, verified. */
+  private async writeSynced(id: string, e: SyncedFile): Promise<void> {
+    if (e.base !== undefined) {
+      const bytes = te.encode(e.base);
+      if (b64u(sha256(bytes)) === e.sha256) {
+        await this.writeLocal(e.path, bytes, e.base);
+        return;
+      }
+    }
+    const ch = (await this.api.versions(this.vaultId, id)).find((c) => c.fileId === id && c.version === e.version);
+    if (!ch) throw new Error("the server no longer has it");
+    const verified = await this.verifyChange(ch);
+    if (!verified?.content || verified.meta.sha256 !== e.sha256) throw new Error("it could not be verified");
+    const content = verified.content;
+    await this.writeLocal(e.path, content, isMergeable(e.path) ? asText(content) : null);
   }
 
   /** Move a file to `Name (local copy).ext` (the first free such name) and
@@ -1039,9 +1147,11 @@ export class SyncEngine {
       const lp = this.localPathOf(id);
       const l = local.get(lp);
       if (e.absent) {
-        // Never downloaded (its category was off): not a local deletion.
-        if (!l) continue;
-        delete e.absent;
+        // Never downloaded here (its category or folder was off): neither a
+        // local deletion nor an edit. A file at its path stays out of upload
+        // until the download (with the usual merge) succeeds.
+        if (l) claimed.add(lp);
+        continue;
       }
       if (e.deleted) {
         if (l && l.kind === e.kind && !claimed.has(lp) && this.trackedAt(lp) === undefined) {

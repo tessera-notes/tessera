@@ -39,6 +39,7 @@
     offline: "Offline: changes will sync when the server is reachable",
     error: "Some files could not sync",
     "signed-out": "Signed out",
+    removed: "You were removed from this vault; your files here stay as they are",
     off: "Not syncing",
   };
 </script>

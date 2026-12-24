@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
-import { SyncApi } from "../src/api";
+import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, canonicalJson, encrypt, newAccount, randomId, sha256, sign } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine, type Activity, type SyncOptions } from "../src/engine";
-import { Keyring } from "../src/keyring";
+import { Keyring, MemoryKeyringVersionStore } from "../src/keyring";
 import type { KeysResponse } from "../src/protocol";
 import { CHANGE_DOMAIN } from "../src/records";
 import { acceptInvite, changeRole, createInvite, parseInviteLink, removeMember, transferOwnership } from "../src/sharing";
@@ -565,7 +565,7 @@ describe("SyncEngine with roles", () => {
     expect(await reader.adapter.read("hello (local copy).md")).toBe("the reader's own words\n");
     expect((await reader.state.load(vaultId))!.localOnly).toEqual(["hello (local copy).md"]);
     expect(engine.conflicts.map((c) => c.copyPath)).toEqual(["hello (local copy).md"]);
-    expect(engine.status.state).toBe("idle");
+    expect(engine.status.errors).toEqual([]);
     await owner.engine!.syncNow();
     const ownerFiles = Object.keys(await snapshot(owner.adapter));
     expect(ownerFiles).not.toContain("hello (local copy).md");
@@ -573,6 +573,8 @@ describe("SyncEngine with roles", () => {
   });
 
   it("a reader keeps its edit to a removed file and undoes its own moves", async () => {
+    // (The edit becomes a local copy and the move is undone on the first
+    // sync; the remote delete then removes only synced text.)
     const { owner, vaultId } = await sharedVault({ "b.md": "bee\n", "c.md": "sea\n" });
     const log: string[] = [];
     const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
@@ -591,7 +593,6 @@ describe("SyncEngine with roles", () => {
     expect(files["b.md"]).toBeUndefined();
     expect(files["c.md"]).toBe("sea, second version\n");
     expect(files["moved/c.md"]).toBeUndefined();
-    expect(await reader.adapter.read(".trash/c.md")).toBe("sea\n");
     expect((await reader.state.load(vaultId))!.localOnly).toEqual(["b (local copy).md"]);
   });
 
@@ -615,7 +616,9 @@ describe("SyncEngine with roles", () => {
     await again.syncNow();
     expect(again.status.role).toBe("reader");
     expect(writesIn(log)).toEqual([]);
-    expect(await member.adapter.read("hello.md")).toBe("the editor's unsynced edit\n");
+    // As a reader the device converges at once; the edit is a local copy.
+    expect(await member.adapter.read("hello.md")).toBe("hi from the owner\n");
+    expect(await member.adapter.read("hello (local copy).md")).toBe("the editor's unsynced edit\n");
 
     // The owner's next edit is written back; the edit stays as a local copy.
     await owner.vault.modify(owner.vault.getFileByPath("hello.md")!, "the owner's version\n");
@@ -915,5 +918,133 @@ describe("SyncEngine with roles", () => {
     const { member } = await invitee(owner, vaultId, "reader");
     await phone.engine.syncNow();
     expect(await vaultStatus(member, vaultId)).toBe("active");
+  });
+
+  it("a failed re-enable download never uploads the local copy over the newer version", async () => {
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "W/n.md": "line one\nline two\n", "other.md": "other\n" });
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    await joinRemote(b, vaultId);
+    await b.engine!.syncNow();
+    await b.engine!.setOptions({ ...ALL_ON, excludedFolders: ["W"] });
+    const newer = "line one\nline two\nthe laptop's newer edit\n";
+    await a.vault.modify(a.vault.getFileByPath("W/n.md")!, newer);
+    await a.engine!.syncNow();
+    await b.engine!.syncNow();
+    const count = async () => (await a.account.api.changes(vaultId, 0)).changes.length;
+    const before = await count();
+
+    // No version comes back: nothing is uploaded and the file shows an error.
+    const versions = b.account.api.versions.bind(b.account.api);
+    b.account.api.versions = async () => [];
+    await b.engine!.setOptions(ALL_ON);
+    await b.engine!.syncNow();
+    expect(await count()).toBe(before);
+    expect(b.engine!.status.errors.map((e) => e.path)).toContain("W/n.md");
+    await a.engine!.syncNow();
+    expect(await a.adapter.read("W/n.md")).toBe(newer);
+
+    // The history call fails outright: only that file waits, others sync.
+    b.account.api.versions = async () => {
+      throw new SyncApiError(500, "internal");
+    };
+    await b.vault.modify(b.vault.getFileByPath("other.md")!, "other, from the phone\n");
+    await b.engine!.syncNow();
+    expect(b.engine!.status.errors.map((e) => e.path)).toContain("W/n.md");
+    await a.engine!.syncNow();
+    expect(await a.adapter.read("other.md")).toBe("other, from the phone\n");
+    expect(await a.adapter.read("W/n.md")).toBe(newer);
+
+    // A later download keeps both texts.
+    b.account.api.versions = versions;
+    await b.engine!.syncNow();
+    await syncAll(a, b);
+    expect(b.engine!.status.errors).toEqual([]);
+    const texts = Object.values(await snapshot(b.adapter));
+    expect(texts).toContain(newer);
+    expect(await snapshot(a.adapter)).toEqual(await snapshot(b.adapter));
+  });
+
+  it("a replayed keyring cannot bring back an invite being revoked", async () => {
+    let replay: { version: number; data: string | null } | null = null;
+    let keepInvites = false;
+    const f: typeof fetch = async (input, init) => {
+      const p = new URL(String(input)).pathname;
+      if (replay && (init?.method ?? "GET") === "GET" && p.endsWith("/keyring")) return json(replay);
+      if (keepInvites && init?.method === "DELETE" && /\/invites\//.test(p)) return new Response(null, { status: 204 });
+      return fetch(input, init);
+    };
+    const { owner, vaultId } = await sharedVault({ "a.md": "x" }, f);
+    await owner.engine!.stop();
+    const { member: eve } = await invitee(owner, vaultId, "editor");
+    const before = await owner.account.api.getKeyring();
+    // Another owner device marks the invite as being revoked.
+    const phone = await Keyring.load(owner.account.api, owner.account);
+    for (const [id, i] of phone.invites) phone.invites.set(id, { ...i, revoking: true });
+    await phone.save();
+    keepInvites = true;
+    const engine = new SyncEngine({
+      vault: owner.vault, api: owner.account.api, account: owner.account, state: owner.state, deviceName: owner.name,
+      options: ALL_ON, vaultId, keyring: phone, ...fast,
+    });
+    owner.engine = engine;
+    await engine.start();
+    expect(await vaultStatus(eve, vaultId)).toBe("pending");
+    replay = before;
+    await engine.syncNow();
+    expect(engine.status.errors.map((e) => e.message).join(" ")).toMatch(/older than version/);
+    replay = null;
+    expect(await vaultStatus(eve, vaultId)).toBe("pending");
+    // A store given by the caller is used as is.
+    const seen = new MemoryKeyringVersionStore();
+    await seen.set((await owner.account.api.getKeyring()).version + 5);
+    await engine.stop();
+    const strict = new SyncEngine({
+      vault: owner.vault, api: owner.account.api, account: owner.account, state: owner.state, deviceName: owner.name,
+      options: ALL_ON, vaultId, keyring: phone, keyringSeen: seen, ...fast,
+    });
+    owner.engine = strict;
+    await strict.start();
+    expect(strict.status.errors.map((e) => e.message).join(" ")).toMatch(/older than version/);
+  });
+
+  it("a reader's edit is put back on the next sync and kept as a local copy", async () => {
+    const { owner, vaultId } = await sharedVault({ "hello.md": "hi from the owner\n", "pic.png": "image bytes" });
+    const log: string[] = [];
+    const { member: reader } = await invitee(owner, vaultId, "reader", logging(log));
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    await reader.vault.modify(reader.vault.getFileByPath("hello.md")!, "the reader's words\n");
+    await reader.vault.delete(reader.vault.getFileByPath("pic.png")!);
+    await engine.syncNow();
+    expect(writesIn(log)).toEqual([]);
+    expect(await reader.adapter.read("hello.md")).toBe("hi from the owner\n");
+    expect(await reader.adapter.read("hello (local copy).md")).toBe("the reader's words\n");
+    // A deleted file comes back from the server (its base is not text).
+    expect(await reader.adapter.read("pic.png")).toBe("image bytes");
+    expect((await reader.state.load(vaultId))!.localOnly).toEqual(["hello (local copy).md"]);
+    await owner.engine!.syncNow();
+    const ownerFiles = await snapshot(owner.adapter);
+    const readerFiles = await snapshot(reader.adapter);
+    delete readerFiles["hello (local copy).md"];
+    expect(readerFiles).toEqual(ownerFiles);
+    expect(engine.status.errors).toEqual([]);
+  });
+
+  it("a reader whose text already equals the remote version makes no local copy", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member: reader } = await invitee(owner, vaultId, "reader");
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(reader, vaultId);
+    await engine.stop();
+    await owner.vault.modify(owner.vault.getFileByPath("hello.md")!, "the same words\n");
+    await owner.engine!.syncNow();
+    await reader.vault.modify(reader.vault.getFileByPath("hello.md")!, "the same words\n");
+    await keyringEngine(reader, vaultId);
+    expect(await reader.adapter.read("hello.md")).toBe("the same words\n");
+    expect(await reader.adapter.exists("hello (local copy).md")).toBe(false);
+    expect((await reader.state.load(vaultId))!.localOnly ?? []).toEqual([]);
   });
 });

@@ -77,7 +77,8 @@ export interface KeyringVersionStore {
 }
 
 export class MemoryKeyringVersionStore implements KeyringVersionStore {
-  private version = 0;
+  /** `version`: the newest one already seen, if any. */
+  constructor(private version = 0) {}
   async get() {
     return this.version;
   }
@@ -241,6 +242,11 @@ export class Keyring {
     const { version, stored } = await read(api, account, key, seen);
     const c = decode(stored);
     return new Keyring(api, account, key, seen, version, stored, c.pins, c.vaults, c.invites);
+  }
+
+  /** The version this keyring was read or last written as. */
+  get loadedVersion(): number {
+    return this.version;
   }
 
   /** Pin a user's keys on first sight. "changed" keeps the stored pin: the
