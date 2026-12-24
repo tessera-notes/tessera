@@ -97,6 +97,9 @@ export class TesseraApp {
   readonly recovery: FileRecovery | null;
   readonly sync: SyncController;
   recoveryOpen = $state<string | null | false>(false);
+  /** The file whose version history is open. */
+  historyFile = $state.raw<TFile | null>(null);
+  deletedOpen = $state(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
   /** A generic pick-one prompt (templates, merge target...). */

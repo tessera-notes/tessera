@@ -13,6 +13,7 @@ import PropertiesEditor from "../components/PropertiesEditor.svelte";
 import { type EditorHost, type LinkSuggestion, MarkdownEditor } from "@tessera-notes/editor";
 import { extractMetadata } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
+import { ACCESS_NOTICE } from "../sync/access-notice";
 import type { Access } from "../sync/sync-controller.svelte";
 import { renderEmbed } from "../render/embeds";
 import { renderMath } from "../render/math";
@@ -20,11 +21,6 @@ import { renderMarkdownInto } from "../render/reading";
 import type { Leaf, OpenOptions, View } from "../workspace.svelte";
 
 const SAVE_DELAY = 1000;
-
-const ACCESS_NOTICE: Record<Exclude<Access, "edit">, string> = {
-  read: "Read-only: you can view this shared vault but not edit it.",
-  pending: "Waiting for the owner to approve your access.",
-};
 
 export class MarkdownView implements View {
   readonly type = "markdown";
@@ -182,6 +178,11 @@ export class MarkdownView implements View {
       }
     });
     return this.saving;
+  }
+
+  /** Show what was just written to this file by the app itself. */
+  reloadFromDisk(): Promise<void> {
+    return this.onExternalModify();
   }
 
   private async onExternalModify() {

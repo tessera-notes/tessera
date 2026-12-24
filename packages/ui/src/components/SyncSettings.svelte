@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
   import type { RemoteVault } from "../sync/sync-controller.svelte";
+  import SyncChoices from "./SyncChoices.svelte";
   import SyncMembers from "./SyncMembers.svelte";
 
   let { app }: { app: TesseraApp } = $props();
@@ -124,7 +125,10 @@
             <button onclick={() => void sync.disconnect()}>Stop syncing</button>
           </div>
         </div>
-        {#if sync.uiState !== "removed"}<SyncMembers {app} />{/if}
+        {#if sync.uiState !== "removed"}
+          <SyncChoices {app} />
+          <SyncMembers {app} />
+        {/if}
       </div>
     {:else}
       <div class="sync-connect">

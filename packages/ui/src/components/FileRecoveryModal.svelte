@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { diffLines, type Snapshot } from "@tessera-notes/core";
+  import type { Snapshot } from "@tessera-notes/core";
   import type { TesseraApp } from "../app.svelte";
+  import { ACCESS_NOTICE } from "../sync/access-notice";
+  import DiffPreview from "./DiffPreview.svelte";
   import Icon from "./Icon.svelte";
 
   let { app, onClose, initialPath = null }: { app: TesseraApp; onClose: () => void; initialPath?: string | null } = $props();
@@ -30,16 +32,18 @@
   });
 
   const shown = $derived(paths.filter((p) => p.toLowerCase().includes(filter.toLowerCase())));
-  const diff = $derived(selected && current !== null ? diffLines(current, selected.content) : null);
+  const access = $derived(app.sync.access);
 
   async function restore() {
     if (!selected || !path) return;
     const ok = await app.confirm("Restore snapshot", `Replace the current content of "${path}" with this snapshot? The current version is kept as a snapshot too.`, "Restore");
     if (!ok) return;
+    await app.workspace.flushAll();
     const file = app.vault.getFileByPath(path);
     if (file) {
       await app.recovery?.snapshotContent(path, await app.vault.read(file), true);
       await app.vault.modify(file, selected.content);
+      await app.workspace.reload(file);
     } else {
       await app.vault.create(path, selected.content);
     }
@@ -75,16 +79,11 @@
       </div>
       <div class="file-recovery-preview">
         {#if selected}
-          {#if diff}
-            <div class="file-recovery-legend"><span class="diff-removed">only in current file</span> <span class="diff-added">only in snapshot</span></div>
-            <pre class="file-recovery-diff">{#each diff as part, i (i)}<span class:diff-added={part.op === 1} class:diff-removed={part.op === -1}>{part.text}</span>{/each}</pre>
-          {:else}
-            <div class="file-recovery-legend">The file no longer exists. Snapshot content:</div>
-            <pre class="file-recovery-diff">{selected.content}</pre>
-          {/if}
+          <DiffPreview {current} other={selected.content} label="snapshot" />
+          {#if access !== "edit"}<div class="file-recovery-legend">{ACCESS_NOTICE[access]}</div>{/if}
           <div class="modal-button-container">
             <button onclick={() => void navigator.clipboard.writeText(selected!.content)}>Copy to clipboard</button>
-            <button class="mod-cta" onclick={restore}>Restore</button>
+            <button class="mod-cta" disabled={access !== "edit"} onclick={restore}>Restore</button>
           </div>
         {/if}
       </div>

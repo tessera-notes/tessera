@@ -1276,6 +1276,67 @@ select.dropdown:focus {
   grid-template-rows: auto auto 1fr;
 }
 
+/* ---------- version history and deleted files ---------- */
+
+.history-entry {
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+}
+.history-entry.is-clickable:hover {
+  background: var(--background-modifier-hover);
+}
+.history-entry.is-active {
+  background: var(--background-modifier-active-hover);
+}
+.history-entry.is-unverified {
+  opacity: 0.5;
+}
+.history-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.mod-version-history .file-recovery-body {
+  grid-template-columns: 300px 180px 1fr;
+}
+.is-mobile .mod-version-history .file-recovery-body {
+  grid-template-columns: 1fr;
+}
+.is-mobile .mod-version-history .file-recovery-snapshots {
+  max-height: 24vh;
+}
+.modal.mod-deleted-files {
+  width: min(700px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.deleted-list {
+  overflow: auto;
+}
+.deleted-entry {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.deleted-entry-info {
+  flex: 1;
+  min-width: 0;
+}
+.sync-excluded-folders {
+  max-height: 200px;
+  overflow: auto;
+}
+.sync-excluded-folders label,
+.sync-category {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
 /* ---------- split panes ---------- */
 
 .workspace-split.mod-root > .workspace-split {

@@ -5,13 +5,18 @@ import {
   changeRole,
   connectExistingVault,
   connectNewVault,
+  categoryOf,
   createInvite,
   decryptVaultName,
   DEFAULT_SYNC_OPTIONS,
+  deletedFiles,
+  fileVersions,
   InviteError,
   KeyChangedError,
   loadVaultKeys,
   normalizeServerUrl,
+  numberedPath,
+  readVersion,
   removeMember,
   revokeInvite,
   safetyCode,
@@ -23,6 +28,7 @@ import {
   TrustError,
   type Activity,
   type ConflictCopy,
+  type DeletedEntry,
   type DeviceInfo,
   type InviteRole,
   type Keyring,
@@ -30,11 +36,15 @@ import {
   type RejectedChange,
   type Role,
   type SharingAlert,
+  type SyncOptions,
   type SyncStatus,
   type VaultKeys,
+  type VersionEntry,
 } from "@tessera-notes/sync";
+import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, saveConnection, type Connection } from "./idb-sync-state";
+import { ACCESS_NOTICE } from "./access-notice";
 import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 
 export type SyncUiState = SyncStatus["state"] | "off";
@@ -82,6 +92,30 @@ export interface SharingWarning {
   oldCode?: string | null;
   newCode?: string | null;
 }
+
+export interface VersionRow extends VersionEntry {
+  /** Of the keys that signed this version; null when it does not verify. */
+  safetyCode: string | null;
+}
+
+export interface DeletedRow extends DeletedEntry {
+  deletion: VersionRow;
+}
+
+export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
+
+/** The bytes as text, or null when writing that text back would not give the
+ * same bytes (an attachment). */
+export function textOf(bytes: Uint8Array): string | null {
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+const bufferOf = (bytes: Uint8Array) => bytes.slice().buffer as ArrayBuffer;
 
 /** Plain-language messages for server error codes. */
 export function describeError(e: unknown): string {
@@ -720,6 +754,122 @@ export class SyncController {
     } finally {
       this.retrying = false;
     }
+  }
+
+  // ----- history and deleted files -----
+
+  /** The engine's verified keys: history is checked against these only,
+   * never against keys loaded some other way. */
+  get loadedKeys(): VaultKeys | null {
+    return this.engine?.keys ?? null;
+  }
+
+  private historySource() {
+    const account = this.account;
+    const keys = this.loadedKeys;
+    if (!account || !keys) throw new Error(KEYS_NOT_LOADED);
+    return { account, keys };
+  }
+
+  private versionRow(keys: VaultKeys, v: VersionEntry): VersionRow {
+    const author = v.verified ? keys.membersAt.get(v.change.membershipVersion)?.get(v.author.userId) : undefined;
+    return { ...v, safetyCode: author ? safetyCode(author.boxPublic, author.signPublic) : null };
+  }
+
+  /** The server's versions of the file at `path`, newest first; null for a
+   * file never synced. */
+  async history(path: string): Promise<VersionRow[] | null> {
+    const { account, keys } = this.historySource();
+    const fileId = this.engine!.fileIdOf(path);
+    if (!fileId) return null;
+    const versions = await fileVersions(account.api, account, keys, fileId);
+    return versions.reverse().map((v) => this.versionRow(keys, v));
+  }
+
+  /** Deleted files, the most recently deleted first. */
+  async deleted(): Promise<DeletedRow[]> {
+    const { account, keys } = this.historySource();
+    const list = await deletedFiles(account.api, account, keys);
+    return list
+      .sort((a, b) => b.deletedAt - a.deletedAt)
+      .map((d) => ({ ...d, deletion: this.versionRow(keys, d.deletion) }));
+  }
+
+  versionContent(entry: VersionEntry): Promise<Uint8Array> {
+    const { account, keys } = this.historySource();
+    return readVersion(account.api, keys, entry);
+  }
+
+  private checkMayRestore() {
+    const access = this.access;
+    if (access !== "edit") throw new Error(ACCESS_NOTICE[access]);
+  }
+
+  /** Put a version's bytes into `file` as an ordinary edit, which the engine
+   * then uploads under the current key. */
+  async restoreVersion(file: TFile, bytes: Uint8Array): Promise<void> {
+    this.checkMayRestore();
+    const { vault, workspace, recovery } = this.app;
+    // Unsaved typing is written first, so it cannot overwrite the restore.
+    await workspace.flushAll();
+    const text = textOf(bytes);
+    if (vault.getFileByPath(file.path) !== file) {
+      // Deleted while the history was open.
+      if (text !== null) await vault.create(file.path, text);
+      else await vault.createBinary(file.path, bufferOf(bytes));
+      return;
+    }
+    if (text === null) {
+      await vault.modifyBinary(file, bufferOf(bytes));
+      return;
+    }
+    await recovery?.snapshotContent(file.path, await vault.read(file), true).catch(() => {});
+    await vault.modify(file, text);
+    await workspace.reload(file);
+  }
+
+  /** Create a deleted file again, at its path or at `name 1.ext` when that
+   * is taken. Returns where it went. */
+  async restoreDeleted(entry: DeletedEntry): Promise<string> {
+    this.checkMayRestore();
+    const { vault } = this.app;
+    // Only where sync itself would write: a member who can write must not be
+    // able to have a restore put a file in, say, the plugins folder.
+    if (categoryOf(entry.path, vault.configDir) === null) throw new Error("This file is in a place that does not sync");
+    const bytes = await this.versionContent(entry.lastVersion);
+    const loaded = new Set(vault.getAllLoadedFiles().map((f) => f.path.toLowerCase()));
+    let path = entry.path;
+    // Settings files are not vault files, so the disk is asked as well.
+    for (const taken = new Set<string>(); loaded.has(path.toLowerCase()) || (await vault.adapter.exists(path)); ) {
+      taken.add(path);
+      path = numberedPath(entry.path, (p) => loaded.has(p.toLowerCase()) || taken.has(p));
+    }
+    const text = textOf(bytes);
+    if (path.startsWith(vault.configDir + "/")) {
+      const dir = path.slice(0, path.lastIndexOf("/"));
+      if (!(await vault.adapter.exists(dir))) await vault.adapter.mkdir(dir);
+      if (text !== null) await vault.adapter.write(path, text);
+      else await vault.adapter.writeBinary(path, bufferOf(bytes));
+      void this.syncNow();
+    } else if (text !== null) await vault.create(path, text);
+    else await vault.createBinary(path, bufferOf(bytes));
+    return path;
+  }
+
+  // ----- per-device choices -----
+
+  get syncOptions(): SyncOptions {
+    return this.connection?.options ?? DEFAULT_SYNC_OPTIONS;
+  }
+
+  /** Change what this device syncs. Kept with the connection on this
+   * device only. */
+  async setSyncOptions(options: SyncOptions): Promise<void> {
+    if (!this.connection) return;
+    this.connection = { ...this.connection, options };
+    const applied = this.engine?.setOptions(options);
+    await saveConnection(this.app.vaultPath, this.connection);
+    await applied;
   }
 
   dispose(): void {

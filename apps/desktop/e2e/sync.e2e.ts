@@ -588,3 +588,133 @@ describe("sharing in the app", () => {
     expect(text).toContain(safetyCode(bOutside.keys.boxPublic, bOutside.keys.signPublic));
   });
 });
+
+// ----- history, deleted files and per-device choices -----
+
+async function runCommand(w: Page, name: string) {
+  await closeSettings(w);
+  await w.keyboard.press("Control+p");
+  await w.fill(".prompt-input", name);
+  await w.click(`.suggestion-item:has-text('${name}')`);
+}
+
+/** Another session of this account, to see what reached the server. */
+async function serverChanges(email: string) {
+  const outside = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" });
+  const [vaultInfo] = await outside.api.vaults();
+  return async () => (await outside.api.changes(vaultInfo!.id, 0, 500)).changes;
+}
+
+const readText = (p: string) => fsp.readFile(p, "utf8").catch(() => null);
+
+describe("history in the app", () => {
+  test("restore an earlier version from history", async () => {
+    const a = await owner({ "Note.md": "first version\n" });
+    const changes = await serverChanges(a.email);
+    await fsp.writeFile(path.join(a.vault, "Note.md"), "second version\n");
+    await waitFor(async () => (await changes()).length === 2, 20_000, "second version on the server");
+    await closeSettings(a.win);
+    await openNote(a.win, "Note.md");
+
+    await runCommand(a.win, "Open version history");
+    const modal = ".modal.mod-version-history";
+    await waitFor(async () => (await a.win.locator(`${modal} .version-entry`).count()) === 2, 15_000, "two versions");
+    const text = (await a.win.textContent(modal)) ?? "";
+    expect(text).toContain(`${a.email} (as reported by the server)`);
+    // Newest first: the last entry is the first version.
+    await a.win.locator(`${modal} .version-entry`).last().click();
+    await a.win.waitForSelector(`${modal} .file-recovery-diff .diff-added:has-text('first')`);
+    await a.win.click(`${modal} button:has-text('Restore')`);
+    await a.win.click(".modal.mod-confirmation button:has-text('Restore')");
+    await a.win.waitForSelector(modal, { state: "detached" });
+    await waitFor(async () => (await readText(path.join(a.vault, "Note.md"))) === "first version\n", 10_000, "restored on disk");
+    await waitFor(async () => (await editorText(a.win))?.includes("first version") ?? false, 10_000, "restored in the editor");
+    await waitFor(async () => (await changes()).length === 3, 20_000, "restore uploaded as a new version");
+  });
+
+  test("restore a deleted file", async () => {
+    const a = await owner({ "Gone.md": "precious\n", "Keep.md": "keep\n" });
+    const changes = await serverChanges(a.email);
+    await fsp.rm(path.join(a.vault, "Gone.md"));
+    await waitFor(async () => (await changes()).some((c) => c.deleted), 20_000, "deletion on the server");
+
+    const modal = ".modal.mod-deleted-files";
+    const restore = async () => {
+      await runCommand(a.win, "Show deleted files");
+      await a.win.waitForSelector(`${modal} .deleted-entry:has-text('Gone.md')`, { timeout: 15_000 });
+      expect(await a.win.textContent(modal)).toContain(`${a.email} (as reported by the server)`);
+      await a.win.click(`${modal} .deleted-entry:has-text('Gone.md') button:has-text('Restore')`);
+    };
+    await restore();
+    await waitFor(async () => (await readText(path.join(a.vault, "Gone.md"))) === "precious\n", 10_000, "Gone.md back");
+    await waitFor(async () => (await changes()).length === 4, 20_000, "restore uploaded");
+
+    // Deleted again, with its path taken since: restored beside it.
+    await a.win.keyboard.press("Escape");
+    await fsp.rm(path.join(a.vault, "Gone.md"));
+    await waitFor(async () => (await changes()).length === 5, 20_000, "second deletion");
+    await runCommand(a.win, "Show deleted files");
+    await a.win.waitForSelector(`${modal} .deleted-entry:has-text('Gone.md')`, { timeout: 15_000 });
+    await fsp.writeFile(path.join(a.vault, "Gone.md"), "someone else\n");
+    await a.win.waitForSelector('.nav-file-title[data-path="Gone.md"]', { timeout: 15_000 });
+    await a.win.click(`${modal} .deleted-entry:has-text('Gone.md') button:has-text('Restore')`);
+    await waitFor(async () => (await readText(path.join(a.vault, "Gone 1.md"))) === "precious\n", 10_000, "Gone 1.md");
+    expect(await readText(path.join(a.vault, "Gone.md"))).toBe("someone else\n");
+  });
+
+  test("turning off images stops their sync on this device only", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const b = await instance();
+    await logIn(b.win, a.email);
+    await b.win.click(".sync-remote-vault:has-text('Team notes') button:has-text('Connect')");
+    await waitFor(() => fileExists(path.join(b.vault, "Start.md")), 10_000, "Start.md on B");
+    await fsp.mkdir(path.join(a.vault, "Private"));
+    await waitFor(() => fileExists(path.join(b.vault, "Private")), 15_000, "folder on B");
+
+    await b.win.uncheck(".sync-settings input[name=sync-images]");
+    await b.win.check('.sync-settings .sync-excluded-folders input[value="Private"]');
+    await closeSettings(b.win);
+
+    await fsp.writeFile(path.join(a.vault, "from-a.png"), "png from A");
+    await fsp.writeFile(path.join(a.vault, "Private", "secret.md"), "secret\n");
+    await fsp.writeFile(path.join(a.vault, "After.md"), "after\n");
+    await waitFor(() => fileExists(path.join(b.vault, "After.md")), 15_000, "After.md on B");
+    await syncNow(b.win);
+    await waitFor(async () => (await syncState(b.win)) === "idle", 10_000, "B idle");
+    expect(await fileExists(path.join(b.vault, "from-a.png"))).toBe(false);
+    expect(await fileExists(path.join(b.vault, "Private", "secret.md"))).toBe(false);
+
+    await fsp.writeFile(path.join(b.vault, "from-b.png"), "png from B");
+    await fsp.writeFile(path.join(b.vault, "Marker.md"), "marker\n");
+    await waitFor(() => fileExists(path.join(a.vault, "Marker.md")), 15_000, "Marker.md on A");
+    expect(await fileExists(path.join(a.vault, "from-b.png"))).toBe(false);
+    expect(await fileExists(path.join(a.vault, "from-a.png"))).toBe(true);
+    // The other device's choices are its own.
+    await openSyncSettings(a.win);
+    expect(await a.win.isChecked(".sync-settings input[name=sync-images]")).toBe(true);
+
+    // Kept on this device across a restart of the settings, and undone here.
+    await openSyncSettings(b.win);
+    expect(await b.win.isChecked(".sync-settings input[name=sync-images]")).toBe(false);
+    await b.win.check(".sync-settings input[name=sync-images]");
+    await waitFor(() => fileExists(path.join(b.vault, "from-a.png")), 15_000, "from-a.png on B");
+    await waitFor(() => fileExists(path.join(a.vault, "from-b.png")), 15_000, "from-b.png on A");
+  });
+
+  test("a reader can view history but not restore", async () => {
+    const a = await owner({ "Shared.md": "shared text\n" });
+    const link = await invite(a, "reader");
+    const { b, folder } = await joinWith(link);
+    await waitFor(() => fileExists(path.join(folder, "Shared.md")), 15_000, "Shared.md for the reader");
+    await syncNow(a.win);
+    await syncNow(b.win);
+    await waitFor(async () => (await syncRole(b.win)) === "reader", 15_000, "reader role");
+
+    await openNote(b.win, "Shared.md");
+    await runCommand(b.win, "Open version history");
+    const modal = ".modal.mod-version-history";
+    await b.win.click(`${modal} .version-entry`);
+    await b.win.waitForSelector(`${modal} .version-readonly:has-text('Read-only')`);
+    expect(await b.win.isDisabled(`${modal} button:has-text('Restore')`)).toBe(true);
+  });
+});
