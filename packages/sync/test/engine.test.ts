@@ -1708,6 +1708,38 @@ describe("SyncEngine conflict copies", () => {
   });
 });
 
+describe("SyncEngine conflict copy names", () => {
+  it("looks a failed name up once per cycle, however many conflicts it has", async () => {
+    const user = await newUser(server);
+    let lookups = 0;
+    const failing: typeof fetch = async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith("/devices")) {
+        lookups++;
+        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+      }
+      return fetch(input, init);
+    };
+    const files = { "a.md": "one\ntwo\nthree\n", "b.md": "one\ntwo\nthree\n" };
+    const a = await device(server, user, "Laptop", files);
+    const b = await device(server, user, "Phone", files, failing);
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    await joinRemote(b, vaultId);
+    for (const p of ["a.md", "b.md"]) {
+      await a.vault.modify(a.vault.getFileByPath(p)!, "one\nTWO from the laptop\nthree\n");
+      await b.vault.modify(b.vault.getFileByPath(p)!, "one\n2 from the phone\nthree\n");
+    }
+    await a.engine!.syncNow();
+    lookups = 0;
+    await b.engine!.syncNow();
+    const copies = Object.keys(await snapshot(b.adapter)).filter((p) => p.includes("(conflicted copy "));
+    expect(copies).toHaveLength(2);
+    // Named after this device, the fallback.
+    for (const c of copies) expect(c).toMatch(/\(conflicted copy Phone \d{12}\)\.md$/);
+    expect(lookups).toBe(1);
+  });
+});
+
 describe("SyncEngine push notices", () => {
   it("a notice above the head the server reports does not start cycle after cycle", async () => {
     const user = await newUser(server);

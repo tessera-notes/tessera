@@ -1262,7 +1262,11 @@ export class SyncEngine {
       const at = email.indexOf("@");
       return (at >= 0 ? email.slice(0, at) : email).trim() || ch.userId.slice(0, 6);
     } catch {
-      // Only a name: the copy is made all the same.
+      // Only a name: the copy is made all the same, and the lookup is not
+      // tried again this cycle (a server that hangs would cost every
+      // conflict the full timeout).
+      if (own) this.copyNames.devices ??= new Map();
+      else this.copyNames.members ??= new Map();
       return own ? this.deviceName : ch.userId.slice(0, 6);
     }
   }
