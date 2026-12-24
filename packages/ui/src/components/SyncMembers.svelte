@@ -11,8 +11,13 @@
   let link = $state<string | null>(null);
   let copied = $state(false);
 
+  /** Bumped by every refresh: only the newest one's answer is shown, so a
+   * slower earlier one never brings back what it saw. */
+  let refreshes = 0;
   async function refresh() {
-    view = await sync.members();
+    const n = ++refreshes;
+    const next = await sync.members();
+    if (n === refreshes) view = next;
   }
   // Load again whenever a sync verified new keys.
   $effect(() => {
