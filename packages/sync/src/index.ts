@@ -10,3 +10,4 @@ export * from "./state";
 export * from "./paths";
 export * from "./engine";
 export * from "./server-url";
+export * from "./history";
