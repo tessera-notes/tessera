@@ -1463,8 +1463,11 @@ export class SyncEngine {
     }
     for (const [p, l] of local) {
       if (claimed.has(p)) continue;
+      // Never a note for a settings file or the other way round: a move
+      // between the two is not one sync makes or reports.
       const i = missing.findIndex((id) => {
         const e = this.st.files[id]!;
+        if (this.isConfigPath(this.localPathOf(id)) !== this.isConfigPath(p)) return false;
         return e.kind === l.kind && (l.kind === "file" ? e.sha256 === l.sha : e.path.split("/").pop() === p.split("/").pop());
       });
       if (i >= 0) {

@@ -1876,3 +1876,36 @@ describe("SyncEngine settings and unlisted files", () => {
   });
 
 });
+
+describe("SyncEngine moves found by content", () => {
+  it("a missing file is never taken as moved between the notes and the settings folder", async () => {
+    const same = '{"vimMode":true}';
+    const other = '{"editor:save-file":[]}';
+    const { a, b, vaultId } = await pair({ "n.md": same, ".obsidian/hotkeys.json": other, "k.md": "k\n" });
+    await b.engine!.syncNow();
+    const idOf = async (d: Device, path: string) => (await liveEntries(d, vaultId)).find(([, f]) => f.path === path)?.[0];
+    const note = await idOf(a, "n.md");
+    const hotkeys = await idOf(a, ".obsidian/hotkeys.json");
+    // The note goes and a settings file with the same bytes appears; the
+    // settings file goes and a note with its bytes appears.
+    await a.vault.delete(a.vault.getFileByPath("n.md")!);
+    await a.adapter.write(".obsidian/app.json", same);
+    await a.adapter.remove(".obsidian/hotkeys.json");
+    await a.vault.create("h.md", other);
+    await a.engine!.syncNow();
+    const appJson = await idOf(a, ".obsidian/app.json");
+    const h = await idOf(a, "h.md");
+    expect(appJson).toBeDefined();
+    expect(h).toBeDefined();
+    expect([appJson, h]).not.toContain(note);
+    expect([appJson, h]).not.toContain(hotkeys);
+    const st = (await a.state.load(vaultId))!;
+    expect(st.files[note!]!.deleted).toBe(true);
+    expect(st.files[hotkeys!]!.deleted).toBe(true);
+    await b.engine!.syncNow();
+    expect(await b.adapter.read(".obsidian/app.json")).toBe(same);
+    expect(await b.adapter.read("h.md")).toBe(other);
+    expect(await b.adapter.exists("n.md")).toBe(false);
+    expect(await b.adapter.exists(".obsidian/hotkeys.json")).toBe(false);
+  });
+});
