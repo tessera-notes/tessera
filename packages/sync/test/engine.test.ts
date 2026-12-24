@@ -643,7 +643,6 @@ describe("SyncEngine with roles", () => {
     await owner.engine!.stop();
     const log: string[] = [];
     const { member } = await invitee(owner, vaultId, "editor", logging(log));
-    const engine = await keyringEngine(member, vaultId);
     const { ring, keys } = await ownerKeys(owner, vaultId);
     await rotateEpoch(owner.account.api, owner.account, ring, keys);
     const phone = await device(server, user, "Owner phone");
@@ -652,7 +651,17 @@ describe("SyncEngine with roles", () => {
     for (const n of [1, 2, 3]) await phone.vault.create(`held-${n}.md`, `held back ${n}\n`);
     await phone.engine!.syncNow();
 
-    // Each cycle starts by reading the keyring (a poll may add a cycle).
+    // No poll in between: each sync below is exactly one cycle.
+    await member.state.save({ vaultId, serverUrl: member.account.api.baseUrl, cursor: 0, files: {}, pending: [] });
+    const engine = new SyncEngine({
+      vault: member.vault, api: member.account.api, account: member.account, state: member.state, deviceName: member.name,
+      options: ALL_ON, vaultId, keyring: await Keyring.load(member.account.api, member.account), debounceMs: 20, pollMs: 600_000,
+    });
+    member.engine = engine;
+    await engine.start();
+    // The socket opening may add a cycle; each cycle starts by reading the
+    // keyring.
+    await engine.syncNow();
     const count = (from: number, line: string) => log.slice(from).filter((l) => l === line).length;
     for (let round = 0; round < 2; round++) {
       const at = log.length;
