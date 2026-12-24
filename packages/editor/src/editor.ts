@@ -183,6 +183,19 @@ export interface EditorOptions {
   settings?: Partial<EditorSettings>;
   /** Called after every change to the document (not for setValue/applyExternal). */
   onChange?: (doc: string) => void;
+  /** Start read-only (see `setReadOnly`). */
+  readOnly?: boolean;
+}
+
+/** Read-only: no typing (the content is not editable), and no change from a
+ * command or widget either. Changes from disk (`applyExternal`) still apply. */
+function readOnlyExtensions(on: boolean): Extension {
+  if (!on) return [];
+  return [
+    EditorState.readOnly.of(true),
+    EditorView.editable.of(false),
+    EditorState.changeFilter.of((tr) => tr.annotation(externalChange) === true),
+  ];
 }
 
 export class MarkdownEditor {
@@ -191,6 +204,8 @@ export class MarkdownEditor {
   private behaviour = new Compartment();
   private hostSlot = new Compartment();
   private wrapper = new Compartment();
+  private readOnlySlot = new Compartment();
+  private readOnly: boolean;
   private extraClasses: string[] = [];
   private settings: EditorSettings;
   private silent = false;
@@ -198,6 +213,7 @@ export class MarkdownEditor {
 
   constructor(opts: EditorOptions) {
     this.settings = { ...DEFAULT_EDITOR_SETTINGS, ...opts.settings };
+    this.readOnly = opts.readOnly ?? false;
     const onChange = opts.onChange;
     this.extensions = [
       this.hostSlot.of(editorHost.of(opts.host)),
@@ -222,6 +238,7 @@ export class MarkdownEditor {
       this.mode.of(this.modeExtensions()),
       this.behaviour.of(this.behaviourExtensions()),
       this.wrapper.of([]),
+      this.readOnlySlot.of(readOnlyExtensions(this.readOnly)),
       EditorView.updateListener.of((u) => {
         if (u.docChanged && !this.silent && onChange) onChange(u.state.doc.toString());
       }),
@@ -291,6 +308,17 @@ export class MarkdownEditor {
     this.applyWrapperClasses();
   }
 
+  /** Allow or block editing (a shared vault this account may only read). */
+  setReadOnly(on: boolean) {
+    if (on === this.readOnly) return;
+    this.readOnly = on;
+    this.view.dispatch({ effects: this.readOnlySlot.reconfigure(readOnlyExtensions(on)) });
+  }
+
+  get isReadOnly() {
+    return this.readOnly;
+  }
+
   setHost(host: EditorHost) {
     this.view.dispatch({ effects: this.hostSlot.reconfigure(editorHost.of(host)) });
   }
@@ -312,6 +340,7 @@ export class MarkdownEditor {
           this.mode.reconfigure(this.modeExtensions()),
           this.behaviour.reconfigure(this.behaviourExtensions()),
           this.wrapper.reconfigure(this.wrapperClasses()),
+          this.readOnlySlot.reconfigure(readOnlyExtensions(this.readOnly)),
         ],
       });
     } finally {
