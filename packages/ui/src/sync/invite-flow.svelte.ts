@@ -1,6 +1,7 @@
 // Accepting an invite link: pasted in Sync settings or opened as a
-// tessera:// link. Signs in to the link's server when needed, accepts the
-// invite, then opens a folder the user picks as a vault and connects it.
+// tessera:// link. Signs in to the link's server when needed, shows what the
+// invite offers and accepts it only when the user says Join, then opens a
+// folder the user picks as a vault and connects it.
 //
 // The link holds the invite's secret: it is kept only until the invite is
 // accepted, and never logged or shown.
@@ -11,6 +12,8 @@ import {
   KeyChangedError,
   normalizeServerUrl,
   parseInviteLink,
+  previewInvite,
+  safetyCode,
   SyncAccount,
   SyncApi,
   SyncApiError,
@@ -23,12 +26,14 @@ import { loadConnection } from "./idb-sync-state";
 import { loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 import { describeError } from "./sync-controller.svelte";
 
-export type InviteStep = "closed" | "signin" | "recovery" | "working" | "choose" | "error";
+export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "error";
 
 export interface AcceptedVault {
   vaultId: string;
   vaultName: string;
   role: InviteRole;
+  /** The owner's safety code, from the invite. */
+  ownerCode: string;
 }
 
 export interface InviteHooks {
@@ -86,15 +91,23 @@ export class InviteFlow {
 
   private fail(e: unknown) {
     this.link = null;
-    this.error = InviteFlow.explain(e);
+    this.error = this.explain(e);
     this.step = "error";
     this.busy = false;
   }
 
-  static explain(e: unknown): string {
+  private explain(e: unknown): string {
     if (e instanceof InviteError) return e.message;
     if (e instanceof KeyChangedError) {
-      return "The owner's keys in this invite differ from the ones pinned for them earlier, so nothing was accepted. Compare safety codes with the owner and ask for a new invite.";
+      const pinned = this.keyring?.pins.get(e.userId);
+      const now = e.keys ? safetyCode(e.keys.boxPublic, e.keys.signPublic) : this.vault?.ownerCode;
+      const codes = [
+        pinned ? `Pinned safety code: ${safetyCode(pinned.boxPublic, pinned.signPublic)}.` : "",
+        now ? `Safety code in this invite: ${now}.` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return `The owner's keys in this invite differ from the ones pinned for them earlier, so nothing was accepted.${codes ? ` ${codes}` : ""} Compare safety codes with the owner and ask for a new invite.`;
     }
     return describeError(e);
   }
@@ -127,7 +140,7 @@ export class InviteFlow {
       return;
     }
     this.account = account;
-    await this.accept();
+    await this.preview();
   }
 
   /** An account signed in to the link's server: the open vault's, or the
@@ -166,12 +179,12 @@ export class InviteFlow {
       this.account = account;
       await this.persist(account);
     } catch (e) {
-      this.error = InviteFlow.explain(e);
+      this.error = this.explain(e);
       return;
     } finally {
       this.busy = false;
     }
-    await this.accept();
+    await this.preview();
   }
 
   private async persist(account: SyncAccount) {
@@ -181,41 +194,75 @@ export class InviteFlow {
   /** After sign-up, once the user saved the recovery words. */
   async confirmRecoverySaved(): Promise<void> {
     this.recoveryWords = null;
-    await this.accept();
+    await this.preview();
   }
 
-  private async accept(): Promise<void> {
+  /** Read the invite and ask before accepting: nothing changes until Join. */
+  private async preview(): Promise<void> {
     const account = this.account;
     const link = this.link;
     if (!account || !link) return;
     this.step = "working";
-    this.message = "Accepting the invite...";
+    this.message = "Reading the invite...";
     this.busy = true;
     const generation = this.generation;
     try {
       const keyring = await loadKeyring(account, (r) => this.conflicts.push(r));
+      this.keyring = keyring;
+      const p = await previewInvite(account.api, account, keyring, link);
+      if (generation !== this.generation) return;
+      this.vault = {
+        vaultId: p.vaultId,
+        vaultName: p.vaultName,
+        role: p.role,
+        ownerCode: safetyCode(p.ownerBoxPublic, p.ownerSignPublic),
+      };
+      this.step = "confirm";
+      this.busy = false;
+    } catch (e) {
+      if (generation !== this.generation) return;
+      this.failOrSignIn(e);
+    }
+  }
+
+  /** The user said Join: accept the invite. */
+  async join(): Promise<void> {
+    const account = this.account;
+    const link = this.link;
+    const keyring = this.keyring;
+    const shown = this.vault;
+    if (!account || !link || !keyring || !shown || this.step !== "confirm") return;
+    this.step = "working";
+    this.message = "Accepting the invite...";
+    this.busy = true;
+    this.error = null;
+    const generation = this.generation;
+    try {
       const vault = await acceptInvite(account.api, account, keyring, link);
       // Closed meanwhile: accepted all the same, so it can be connected
       // later from Sync settings.
       if (generation !== this.generation) return;
       // Used: forget the secret.
       this.link = null;
-      this.keyring = keyring;
-      this.vault = vault;
+      this.vault = { ...vault, ownerCode: shown.ownerCode };
       this.step = "choose";
       this.busy = false;
     } catch (e) {
       if (generation !== this.generation) return;
-      if (e instanceof SyncApiError && e.status === 401) {
-        // The saved session is no longer valid: sign in again.
-        this.account = null;
-        this.error = describeError(e);
-        this.step = "signin";
-        this.busy = false;
-        return;
-      }
-      this.fail(e);
+      this.failOrSignIn(e);
     }
+  }
+
+  private failOrSignIn(e: unknown) {
+    if (e instanceof SyncApiError && e.status === 401) {
+      // The saved session is no longer valid: sign in again.
+      this.account = null;
+      this.error = describeError(e);
+      this.step = "signin";
+      this.busy = false;
+      return;
+    }
+    this.fail(e);
   }
 
   /** Pick a folder for the vault, open it and connect it. */

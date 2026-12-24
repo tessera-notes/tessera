@@ -15,9 +15,10 @@
     password = "";
   }
 
-  const ROLE: Record<string, string> = {
-    editor: "an editor: you can read and change its notes",
-    reader: "a reader: you can read its notes but not change them",
+  const ROLE: Record<string, string> = { editor: "an editor", reader: "a reader" };
+  const CAN: Record<string, string> = {
+    editor: "Editors can read and change its notes.",
+    reader: "Readers can read its notes but not change them.",
   };
 </script>
 
@@ -64,6 +65,16 @@
           </div>
         {:else if flow.step === "working"}
           <p class="invite-working">{flow.message}</p>
+        {:else if flow.step === "confirm" && flow.vault}
+          <div class="invite-confirm">
+            <p class="setting-item-name">Join "{flow.vault.vaultName}" as {ROLE[flow.vault.role]}?</p>
+            <p>{CAN[flow.vault.role]} Nothing changes until you join.</p>
+            <p>The owner's safety code: <span class="sync-safety-code">{flow.vault.ownerCode}</span>. Compare it with the owner to be sure the invite is theirs.</p>
+            <div class="modal-button-container">
+              <button class="mod-cta" disabled={flow.busy} onclick={() => void flow.join()}>Join</button>
+              <button onclick={() => flow.close()}>Cancel</button>
+            </div>
+          </div>
         {:else if flow.step === "choose" && flow.vault}
           <div class="invite-choose">
             <p>You joined "{flow.vault.vaultName}" as {ROLE[flow.vault.role]}.</p>
@@ -72,9 +83,11 @@
           </div>
         {/if}
       </div>
-      <div class="modal-button-container">
-        <button onclick={() => flow.close()}>{flow.step === "choose" ? "Later" : flow.step === "error" ? "Close" : "Cancel"}</button>
-      </div>
+      {#if flow.step !== "confirm"}
+        <div class="modal-button-container">
+          <button onclick={() => flow.close()}>{flow.step === "choose" ? "Later" : flow.step === "error" ? "Close" : "Cancel"}</button>
+        </div>
+      {/if}
       {#if flow.step === "choose"}
         <p class="setting-item-description">Later: connect this vault from Settings, Sync, on any of your devices.</p>
       {/if}

@@ -29,6 +29,7 @@ import {
   type MemberInfo,
   type RejectedChange,
   type Role,
+  type SharingAlert,
   type SyncStatus,
   type VaultKeys,
 } from "@tessera-notes/sync";
@@ -148,6 +149,10 @@ export class SyncController {
   /** Invites whose revocation failed here: tried again after a sync. */
   private unfinishedRevocations = new Set<string>();
   private retrying = false;
+  /** Sharing warnings already shown, so a cause found again is not repeated. */
+  private shownWarnings = new Set<string>();
+  /** Why the last sharing call failed. */
+  private lastFailure: unknown = null;
   private readonly initDone: Promise<void>;
   private finishInit!: () => void;
 
@@ -232,7 +237,12 @@ export class SyncController {
     return this.emails.get(userId) ?? `the user ${userId}`;
   }
 
+  /** Show a sharing warning as a notice and in the panel, once per
+   * distinct cause however often it is found again. */
   private warn(w: Omit<SharingWarning, "time">) {
+    const key = JSON.stringify([w.message, w.oldCode ?? null, w.newCode ?? null]);
+    if (this.shownWarnings.has(key)) return;
+    this.shownWarnings.add(key);
     this.sharingWarnings = [{ ...w, time: Date.now() }, ...this.sharingWarnings].slice(0, 50);
     this.app.notice(w.message, 10_000);
   }
@@ -252,17 +262,43 @@ export class SyncController {
     }
   }
 
-  /** A member's keys differ from the pinned ones: name them and show both codes. */
+  /** A member's keys differ from the pinned ones (found by a sharing call
+   * here): name them and show both codes. */
   private keyChanged(e: KeyChangedError, keys: VaultKeys | null, keyring: Keyring | null) {
     const pinned = keyring?.pins.get(e.userId);
-    const now = keys?.members.get(e.userId);
-    const oldCode = pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null;
-    const newCode = now ? safetyCode(now.boxPublic, now.signPublic) : null;
+    const now = e.keys ?? keys?.members.get(e.userId);
+    this.keyChangedWarning(
+      e.userId,
+      pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null,
+      now ? safetyCode(now.boxPublic, now.signPublic) : null,
+    );
+  }
+
+  private keyChangedWarning(userId: string, oldCode: string | null, newCode: string | null, email?: string) {
+    const known = email ?? this.emails.get(userId);
+    const who = known ? `${known} (email as reported by the server)` : `the user ${userId}`;
     this.warn({
-      message: `The keys of ${this.who(e.userId)} changed since they were pinned, so nothing was changed. Compare safety codes with them.`,
+      message: `The keys of ${who} differ from the ones pinned for them, so nothing was changed for them. Compare safety codes with them.`,
       oldCode,
       newCode,
     });
+  }
+
+  /** What the engine found while syncing: changed keys and keyring
+   * disagreements, shown like the ones found here. */
+  private async engineAlert(a: SharingAlert): Promise<void> {
+    if (a.kind === "keyring-conflict") {
+      this.keyringConflicts(a);
+      return;
+    }
+    if (a.email === undefined && !this.emails.has(a.userId) && this.account) {
+      try {
+        for (const m of await this.account.api.members(a.vaultId)) if (typeof m.email === "string") this.emails.set(m.userId, m.email);
+      } catch {
+        // Named by user id instead.
+      }
+    }
+    this.keyChangedWarning(a.userId, a.pinnedCode, a.newCode, a.email);
   }
 
   private async run<T>(fn: () => Promise<T>): Promise<T | undefined> {
@@ -457,7 +493,16 @@ export class SyncController {
       this.noteAccess();
       if (engine.status.state === "idle" && this.unfinishedRevocations.size > 0) void this.retryRevocations();
     };
-    this.offEngine.push(engine.on("status", refresh), engine.on("activity", refresh), engine.on("error", refresh));
+    this.offEngine.push(
+      engine.on("status", refresh),
+      engine.on("activity", refresh),
+      engine.on("error", refresh),
+      engine.on("sharing", (a) => {
+        if (this.engine === engine) void this.engineAlert(a as SharingAlert);
+      }),
+    );
+    // Found before this controller listened (the first sync of a connect).
+    for (const a of engine.alerts) void this.engineAlert(a);
     refresh();
   }
 
@@ -530,6 +575,7 @@ export class SyncController {
       this.error = "This folder does not sync with a vault.";
       return undefined;
     }
+    this.lastFailure = null;
     const result = await this.run(async () => {
       let keyring: Keyring | null = null;
       const attempt = (ring: Keyring) => {
@@ -547,6 +593,7 @@ export class SyncController {
           return await attempt(keyring);
         }
       } catch (e) {
+        this.lastFailure = e;
         if (e instanceof KeyChangedError) this.keyChanged(e, engine.keys, keyring);
         throw e;
       }
@@ -632,8 +679,14 @@ export class SyncController {
       await revokeInvite(account.api, account, keyring, keys, inviteId);
       return true;
     });
-    if (done) this.unfinishedRevocations.delete(inviteId);
-    else if (this.error) this.error = `${this.error} The revocation will be retried.`;
+    if (done) {
+      this.unfinishedRevocations.delete(inviteId);
+    } else if (this.lastFailure instanceof KeyChangedError) {
+      // Retrying cannot help until the keys are sorted out with that person.
+      this.unfinishedRevocations.delete(inviteId);
+    } else if (this.error) {
+      this.error = `${this.error} The revocation will be retried.`;
+    }
     return !!done;
   }
 
@@ -655,7 +708,10 @@ export class SyncController {
           await revokeInvite(account.api, account, keyring, engine.keys ?? keys, id);
           this.unfinishedRevocations.delete(id);
         } catch (e) {
-          if (e instanceof KeyChangedError) this.keyChanged(e, engine.keys, keyring);
+          if (e instanceof KeyChangedError) {
+            this.keyChanged(e, engine.keys, keyring);
+            this.unfinishedRevocations.delete(id);
+          }
           break;
         }
       }

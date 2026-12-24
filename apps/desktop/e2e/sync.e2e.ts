@@ -1,6 +1,7 @@
 // End-to-end tests for sync: milestone 1, and sharing (milestone 2).
 
 import * as fsp from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { startServer, type TestServer } from "../../../packages/sync/test/helpers/server";
 import { SyncAccount } from "../../../packages/sync/src/account";
 import { SyncApi } from "../../../packages/sync/src/api";
+import { Keyring, safetyCode } from "../../../packages/sync/src/keyring";
 
 const APP_DIR = path.resolve(__dirname, "..");
 const ELECTRON = createRequire(import.meta.url)("electron") as string;
@@ -303,14 +305,15 @@ async function syncNow(w: Page) {
 const syncRole = (w: Page) => w.getAttribute(".status-bar .sync-status", "data-role");
 
 /** An owner with a new remote vault "Team notes" made from `files`. */
-async function owner(files: Record<string, string>): Promise<Instance> {
+async function owner(files: Record<string, string>): Promise<Instance & { email: string }> {
   const a = await instance(files);
-  await signUp(a.win, nextEmail());
+  const email = nextEmail();
+  await signUp(a.win, email);
   await confirmRecovery(a.win);
   await a.win.fill(".sync-connect input[name=vaultName]", "Team notes");
   await a.win.click(".sync-connect button:has-text('Create remote vault')");
   await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "owner idle");
-  return a;
+  return Object.assign(a, { email });
 }
 
 /** Make an invite link in the owner's Members section. */
@@ -325,18 +328,19 @@ async function invite(a: Instance, role: "editor" | "reader"): Promise<string> {
   return link;
 }
 
-/** A second user who signs up, then opens the link and picks a new folder
- * (the folder dialog answers with it). Returns the folder. */
-async function joinWith(link: string, how: "paste" | "open" = "paste"): Promise<{ b: Instance; folder: string }> {
+/** A second user, signed up in a folder of their own. */
+async function member(): Promise<Instance & { email: string }> {
   const b = await instance();
-  await signUp(b.win, nextEmail());
+  const email = nextEmail();
+  await signUp(b.win, email);
   await confirmRecovery(b.win);
-  const folder = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-sync-joined-"));
-  joinedFolders.push(folder);
-  await b.app.evaluate(({ dialog }, p) => {
-    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [p] })) as unknown as typeof dialog.showOpenDialog;
-  }, folder);
+  return Object.assign(b, { email });
+}
+
+/** Paste or open the link; the app asks before accepting anything. */
+async function openLink(b: Instance, link: string, how: "paste" | "open" = "paste") {
   if (how === "paste") {
+    if (!(await b.win.isVisible(".sync-settings"))) await openSyncSettings(b.win);
     await b.win.fill(".sync-settings input[name=inviteLink]", link);
     await b.win.click(".sync-settings button:has-text('Join')");
   } else {
@@ -347,6 +351,25 @@ async function joinWith(link: string, how: "paste" | "open" = "paste"): Promise<
     const child = spawn(ELECTRON, [APP_DIR, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
     await new Promise((r) => child.once("exit", r));
   }
+  await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 15_000 });
+  expect(await b.win.textContent(".invite-accept .invite-confirm")).toContain('Join "Team notes"');
+}
+
+/** Open the link, confirm, and pick a new folder (the folder dialog answers
+ * with it). Returns the folder. */
+async function joinWith(
+  link: string,
+  how: "paste" | "open" = "paste",
+  existing?: Instance,
+): Promise<{ b: Instance; folder: string }> {
+  const b = existing ?? (await member());
+  const folder = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-sync-joined-"));
+  joinedFolders.push(folder);
+  await b.app.evaluate(({ dialog }, p) => {
+    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [p] })) as unknown as typeof dialog.showOpenDialog;
+  }, folder);
+  await openLink(b, link, how);
+  await b.win.click(".invite-accept .invite-confirm button:has-text('Join')");
   await b.win.waitForSelector(".invite-accept .invite-choose", { timeout: 15_000 });
   expect(await b.win.textContent(".invite-accept")).toContain("Team notes");
   await b.win.click(".invite-accept button:has-text('Choose folder')");
@@ -452,5 +475,116 @@ describe("sharing in the app", () => {
     await waitFor(async () => (await syncState(b.win)) === "removed", 15_000, "removed state");
     await b.win.waitForSelector(".sync-panel :text('You were removed from this vault; your files here stay as they are')");
     expect(await fsp.readFile(path.join(folder, "Kept.md"), "utf8")).toBe("kept\n");
+  });
+
+  test("an opened invite asks first: Cancel changes nothing, and Later connects from settings", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const link = await invite(a, "editor");
+    const b = await member();
+
+    await openLink(b, link);
+    await b.win.click(".invite-accept button:has-text('Cancel')");
+    await b.win.waitForSelector(".invite-accept", { state: "detached" });
+    const outside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", { name: "Check", platform: "test" });
+    expect(await outside.api.vaults()).toEqual([]);
+    expect((await outside.api.getKeyring()).version).toBe(0);
+
+    // Join, then "Later": the vault is connected from Sync settings instead.
+    await openLink(b, link);
+    await b.win.click(".invite-accept .invite-confirm button:has-text('Join')");
+    await b.win.waitForSelector(".invite-accept .invite-choose", { timeout: 15_000 });
+    await b.win.click(".invite-accept button:has-text('Later')");
+    await b.win.waitForSelector(".invite-accept", { state: "detached" });
+    await closeSettings(b.win);
+    await openSyncSettings(b.win);
+    await b.win.click(".sync-remote-vault:has-text('Team notes') button:has-text('Connect')", { timeout: 15_000 });
+    await waitFor(async () => (await syncRole(b.win)) === "pending", 15_000, "pending role");
+    await waitFor(() => fileExists(path.join(b.vault, "Start.md")), 15_000, "Start.md in the connected folder");
+  });
+
+  test("an owner device names whose keys changed, with both safety codes", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const link = await invite(a, "editor");
+    const b = await member();
+    // Another of the owner's devices pinned other keys for B earlier.
+    const device = { name: "Check", platform: "test" };
+    const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
+    const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
+    const ring = await Keyring.load(aOutside.api, aOutside);
+    const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
+    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    await ring.save();
+
+    await joinWith(link, "paste", b);
+    await syncNow(a.win);
+    await syncNow(a.win);
+    const entry = ".sync-panel .sync-sharing-warning";
+    await a.win.waitForSelector(entry, { timeout: 15_000 });
+    expect(await a.win.locator(entry).count()).toBe(1);
+    const text = (await a.win.textContent(entry)) ?? "";
+    expect(text).toContain(b.email);
+    expect(text).toContain(safetyCode(earlier.boxPublic, earlier.signPublic));
+    expect(text).toContain(safetyCode(bOutside.keys.boxPublic, bOutside.keys.signPublic));
+    expect(await syncRole(b.win)).toBe("pending");
+  });
+
+  test("an invite whose owner keys differ from the pinned ones shows both safety codes", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const link = await invite(a, "editor");
+    const b = await member();
+    // Another of B's devices pinned other keys for the owner earlier.
+    const device = { name: "Check", platform: "test" };
+    const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
+    const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
+    const ring = await Keyring.load(bOutside.api, bOutside);
+    const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
+    ring.replacePin(aOutside.userId, earlier, "safety-code");
+    await ring.save();
+
+    await b.win.fill(".sync-settings input[name=inviteLink]", link);
+    await b.win.click(".sync-settings button:has-text('Join')");
+    await b.win.waitForSelector(".invite-accept .sync-error", { timeout: 15_000 });
+    const text = (await b.win.textContent(".invite-accept .sync-error")) ?? "";
+    expect(text).toContain(safetyCode(earlier.boxPublic, earlier.signPublic));
+    expect(text).toContain(safetyCode(aOutside.keys.boxPublic, aOutside.keys.signPublic));
+    expect(await b.win.locator(".invite-accept .invite-confirm").count()).toBe(0);
+    expect(await bOutside.api.vaults()).toEqual([]);
+  });
+
+  test("a revocation refused for changed keys says so once and is not retried", async () => {
+    const a = await owner({ "Start.md": "start\n" });
+    const b = await member();
+    await joinWith(await invite(a, "editor"), "paste", b);
+    await syncNow(a.win);
+    await syncNow(b.win);
+    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+    // Another of the owner's devices pinned other keys for B since.
+    const device = { name: "Check", platform: "test" };
+    const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
+    const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
+    const ring = await Keyring.load(aOutside.api, aOutside);
+    const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
+    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    await ring.save();
+
+    await invite(a, "reader");
+    await a.win.click(".sync-members .sync-open-invite button:has-text('Revoke')");
+    await a.win.waitForSelector(".sync-settings .sync-error:has-text('differ')", { timeout: 15_000 });
+    expect(await a.win.textContent(".sync-settings .sync-error")).not.toContain("retried");
+    expect(await a.win.locator(".sync-members .sync-open-invite").count()).toBe(1);
+    expect(await a.win.locator(".sync-members .sync-open-invite.is-revoking").count()).toBe(0);
+
+    // Later syncs do not try again or warn again.
+    await syncNow(a.win);
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "owner idle");
+    await syncNow(a.win);
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "owner idle again");
+    await new Promise((r) => setTimeout(r, 1000));
+    const entry = ".sync-panel .sync-sharing-warning";
+    expect(await a.win.locator(entry).count()).toBe(1);
+    const text = (await a.win.textContent(entry)) ?? "";
+    expect(text).toContain(b.email);
+    expect(text).toContain(safetyCode(earlier.boxPublic, earlier.signPublic));
+    expect(text).toContain(safetyCode(bOutside.keys.boxPublic, bOutside.keys.signPublic));
   });
 });

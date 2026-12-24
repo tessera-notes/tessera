@@ -16,11 +16,6 @@ export const keyringSeen = (account: SyncAccount) => new IdbKeyringVersionStore(
  * inside sharing calls, hands its disagreements to `report`. */
 export async function loadKeyring(account: SyncAccount, report: (r: KeyringSaveResult) => void): Promise<Keyring> {
   const ring = await Keyring.load(account.api, account, keyringSeen(account));
-  const save = ring.save.bind(ring);
-  ring.save = async () => {
-    const r = await save();
-    if (r.conflicts.length > 0 || r.vaultConflicts.length > 0) report(r);
-    return r;
-  };
+  ring.onConflicts = report;
   return ring;
 }
