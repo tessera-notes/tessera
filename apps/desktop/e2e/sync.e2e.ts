@@ -409,8 +409,32 @@ async function joinWith(
   expect(await b.win.textContent(".invite-accept")).toContain("Team notes");
   await b.win.click(".invite-accept button:has-text('Choose folder')");
   await b.win.waitForSelector(".invite-accept", { state: "detached", timeout: 15_000 });
-  await waitFor(async () => (await syncRole(b.win)) === "pending", 15_000, "pending role");
+  // Pending, or already activated by an owner device that is running.
+  await waitFor(async () => !!(await syncRole(b.win)), 15_000, "a role");
   return { b, folder };
+}
+
+/** Sync `b` now and then until its role is `role`: a running owner device
+ * activates a member on its own, and the member sees it at its next sync. */
+async function roleBecomes(b: Instance, role: string, ms = 20_000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if ((await syncRole(b.win)) === role) return;
+    await syncNow(b.win);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`Timed out after ${ms} ms waiting for the ${role} role`);
+}
+
+/** Start an instance's app again on its folder and app data. */
+async function relaunch(i: Instance) {
+  i.app = await electron.launch({
+    args: [APP_DIR],
+    executablePath: ELECTRON,
+    env: { ...process.env, TESSERA_OPEN_VAULT: i.vault, TESSERA_USER_DATA: i.userData },
+  });
+  i.win = await i.app.firstWindow();
+  await i.win.waitForSelector(".nav-files-container");
 }
 
 const editorText = (w: Page) => w.textContent(".workspace-leaf.mod-active .cm-content");
@@ -440,15 +464,18 @@ describe("sharing in the app", () => {
     );
     expect(Math.max(0, ...seen)).toBeGreaterThan(0);
 
+    // Every owner device is offline while the member joins.
+    await a.app.close();
     const { b, folder } = await joinWith(link);
+    expect(await syncRole(b.win)).toBe("pending");
     // Pending members read straight away and wait for the owner.
     await waitFor(() => fileExists(path.join(folder, "Start.md")), 15_000, "Start.md for the pending member");
     await syncNow(b.win);
     await b.win.waitForSelector(".sync-panel :text('Waiting for the owner to approve')");
 
-    await syncNow(a.win);
-    await syncNow(b.win);
-    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+    // The owner's app activates the member once it is back.
+    await relaunch(a);
+    await roleBecomes(b, "editor");
 
     await openSyncSettings(a.win);
     await a.win.waitForSelector(".sync-members .sync-member .sync-safety-code");
@@ -470,6 +497,8 @@ describe("sharing in the app", () => {
   test("a reader cannot type in a shared note", async () => {
     const a = await owner({ "Shared.md": "shared text\n" });
     const link = await invite(a, "reader");
+    // Every owner device is offline while the reader joins.
+    await a.app.close();
     const { b, folder } = await joinWith(link, "open");
     await waitFor(() => fileExists(path.join(folder, "Shared.md")), 15_000, "Shared.md for the reader");
 
@@ -477,9 +506,8 @@ describe("sharing in the app", () => {
     await b.win.waitForSelector(".workspace-leaf.mod-active :text('Waiting for the owner to approve your access.')");
     expect(await b.win.getAttribute(".workspace-leaf.mod-active .cm-content", "contenteditable")).toBe("false");
 
-    await syncNow(a.win);
-    await syncNow(b.win);
-    await waitFor(async () => (await syncRole(b.win)) === "reader", 15_000, "reader role");
+    await relaunch(a);
+    await roleBecomes(b, "reader");
     await b.win.waitForSelector(".workspace-leaf.mod-active :text('Read-only: you can view this shared vault but not edit it.')");
     expect(await b.win.getAttribute(".workspace-leaf.mod-active .cm-content", "contenteditable")).toBe("false");
 
@@ -495,9 +523,9 @@ describe("sharing in the app", () => {
     const link = await invite(a, "editor");
     const { b, folder } = await joinWith(link);
     await waitFor(() => fileExists(path.join(folder, "Kept.md")), 15_000, "Kept.md for the member");
-    await syncNow(a.win);
-    await syncNow(b.win);
-    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+    // The owner's app is told the invite was accepted and activates the
+    // member without a sync started there.
+    await roleBecomes(b, "editor");
 
     await openSyncSettings(a.win);
     await a.win.waitForSelector(".sync-members .sync-member button:has-text('Remove')");
@@ -533,7 +561,8 @@ describe("sharing in the app", () => {
     await closeSettings(b.win);
     await openSyncSettings(b.win);
     await b.win.click(".sync-remote-vault:has-text('Team notes') button:has-text('Connect')", { timeout: 15_000 });
-    await waitFor(async () => (await syncRole(b.win)) === "pending", 15_000, "pending role");
+    // Pending, or already activated by the owner's running app.
+    await waitFor(async () => ["pending", "editor"].includes((await syncRole(b.win)) ?? ""), 15_000, "a role");
     await waitFor(() => fileExists(path.join(b.vault, "Start.md")), 15_000, "Start.md in the connected folder");
   });
 
@@ -590,9 +619,7 @@ describe("sharing in the app", () => {
     const a = await owner({ "Start.md": "start\n" });
     const b = await member();
     await joinWith(await invite(a, "editor"), "paste", b);
-    await syncNow(a.win);
-    await syncNow(b.win);
-    await waitFor(async () => (await syncRole(b.win)) === "editor", 15_000, "editor role");
+    await roleBecomes(b, "editor");
     // Another of the owner's devices pinned other keys for B since.
     const device = { name: "Check", platform: "test" };
     const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
@@ -783,9 +810,7 @@ describe("history in the app", () => {
     const link = await invite(a, "reader");
     const { b, folder } = await joinWith(link);
     await waitFor(() => fileExists(path.join(folder, "Shared.md")), 15_000, "Shared.md for the reader");
-    await syncNow(a.win);
-    await syncNow(b.win);
-    await waitFor(async () => (await syncRole(b.win)) === "reader", 15_000, "reader role");
+    await roleBecomes(b, "reader");
 
     await openNote(b.win, "Shared.md");
     await runCommand(b.win, "Open version history");
