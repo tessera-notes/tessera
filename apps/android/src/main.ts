@@ -3,7 +3,7 @@
 import { App as CapApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
-import { type RecentVault, startTessera } from "@tessera-notes/ui";
+import { launchLinkPair, type RecentVault, startTessera } from "@tessera-notes/ui";
 import { CapacitorAdapter } from "./capacitor-adapter";
 import { TesseraStorage } from "./native";
 
@@ -89,16 +89,13 @@ startTessera(document.getElementById("app")!, {
     void TesseraStorage.takePendingShare().then((r) => r.share && cb(r.share));
   },
   onInviteLink: (cb) => {
-    // tessera://invite links (the manifest's intent filter): one that started
-    // the app, then any opened while it runs. They hold a secret: never log them.
-    let last: string | null = null;
-    const take = (url: string | undefined) => {
-      if (!url || !url.startsWith("tessera://invite") || url === last) return;
-      last = url;
-      cb(url);
-    };
-    void CapApp.addListener("appUrlOpen", (e) => take(e.url));
-    void CapApp.getLaunchUrl().then((r) => take(r?.url));
+    // tessera://invite links (the manifest's intent filter): the one that
+    // started the app, then any opened while it runs. A cold start can report
+    // the launch link both ways; it is shown once, and the same link opened
+    // again later is shown again. They hold a secret: never log them.
+    const links = launchLinkPair(cb);
+    void CapApp.addListener("appUrlOpen", (e) => links.open(e.url));
+    void CapApp.getLaunchUrl().then((r) => links.launch(r?.url));
   },
   onResume: (cb) => {
     resumeCallbacks.add(cb);
