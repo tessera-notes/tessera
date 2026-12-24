@@ -228,10 +228,6 @@ export class SyncController {
     return ring;
   }
 
-  private async ensureKeyring(): Promise<Keyring> {
-    return this.keyring ?? (await this.loadKeyring());
-  }
-
   private who(userId: string): string {
     return this.emails.get(userId) ?? `the user ${userId}`;
   }
@@ -340,7 +336,7 @@ export class SyncController {
     return (
       (await this.run(async () => {
         const list = await account.api.vaults();
-        const keyring = await this.ensureKeyring();
+        const keyring = await this.loadKeyring();
         const out: RemoteVault[] = [];
         for (const v of list) {
           let name: string;
@@ -364,7 +360,7 @@ export class SyncController {
     const account = this.account;
     if (!account) return;
     await this.run(async () => {
-      const keyring = await this.ensureKeyring();
+      const keyring = await this.loadKeyring();
       const { engine, vaultId } = await connectNewVault({
         vault: this.app.vault,
         api: account.api,
@@ -384,7 +380,7 @@ export class SyncController {
     const account = this.account;
     if (!account) return;
     await this.run(async () => {
-      const keyring = await this.ensureKeyring();
+      const keyring = await this.loadKeyring();
       const engine = await connectExistingVault({
         vault: this.app.vault,
         api: account.api,
