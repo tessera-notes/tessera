@@ -1909,3 +1909,41 @@ describe("SyncEngine moves found by content", () => {
     expect(await b.adapter.exists(".obsidian/hotkeys.json")).toBe(false);
   });
 });
+
+describe("connecting a vault", () => {
+  it("hands over the engine before the first sync, which shows what is pending", async () => {
+    const user = await newUser(server);
+    const log: string[] = [];
+    const a = await device(server, user, "Laptop", { "1.md": "1\n", "2.md": "2\n", "3.md": "3\n" }, logging(log));
+    engines.push(a);
+    const handed: { vaultId: string; saved: boolean; requests: number }[] = [];
+    const pending: number[] = [];
+    const { engine, vaultId } = await connectNewVault({
+      vault: a.vault, api: a.account.api, account: a.account, state: a.state, deviceName: a.name, options: ALL_ON, name: "Notes", ...fast,
+      beforeStart: async (e, id) => {
+        handed.push({ vaultId: id, saved: (await a.state.load(id)) !== null, requests: log.length });
+        e.on("status", (s) => {
+          const st = s as { state: string; pending: number };
+          if (st.state === "syncing") pending.push(st.pending);
+        });
+      },
+    });
+    a.engine = engine;
+    expect(handed).toEqual([{ vaultId, saved: true, requests: expect.any(Number) }]);
+    // Nothing of the first sync had happened yet.
+    expect(log.slice(0, handed[0]!.requests).some((l) => /\/commit$|\/changes$|\/blobs\//.test(l))).toBe(false);
+    expect(Math.max(0, ...pending)).toBe(3);
+
+    const logB: string[] = [];
+    const b = await device(server, user, "Phone", {}, logging(logB));
+    engines.push(b);
+    const at: number[] = [];
+    b.engine = await connectExistingVault({
+      vault: b.vault, api: b.account.api, account: b.account, state: b.state, deviceName: b.name, options: ALL_ON, vaultId, ...fast,
+      beforeStart: () => void at.push(logB.length),
+    });
+    expect(at).toHaveLength(1);
+    expect(logB.slice(0, at[0]).some((l) => l.endsWith("/changes"))).toBe(false);
+    expect(logB.slice(at[0]).some((l) => l.endsWith("/changes"))).toBe(true);
+  });
+});

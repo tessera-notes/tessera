@@ -417,9 +417,10 @@ export class SyncController {
   async connectNew(name: string): Promise<void> {
     const account = this.account;
     if (!account) return;
+    const vaultName = name.trim() || this.app.name;
     await this.run(async () => {
       const keyring = await this.loadKeyring();
-      const { engine, vaultId } = await connectNewVault({
+      await connectNewVault({
         vault: this.app.vault,
         api: account.api,
         account,
@@ -428,9 +429,10 @@ export class SyncController {
         state: this.stateStore,
         deviceName: this.device.name,
         options: DEFAULT_SYNC_OPTIONS,
-        name: name.trim() || this.app.name,
+        name: vaultName,
+        beforeStart: (engine, vaultId) =>
+          this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName, options: DEFAULT_SYNC_OPTIONS }),
       });
-      await this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName: name.trim() || this.app.name, options: DEFAULT_SYNC_OPTIONS });
     });
   }
 
@@ -439,7 +441,7 @@ export class SyncController {
     if (!account) return;
     await this.run(async () => {
       const keyring = await this.loadKeyring();
-      const engine = await connectExistingVault({
+      await connectExistingVault({
         vault: this.app.vault,
         api: account.api,
         account,
@@ -449,8 +451,9 @@ export class SyncController {
         deviceName: this.device.name,
         options: DEFAULT_SYNC_OPTIONS,
         vaultId: vault.id,
+        beforeStart: (engine) =>
+          this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId: vault.id, vaultName: vault.name, options: DEFAULT_SYNC_OPTIONS }),
       });
-      await this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId: vault.id, vaultName: vault.name, options: DEFAULT_SYNC_OPTIONS });
     });
   }
 
@@ -465,6 +468,9 @@ export class SyncController {
     });
   }
 
+  /** Keep the connection and follow the engine, before its first sync
+   * starts: an app closed during that sync still has the folder connected,
+   * and the sync shows its progress. */
   private async adopt(engine: SyncEngine, c: Connection) {
     await saveConnection(this.app.vaultPath, c);
     this.connection = c;

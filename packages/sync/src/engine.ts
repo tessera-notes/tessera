@@ -1668,6 +1668,10 @@ interface ConnectBase {
    * syncs with the keyring (see `EngineOptions.keyring`). */
   keyring?: Keyring;
   keyringSeen?: KeyringVersionStore;
+  /** Called with the engine once the vault's state is saved, before the
+   * first sync starts: the app keeps the connection and listens from here,
+   * so a first sync cut short is not lost and shows its progress. */
+  beforeStart?: (engine: SyncEngine, vaultId: string) => void | Promise<void>;
 }
 
 /** Create a remote vault from this folder and upload everything. */
@@ -1679,6 +1683,7 @@ export async function connectNewVault(opts: ConnectBase & { name: string }): Pro
   }
   await opts.state.save({ vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
   const engine = new SyncEngine({ ...opts, keys });
+  await opts.beforeStart?.(engine, vaultId);
   await engine.start();
   return { engine, vaultId };
 }
@@ -1696,6 +1701,7 @@ export async function connectExistingVault(opts: ConnectBase & { vaultId: string
     await opts.state.save({ vaultId: opts.vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
   }
   const engine = new SyncEngine({ ...opts, keys });
+  await opts.beforeStart?.(engine, opts.vaultId);
   await engine.start();
   return engine;
 }
