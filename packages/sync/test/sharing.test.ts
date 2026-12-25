@@ -450,14 +450,30 @@ describe("invites", () => {
     expect(canWrite(active)).toBe(false);
   });
 
-  it("an expired keyring invite is not activated", async () => {
+  it("an accepted invite whose keyring expiry passed within a week is still activated", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const { inviteId } = parseInviteLink(link);
+    const member = await memberDevice();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    // Accepted in time, but the owner's devices were offline until after the expiry.
+    keyring.invites.set(inviteId, { ...keyring.invites.get(inviteId)!, expiresAt: Date.now() - 6 * DAY });
+    await keyring.save();
+
+    const fresh = await Keyring.load(owner.account.api, owner.account);
+    expect(await activatePending(owner.account.api, owner.account, fresh, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
+    expect(fresh.invites.has(inviteId)).toBe(false);
+    expect((await member.account.api.vaults()).find((v) => v.id === vaultId)?.status).toBe("active");
+  });
+
+  it("an accepted invite a week past its keyring expiry is withdrawn, not activated", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
     const { inviteId } = parseInviteLink(link);
     const member = await memberDevice();
     await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
     // The server still holds it as valid; the owner's keyring says it expired.
-    keyring.invites.set(inviteId, { ...keyring.invites.get(inviteId)!, expiresAt: Date.now() - 1000 });
+    keyring.invites.set(inviteId, { ...keyring.invites.get(inviteId)!, expiresAt: Date.now() - 7 * DAY - 60_000 });
     await keyring.save();
 
     const log: string[] = [];

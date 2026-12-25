@@ -444,6 +444,9 @@ function macMatches(secret: Uint8Array, inviteId: string, invitee: AcceptedKeys,
 
 const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
 
+/** How long after its keyring expiry an accepted invite is still activated. */
+const ACCEPTED_GRACE_MS = 7 * 86_400_000;
+
 /** How many grants one activation posts at most while epochs keep coming. */
 const GRANT_ATTEMPTS = 3;
 
@@ -454,11 +457,13 @@ const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.
  * keys and the keyring's expiry, pin the keys, record them in the keyring
  * entry, append an `add` record with the keyring's role, grant every epoch
  * key at that record's version, and retire the invite. The server's role and
- * expiry are never used. A MAC that does not match withdraws the invite (and
+ * expiry are never used; an accepted invite is still activated for a week
+ * after its keyring expiry, so that one accepted in time is not lost to
+ * owner devices that were offline. A MAC that does not match withdraws the invite (and
  * with it the pending member): the server may have swapped the keys, and a
  * swapped key was never sent anything. An entry whose recorded keys are
  * already in the verified chain (a pass stopped after its `add`) gets its
- * grant again. Entries past their keyring expiry are pruned. An entry marked
+ * grant again. Open entries past their keyring expiry are pruned. An entry marked
  * `revoking` is never activated or pruned: its invite is deleted on the
  * server again and the entry left for `revokeInvite`. Runs only on an
  * owner device whose keys are fit for writing; the caller passes a freshly
@@ -626,7 +631,9 @@ export async function activatePending(
       );
       continue;
     }
-    if (stored.expiresAt <= Date.now()) {
+    // Accepted (the server refuses that after its own expiry), perhaps while
+    // the owner's devices were offline: added until a week past the expiry.
+    if (stored.expiresAt + ACCEPTED_GRACE_MS <= Date.now()) {
       await withdraw(id, `The invite accepted by ${who} expired before one of your devices could add them, so it was withdrawn.`);
       continue;
     }

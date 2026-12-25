@@ -1165,7 +1165,8 @@ describe("SyncEngine with roles", () => {
     await owner.engine!.stop();
     const { inviteId, member } = await invitee(owner, vaultId, "editor");
     const ring = await Keyring.load(owner.account.api, owner.account);
-    ring.invites.set(inviteId, { ...ring.invites.get(inviteId)!, expiresAt: Date.now() - 1000 });
+    // Past the week an accepted invite is still added after its expiry.
+    ring.invites.set(inviteId, { ...ring.invites.get(inviteId)!, expiresAt: Date.now() - 8 * 86_400_000 });
     await ring.save();
 
     const seen: Activity[] = [];
