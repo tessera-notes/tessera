@@ -1253,6 +1253,23 @@ describe("roles, removal and transfer", () => {
     expect(o.keyring.invites.size).toBe(0);
   });
 
+  it("transfer waits until the owner's open invites are revoked or finished", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const keys = await t.ownerKeys();
+    const inviteId = parseInviteLink(await createInvite(owner.api, owner, t.keyring, keys, "Team notes", "reader")).inviteId;
+    const log: string[] = [];
+    await expect(transferOwnership(hostile(owner.api, { log }), owner, t.keyring, keys, t.alice.userId)).rejects.toThrow(
+      "Revoke or finish the open invites first",
+    );
+    expect(notGets(log)).toEqual([]);
+    expect(await head(owner.api, t.vaultId)).toBe(keys.membershipVersion);
+
+    const rotated = await revokeInvite(owner.api, owner, t.keyring, keys, inviteId);
+    await transferOwnership(owner.api, owner, t.keyring, rotated, t.alice.userId);
+    expect((await t.ownerKeys()).ownerId).toBe(t.alice.userId);
+  });
+
   it("transfer lets the new owner invite and remove", async () => {
     const t = await team();
     const owner = t.owner.account;

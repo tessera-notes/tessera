@@ -977,6 +977,9 @@ export async function revokeInvite(
  * keyring's pin for them). No rotation: the new owner's device must make one
  * before anyone writes again (`needsRotation`).
  *
+ * Refused while the keyring holds invites for the vault: only an owner
+ * device can activate or revoke them.
+ *
  * The keyring keeps this account as the vault's pinned owner: the transfer is
  * signed by that key, so the chain still verifies against it, while a pin on
  * the new owner would anchor nothing until the new owner signs an epoch. The
@@ -995,6 +998,11 @@ export async function transferOwnership(
   const member = otherMember(account, keys, toUserId);
   if (member.role !== "editor") throw new Error("Only an editor can become the vault's owner.");
   await checkPins(account, keyring, new Map([[toUserId, member]]));
+  // Only this account's devices could activate or revoke them afterwards,
+  // and as a former owner they no longer may: the invites would be stranded.
+  if ([...keyring.invites.values()].some((i) => i.vaultId === keys.vaultId)) {
+    throw new Error("This vault has invites that are still open. Revoke or finish the open invites first.");
+  }
   if (!keyring.pinFor(keys.vaultId)) {
     keyring.pinOwnVault(keys.vaultId, account);
     await keyring.save();
