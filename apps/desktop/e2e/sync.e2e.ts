@@ -767,6 +767,9 @@ describe("history in the app", () => {
 
     // Renaming the excluded folder here keeps it excluded, and saved so.
     expect(await b.win.textContent(".sync-choices")).toContain("removes it from your other devices");
+    expect(await b.win.textContent(".sync-choices")).toContain(
+      "Folders renamed outside Tessera (for example in Obsidian) or while it is closed lose their exclusion, and their files then sync.",
+    );
     await closeSettings(b.win);
     await b.win.click('.nav-folder-title[data-path="Private"]', { button: "right" });
     await b.win.click(".menu-item:has-text('Rename')");

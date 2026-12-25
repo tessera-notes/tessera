@@ -53,6 +53,7 @@
   <div class="setting-item setting-item-heading"><div class="setting-item-name">Excluded folders</div></div>
   <p class="setting-item-description">
     Moving a synced file into an excluded folder removes it from your other devices (it goes to their trash).
+    Folders renamed outside Tessera (for example in Obsidian) or while it is closed lose their exclusion, and their files then sync.
   </p>
   <div class="sync-excluded-folders">
     {#each folders as f (f)}
