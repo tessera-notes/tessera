@@ -6,7 +6,7 @@
 import type { SyncAccount } from "./account";
 import { SyncApiError, type SyncApi } from "./api";
 import { equalBytes } from "./crypto";
-import type { Keyring } from "./keyring";
+import type { KeyNotice, Keyring } from "./keyring";
 import { activatePending, rotateEpoch, type ChangedInvitee } from "./sharing";
 import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
 
@@ -106,22 +106,24 @@ export async function loadEngineKeys(
 }
 
 /** An owner device's duties on each sync: make the new epoch the vault waits
- * for (after a transfer to this account, or a removal whose rotation did not
- * happen), then add the members who accepted invites. `changed` says the
- * keys must be loaded again. Needs a freshly loaded keyring. */
+ * for (after a transfer to this account, a removal whose rotation did not
+ * happen, or a member's `rekey`), then add the members who accepted invites.
+ * `changed` says the keys must be loaded again; `notices` are members' key
+ * changes the keyring's pins followed. Needs a freshly loaded keyring. */
 export async function ownerDuties(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
-): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[] }> {
+): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[]; notices: KeyNotice[] }> {
   // While the chain names this owner's previous key, the current key signs
   // nothing there: the vault's rekey comes first.
   if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys || keys.awaitingRekey) {
-    return { changed: false, warnings: [], keyChanges: [] };
+    return { changed: false, warnings: [], keyChanges: [], notices: [] };
   }
+  const notices: KeyNotice[] = [];
   let current = keys;
-  if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current);
+  if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current, notices);
   const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);
-  return { changed: current !== keys || activated > 0, warnings, keyChanges };
+  return { changed: current !== keys || activated > 0, warnings, keyChanges, notices };
 }

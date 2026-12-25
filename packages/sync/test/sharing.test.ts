@@ -17,8 +17,8 @@ import {
   sodiumReady,
 } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
-import { ownerDuties } from "../src/engine-sharing";
-import { KeyChangedError, Keyring } from "../src/keyring";
+import { loadEngineKeys, ownerDuties } from "../src/engine-sharing";
+import { KeyChangedError, Keyring, type KeyNotice } from "../src/keyring";
 import type { InviteSummary, VaultSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
 import {
@@ -40,6 +40,7 @@ import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys 
 import { MemorySecretStore } from "./helpers/memory-secrets";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
 import { MemorySyncState } from "../src/state";
+import { addMember, headRecord, memberOf, rekeyRecord } from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -1870,9 +1871,132 @@ describe("roles, removal and transfer", () => {
       await expect(f()).rejects.toThrow(Error);
     }
     expect(await activatePending(watched, owner, t.keyring, keys)).toEqual({ activated: 0, warnings: [], keyChanges: [] });
-    expect(await ownerDuties(watched, owner, t.keyring, keys)).toEqual({ changed: false, warnings: [], keyChanges: [] });
+    expect(await ownerDuties(watched, owner, t.keyring, keys)).toEqual({ changed: false, warnings: [], keyChanges: [], notices: [] });
     expect(notGets(log)).toEqual([]);
     expect(await head(owner.api, t.vaultId)).toBe(3);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+  });
+});
+
+describe("members' key changes", () => {
+  /** A team whose reader Bob is also an editor in a second vault of the
+   * owner's. Bob replaces his keys and only the first vault records it. */
+  async function rekeyedInOne() {
+    const t = await team();
+    const owner = t.owner.account;
+    const second = await createRemoteVault(owner.api, owner, "Second");
+    const link = await createInvite(owner.api, owner, t.keyring, second.keys, "Second", "editor");
+    const bob = t.bob.d.account;
+    await acceptInvite(bob.api, bob, t.bob.ring, link);
+    const fresh = await memberKeys(t.owner, t.keyring, second.vaultId);
+    expect(await activatePending(owner.api, owner, t.keyring, fresh)).toMatchObject({ activated: 1 });
+
+    const old = memberOf(bob);
+    await bob.replaceKeys("engine test password", "bob's new password");
+    const entry = rekeyRecord(await headRecord(owner.api, t.vaultId), old, memberOf(bob), "reader", bob.keys, owner.keys);
+    await owner.api.appendMembership(t.vaultId, entry);
+    const was = { boxPublic: old.boxPublic, signPublic: old.signPublic };
+    return { t, owner, bob, was, now: memberKeysOf(bob), second: second.vaultId };
+  }
+
+  it("a key still named by a not-yet-rekeyed vault is accepted as waiting", async () => {
+    const { t, owner, bob, was, now, second } = await rekeyedInOne();
+    // The owner's duties make the epoch the rekey waits for, and follow it.
+    const duties = await ownerDuties(owner.api, owner, t.keyring, await t.ownerKeys());
+    expect(duties).toMatchObject({ changed: true, warnings: [], keyChanges: [] });
+    expect(duties.notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, via: "chain", previous: [was] });
+    expect((await Keyring.load(owner.api, owner)).pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+    const first = await t.ownerKeys();
+    expect(first).toMatchObject({ currentEpoch: 2, needsRotation: false });
+
+    // The second vault still names Bob's old keys: waiting, not a change.
+    const notices: KeyNotice[] = [];
+    const rotated = await rotateEpoch(owner.api, owner, t.keyring, await memberKeys(t.owner, t.keyring, second), notices);
+    expect(notices).toEqual([]);
+    expect(rotated.currentEpoch).toBe(2);
+    expect(rotated.members.get(bob.userId)).toMatchObject(was);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+    // Sealed to the old box key that chain names: Bob reads it with his
+    // previous keys, and the first vault's with his new ones.
+    const asBob = await loadVaultKeys(bob.api, bob, second, t.bob.ring.pinFor(second));
+    expect(asBob.awaitingRekey).toBe(true);
+    expect(asBob.epochs.get(2)).toEqual(rotated.epochs.get(2));
+    const inFirst = await loadVaultKeys(bob.api, bob, t.vaultId, t.bob.ring.pinFor(t.vaultId));
+    expect(inFirst.awaitingRekey).toBe(false);
+    expect(inFirst.epochs.get(2)).toEqual(first.epochs.get(2));
+
+    // Once: later rotations of the first vault, here or on another owner
+    // device reading the advanced pin, raise no notice.
+    const again: KeyNotice[] = [];
+    await rotateEpoch(owner.api, owner, t.keyring, first, again);
+    const phone = await newDevice(t.user, "Owner phone");
+    const phoneRing = await Keyring.load(phone.account.api, phone.account);
+    await rotateEpoch(phone.account.api, phone.account, phoneRing, await memberKeys(phone, phoneRing, t.vaultId), again);
+    expect(again).toEqual([]);
+  });
+
+  it("two rekeys in a row move the pin once and keep the keys between", async () => {
+    const { t, owner, bob, was } = await rekeyedInOne();
+    const middle = memberOf(bob);
+    await bob.replaceKeys("bob's new password", "bob's newest password");
+    const entry = rekeyRecord(await headRecord(owner.api, t.vaultId), middle, memberOf(bob), "reader", bob.keys, owner.keys);
+    await owner.api.appendMembership(t.vaultId, entry);
+
+    const notices: KeyNotice[] = [];
+    await rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
+    const now = memberKeysOf(bob);
+    expect(notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    const between = { boxPublic: middle.boxPublic, signPublic: middle.signPublic };
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, via: "chain", previous: [was, between] });
+  });
+
+  it("an unrelated key change still throws KeyChangedError", async () => {
+    // A rekey from keys other than the pinned ones.
+    const { t, owner, bob, now } = await rekeyedInOne();
+    const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    t.keyring.replacePin(bob.userId, other, "safety-code");
+    const notices: KeyNotice[] = [];
+    const refused = rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
+    await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(refused).rejects.toMatchObject({ userId: bob.userId, keys: now });
+    expect(notices).toEqual([]);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject(other);
+    expect(t.keyring.pins.get(bob.userId)!.previous).toBeUndefined();
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+
+    // New keys without a rekey: removed, then added again with them.
+    const u = await team();
+    const owner2 = u.owner.account;
+    const alice = u.alice.d.account;
+    const was = memberKeysOf(alice);
+    await alice.replaceKeys("engine test password", "alice's new password");
+    const after = await removeMember(owner2.api, owner2, u.keyring, await u.ownerKeys(), alice.userId);
+    await addMember(owner2, u.vaultId, after.epochs, alice, "editor");
+    const changed = rotateEpoch(owner2.api, owner2, u.keyring, await u.ownerKeys());
+    await expect(changed).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(changed).rejects.toMatchObject({ userId: alice.userId, keys: memberKeysOf(alice) });
+    expect(u.keyring.pins.get(alice.userId)).toMatchObject(was);
+    expect(u.keyring.pins.get(alice.userId)!.previous).toBeUndefined();
+  });
+
+  it("an own vault waiting for its own rekey keeps the old key's pin and loads", async () => {
+    const { owner, user, vaultId, keyring } = await ownerVault();
+    await owner.engine?.stop();
+    owner.engine = null;
+    await verifyListedVaults(owner.account.api, owner.account, keyring);
+    const oldPin = self(owner.account);
+    expect(keyring.pinFor(vaultId)).toEqual(oldPin);
+
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    // The keyring, saved under the old keys, opens and keeps the pin.
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    expect(ring.pinFor(vaultId)).toEqual(oldPin);
+    const listed = (await verifyListedVaults(owner.account.api, owner.account, ring)).find((v) => v.summary.id === vaultId)!;
+    expect(listed.keys).toMatchObject({ role: "owner", awaitingRekey: true });
+    expect(ring.pinFor(vaultId)).toEqual(oldPin);
+    const { keys } = await loadEngineKeys(owner.account.api, owner.account, vaultId, ring, undefined);
+    expect(keys).toMatchObject({ role: "owner", awaitingRekey: true });
+    expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)).toEqual(oldPin);
   });
 });

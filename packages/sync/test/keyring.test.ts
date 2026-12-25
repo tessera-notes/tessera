@@ -522,6 +522,149 @@ describe("keyring", () => {
     await expect(Keyring.load(a.api, a)).rejects.toThrow(DecryptError);
   });
 
+  it("advancePin keeps history and returns a notice once", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const first = someKeys();
+    const second = someKeys();
+    const third = someKeys();
+    ring.pin("friend", first, "invite");
+
+    const before = Date.now();
+    const notice = ring.advancePin("friend", second);
+    expect(notice).toEqual({ userId: "friend", old: first, new: second, at: expect.any(Number) });
+    expect(notice!.at).toBeGreaterThanOrEqual(before);
+    expect(ring.pins.get("friend")).toEqual({ ...second, via: "chain", at: notice!.at, previous: [first] });
+    // Once: the keys are current now.
+    expect(ring.advancePin("friend", second)).toBeNull();
+    expect(ring.pin("friend", second, "chain")).toBe("same");
+
+    expect(ring.advancePin("friend", third)).toMatchObject({ old: second, new: third });
+    expect(ring.pins.get("friend")).toMatchObject({ ...third, previous: [first, second] });
+    // An old key never comes back as current.
+    for (const old of [first, second]) {
+      expect(() => ring.advancePin("friend", old)).toThrow(KeyChangedError);
+      expect(ring.pin("friend", old, "chain")).toBe("changed");
+    }
+    expect(ring.pins.get("friend")).toMatchObject({ ...third, previous: [first, second] });
+    // A user with no pin yet is pinned, with no notice: nothing changed.
+    expect(ring.advancePin("stranger", first)).toBeNull();
+    expect(ring.pins.get("stranger")).toMatchObject({ ...first, via: "chain" });
+    expect(ring.pins.get("stranger")!.previous).toBeUndefined();
+
+    await ring.save();
+    const other = await Keyring.load(b.api, b);
+    expect(other.pins.get("friend")).toEqual(ring.pins.get("friend"));
+    expect(other.advancePin("friend", third)).toBeNull();
+
+    // Stored as b64u pairs, oldest first.
+    const key = (await import("libsodium-wrappers-sumo")).default.crypto_generichash(32, te.encode("tessera-keyring-v1"), a.keys.boxPrivate);
+    const blob = await a.api.getKeyring();
+    const plain = JSON.parse(td.decode(decrypt(key, fromB64u(blob.data!), `keyring|${a.userId}|${blob.version}`)));
+    expect(plain.pins.friend.previous).toEqual([first, second].map((k) => ({ boxPublic: b64u(k.boxPublic), signPublic: b64u(k.signPublic) })));
+    expect(plain.pins.stranger).not.toHaveProperty("previous");
+  });
+
+  it("previous pins survive a merge", async () => {
+    const [a, b] = await twoDevices();
+    const k0 = someKeys();
+    const k1 = someKeys();
+    const k2 = someKeys();
+    const k3 = someKeys();
+    const setup = await Keyring.load(a.api, a);
+    setup.pin("friend", k0, "invite");
+    setup.advancePin("friend", k1);
+    await setup.save();
+
+    // A stale device takes the newer pin with its history.
+    const advancing = await Keyring.load(a.api, a);
+    const stale = await Keyring.load(b.api, b);
+    advancing.advancePin("friend", k2);
+    await advancing.save();
+    stale.pin("unrelated", someKeys(), "invite");
+    expect(await stale.save()).toEqual(clean);
+    expect(stale.pins.get("friend")).toMatchObject({ ...k2, previous: [k0, k1] });
+
+    // Two devices reach the same keys by different histories: the union,
+    // without duplicates.
+    const direct = await Keyring.load(a.api, a);
+    const stepwise = await Keyring.load(b.api, b);
+    direct.advancePin("friend", k3);
+    stepwise.advancePin("friend", someKeys());
+    stepwise.advancePin("friend", k3);
+    await direct.save();
+    expect(await stepwise.save()).toEqual(clean);
+    const union = stepwise.pins.get("friend")!;
+    expect(union).toMatchObject(k3);
+    expect(union.previous).toHaveLength(4);
+    expect(union.previous!.slice(0, 3)).toEqual([k0, k1, k2]);
+    expect((await Keyring.load(a.api, a)).pins.get("friend")!.previous).toEqual(union.previous);
+
+    // A device that pinned an older key meanwhile neither pulls the pin back
+    // nor reports a conflict, whichever device saves first.
+    for (const oldFirst of [true, false]) {
+      const id = `late-${oldFirst}`;
+      const newer = await Keyring.load(a.api, a);
+      const older = await Keyring.load(b.api, b);
+      newer.pin(id, k0, "chain");
+      newer.advancePin(id, k1);
+      older.pin(id, k0, "chain");
+      const [first, second] = oldFirst ? [older, newer] : [newer, older];
+      await first.save();
+      expect(await second.save()).toEqual(clean);
+      for (const ring of [second, await Keyring.load(a.api, a)]) {
+        expect(ring.pins.get(id)).toMatchObject({ ...k1, previous: [k0] });
+      }
+    }
+  });
+
+  it("load reads a keyring saved under a previous key and re-saves it", async () => {
+    const [a] = await twoDevices();
+    const seen = new MemoryKeyringVersionStore();
+    const ring = await Keyring.load(a.api, a, seen);
+    const friend = someKeys();
+    ring.pin("friend", friend, "invite");
+    await ring.save();
+    const keyOf = async (boxPrivate: Uint8Array) =>
+      (await import("libsodium-wrappers-sumo")).default.crypto_generichash(32, te.encode("tessera-keyring-v1"), boxPrivate);
+    const oldKey = await keyOf(a.keys.boxPrivate);
+
+    await a.replaceKeys("sharing test password", "a new keyring password");
+    await a.replaceKeys("a new keyring password", "a newer keyring password");
+    expect(a.previousKeys).toHaveLength(2);
+    const loaded = await Keyring.load(a.api, a, seen);
+    expect(loaded.pins.get("friend")).toEqual(ring.pins.get("friend"));
+    // Saved again under the current key, as the next version.
+    const blob = await a.api.getKeyring();
+    expect(blob.version).toBe(2);
+    expect(loaded.loadedVersion).toBe(2);
+    expect(await seen.get()).toBe(2);
+    const sealed = fromB64u(blob.data!);
+    expect(() => decrypt(oldKey, sealed, `keyring|${a.userId}|2`)).toThrow(DecryptError);
+    const plain = JSON.parse(td.decode(decrypt(await keyOf(a.keys.boxPrivate), sealed, `keyring|${a.userId}|2`)));
+    expect(Object.keys(plain.pins)).toEqual(["friend"]);
+
+    // Loaded again: nothing to re-save.
+    await Keyring.load(a.api, a, seen);
+    expect((await a.api.getKeyring()).version).toBe(2);
+    // The rollback floor still holds.
+    const replayed = hostile(a, (k) => {
+      k.version = 1;
+      k.data = b64u(encrypt(oldKey, te.encode(canonicalJson({ invites: {}, pins: {}, vaults: {} })), `keyring|${a.userId}|1`));
+    });
+    await expect(Keyring.load(replayed.api, { ...replayed, previousKeys: a.previousKeys } as SyncAccount, seen)).rejects.toThrow(
+      KeyringRollbackError,
+    );
+
+    // Another device logging in with the new password reads it too.
+    const again = await SyncAccount.logIn(new SyncApi(server.url), a.email, "a newer keyring password", { name: "third", platform: "test" });
+    expect((await Keyring.load(again.api, again)).pins.get("friend")).toMatchObject(friend);
+
+    // Data made with a key this account never held still does not open.
+    await a.api.putKeyring(2, b64u(encrypt(randomBytes(32), te.encode("{}"), `keyring|${a.userId}|3`)));
+    await expect(Keyring.load(a.api, a)).rejects.toThrow(DecryptError);
+  });
+
   it("safety code is stable and short", () => {
     const box = new Uint8Array(32).fill(1);
     const sign = new Uint8Array(32).fill(2);
