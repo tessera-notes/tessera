@@ -236,6 +236,7 @@ export async function createInvite(
 ): Promise<string> {
   await sodiumReady();
   if (keys.role !== "owner" || keys.ownerId !== account.userId) throw new Error("Only the vault's owner can invite people.");
+  if (keys.awaitingRekey) throw new Error(AWAITING_OWN_REKEY);
   if (keys.needsRotation || keys.pendingKeys) {
     throw new Error("This vault needs a new key before anyone can be invited. Let the owner's device sync first.");
   }
@@ -502,7 +503,7 @@ export async function activatePending(
   const keyChanges: ChangedInvitee[] = [];
   let activated = 0;
   const vaultId = keys.vaultId;
-  const fit = (k: VaultKeys) => k.role === "owner" && k.ownerId === account.userId && !k.needsRotation;
+  const fit = (k: VaultKeys) => k.role === "owner" && k.ownerId === account.userId && !k.needsRotation && !k.awaitingRekey;
   const entries = () => [...keyring.invites].filter(([, i]) => i.vaultId === vaultId);
   if (!fit(keys) || entries().length === 0) return { activated, warnings, keyChanges };
 
@@ -732,7 +733,7 @@ export async function verifyListedVaults(api: SyncApi, account: SyncAccount, key
       // Shown as a vault that could not be verified.
     }
     if (keys && !pin && keys.ownerId === account.userId) {
-      keyring.pinOwnVault(summary.id, account);
+      keyring.pinOwnVault(summary.id, account, keys.ownerSignPublic);
       pinned = true;
     }
     out.push({ summary, keys });
@@ -745,6 +746,10 @@ export async function verifyListedVaults(api: SyncApi, account: SyncAccount, key
 
 const isStale = (e: unknown) => e instanceof SyncApiError && e.code === "stale";
 
+/** The chain still names this owner's previous key: whatever the current key
+ * signed there would not verify. */
+const AWAITING_OWN_REKEY = "This vault still names your old keys. Sync first to move it to your new keys.";
+
 /** Refuse unless this account owns the vault by the verified chain and holds
  * only owner-issued keys. `settled` also refuses a vault that waits for a
  * rotation. */
@@ -753,6 +758,7 @@ function requireOwner(account: SyncAccount, keys: VaultKeys, settled: boolean): 
     throw new Error("Only the vault's owner can change who is in it.");
   }
   if (keys.pendingKeys) throw new Error("This vault's keys are not all issued by its owner yet. Sync first.");
+  if (keys.awaitingRekey) throw new Error(AWAITING_OWN_REKEY);
   if (settled && keys.needsRotation) {
     throw new Error("This vault needs a new key before its members can change. Let the owner's device sync first.");
   }

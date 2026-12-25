@@ -79,7 +79,7 @@ function anchoredByHeadOwner(keys: VaultKeys): boolean {
 async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
   if (!pin) {
     if (keys.role !== "owner" || keys.ownerId !== account.userId) return;
-    keyring.pinOwnVault(keys.vaultId, account);
+    keyring.pinOwnVault(keys.vaultId, account, keys.ownerSignPublic);
   } else {
     const same = pin.ownerId === keys.ownerId && equalBytes(pin.ownerSignPublic, keys.ownerSignPublic);
     if (same || !anchoredByHeadOwner(keys)) return;
@@ -115,7 +115,9 @@ export async function ownerDuties(
   keyring: Keyring,
   keys: VaultKeys,
 ): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[] }> {
-  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys) {
+  // While the chain names this owner's previous key, the current key signs
+  // nothing there: the vault's rekey comes first.
+  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys || keys.awaitingRekey) {
     return { changed: false, warnings: [], keyChanges: [] };
   }
   let current = keys;

@@ -17,6 +17,7 @@ import {
   sodiumReady,
 } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
+import { ownerDuties } from "../src/engine-sharing";
 import { KeyChangedError, Keyring } from "../src/keyring";
 import type { InviteSummary, VaultSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
@@ -1838,5 +1839,38 @@ describe("roles, removal and transfer", () => {
     expect(await head(owner.api, t.vaultId)).toBe(3);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
     expect((await owner.api.listInvites(t.vaultId)).map((i) => i.id)).toEqual([inviteId]);
+  });
+
+  it("an owner waiting for its own rekey signs nothing", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const link = await createInvite(owner.api, owner, t.keyring, await t.ownerKeys(), "Team notes", "reader");
+    const member = await memberDevice();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    await owner.replaceKeys(t.user.password, "the owner's new password");
+    const keys = await loadVaultKeys(owner.api, owner, t.vaultId, t.keyring.pinFor(t.vaultId));
+    expect(keys.role).toBe("owner");
+    expect(keys.awaitingRekey).toBe(true);
+
+    // The chain still names the old owner key: anything the new key signed
+    // would break the vault for every member.
+    const log: string[] = [];
+    const watched = hostile(owner.api, { log });
+    const { inviteId } = parseInviteLink(link);
+    for (const f of [
+      () => createInvite(watched, owner, t.keyring, keys, "Team notes", "editor"),
+      () => changeRole(watched, owner, keys, t.bob.userId, "editor"),
+      () => removeMember(watched, owner, t.keyring, keys, t.bob.userId),
+      () => transferOwnership(watched, owner, t.keyring, keys, t.alice.userId),
+      () => revokeInvite(watched, owner, t.keyring, keys, inviteId),
+      () => rotateEpoch(watched, owner, t.keyring, keys),
+    ]) {
+      await expect(f()).rejects.toThrow(Error);
+    }
+    expect(await activatePending(watched, owner, t.keyring, keys)).toEqual({ activated: 0, warnings: [], keyChanges: [] });
+    expect(await ownerDuties(watched, owner, t.keyring, keys)).toEqual({ changed: false, warnings: [], keyChanges: [] });
+    expect(notGets(log)).toEqual([]);
+    expect(await head(owner.api, t.vaultId)).toBe(3);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
   });
 });

@@ -333,9 +333,11 @@ export class Keyring {
   }
 
   /** Record a vault this account owns, so that no invite can name another
- * owner for it. */
-  pinOwnVault(vaultId: string, account: SyncAccount): void {
-    this.vaults.set(vaultId, { ownerId: account.userId, ownerSignPublic: account.keys.signPublic });
+   * owner for it. `signPublic` is the owner key its verified chain names:
+   * one of this account's previous keys while the vault waits for its
+   * rekey. */
+  pinOwnVault(vaultId: string, account: SyncAccount, signPublic = account.keys.signPublic): void {
+    this.vaults.set(vaultId, { ownerId: account.userId, ownerSignPublic: signPublic });
   }
 
   /** The `pin` argument of `loadVaultKeys` for this vault. */

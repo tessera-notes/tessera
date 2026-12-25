@@ -10,9 +10,11 @@ import type { KeysResponse, VaultSummary } from "../../src/protocol";
 import {
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
+  KEYCHANGE_DOMAIN,
   MEMBERSHIP_DOMAIN,
   type EpochRecord,
   type GrantRecord,
+  type KeyChangeRecord,
   type MembershipRecord,
   type Role,
 } from "../../src/records";
@@ -81,6 +83,102 @@ export function nextRecord(
     ...((op === "create" || op === "add") && member.nextSignHash && { nextSignHash: member.nextSignHash }),
   };
   return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
+}
+
+type Entry = { version: number; record: MembershipRecord; signature: string };
+
+/** Sign a membership record with `signer`, as an entry of the chain. */
+export function signedEntry(record: MembershipRecord, signer: Pick<UserKeys, "signPrivate">): Entry {
+  return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
+}
+
+/** A member's key-change request, signed with `signer`. */
+export function keyChangeRequest(
+  record: KeyChangeRecord,
+  signer: Pick<UserKeys, "signPrivate">,
+): { record: KeyChangeRecord; signature: string } {
+  return { record, signature: b64u(sign(KEYCHANGE_DOMAIN, record, signer.signPrivate)) };
+}
+
+/** Build the `rekey` that follows `prev`, signed by `owner` (the owner as of
+ * `prev`). `old` is the member as the chain names it, `now` its new keys and
+ * commitment. The embedded request reveals `nextKey` and is signed with it;
+ * `edit` changes the request before it is signed. */
+export function rekeyRecord(
+  prev: MembershipRecord,
+  old: MemberKeys,
+  now: MemberKeys,
+  role: Role,
+  nextKey: Pick<UserKeys, "signPublic" | "signPrivate">,
+  owner: Pick<UserKeys, "signPrivate">,
+  edit?: (request: KeyChangeRecord) => void,
+): Entry {
+  const request: KeyChangeRecord = {
+    vaultId: prev.vaultId,
+    userId: old.userId,
+    kind: "rekey",
+    oldSignPublic: b64u(old.signPublic),
+    nextSignPublic: b64u(nextKey.signPublic),
+    newBoxPublic: b64u(now.boxPublic),
+    newSignPublic: b64u(now.signPublic),
+    ...(now.nextSignHash && { newNextSignHash: now.nextSignHash }),
+    reason: "lost-device",
+    at: Date.now(),
+  };
+  edit?.(request);
+  const record: MembershipRecord = {
+    vaultId: prev.vaultId,
+    version: prev.version + 1,
+    prev: recordHash(MEMBERSHIP_DOMAIN, prev),
+    op: "rekey",
+    userId: old.userId,
+    role,
+    boxPublic: b64u(now.boxPublic),
+    signPublic: b64u(now.signPublic),
+    ...(now.nextSignHash && { nextSignHash: now.nextSignHash }),
+    request: keyChangeRequest(request, nextKey),
+  };
+  return signedEntry(record, owner);
+}
+
+/** Build the `commit-next` that follows `prev`, signed by `owner`: `member`
+ * with its keys unchanged, committing to `nextSignHash`, optionally with the
+ * member's embedded request. */
+export function commitNextRecord(
+  prev: MembershipRecord,
+  member: MemberKeys,
+  role: Role,
+  nextSignHash: string,
+  owner: Pick<UserKeys, "signPrivate">,
+  request?: { record: KeyChangeRecord; signature: string },
+): Entry {
+  const record: MembershipRecord = {
+    vaultId: prev.vaultId,
+    version: prev.version + 1,
+    prev: recordHash(MEMBERSHIP_DOMAIN, prev),
+    op: "commit-next",
+    userId: member.userId,
+    role,
+    boxPublic: b64u(member.boxPublic),
+    signPublic: b64u(member.signPublic),
+    nextSignHash,
+    ...(request && { request }),
+  };
+  return signedEntry(record, owner);
+}
+
+/** A member's `commit-next` request for `nextSignHash`, signed with the
+ * member's chain key `signer`. */
+export function commitNextRequest(
+  vaultId: string,
+  member: MemberKeys,
+  nextSignHash: string,
+  signer: Pick<UserKeys, "signPrivate">,
+): { record: KeyChangeRecord; signature: string } {
+  return keyChangeRequest(
+    { vaultId, userId: member.userId, kind: "commit-next", oldSignPublic: b64u(member.signPublic), nextSignHash, at: Date.now() },
+    signer,
+  );
 }
 
 /** Append a membership record signed by `owner`; returns its version. */
