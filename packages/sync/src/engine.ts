@@ -187,6 +187,10 @@ class KeyNotHeldError extends Error {
 
 const WAITING_FOR_KEYS = "Waiting for the key to this vault's newest changes";
 
+/** Edits held on this device while an owner, editor or activated member
+ * may not write yet (a new epoch is due, or the keys are not owner-issued). */
+const heldForKey = (n: number) => `Waiting for the owner's new key; ${n} ${n === 1 ? "change" : "changes"} not uploaded yet`;
+
 const STILL_STALE = "Another device kept changing this file while it uploaded, so it is not uploaded yet. The next sync tries again.";
 
 /** Push rounds in one cycle: commits refused as stale pull and try again. */
@@ -244,6 +248,8 @@ export class SyncEngine {
   /** Some change this cycle waits for a key this account is still to be
    * granted. */
   private waitingForKeys = false;
+  /** Local changes the last push held back until the keys allow writing. */
+  private heldForKey = 0;
   /** Paths whose last commit the server refused, reported in `fileErrors`. */
   private refused = new Set<string>();
   private fileErrors = new Map<string, string>();
@@ -582,6 +588,7 @@ export class SyncEngine {
         this.maxFileBytes = h.maxFileMB ? h.maxFileMB * 1024 * 1024 : Number.POSITIVE_INFINITY;
       }
       this.waitingForKeys = false;
+      this.heldForKey = 0;
       await this.retryFailed();
       await this.downloadReenabled();
       await this.pull();
@@ -606,6 +613,7 @@ export class SyncEngine {
         ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
         ...this.warnings.map((message) => ({ path: "", message })),
         ...(this.waitingForKeys ? [{ path: "", message: WAITING_FOR_KEYS }] : []),
+        ...(this.heldForKey > 0 ? [{ path: "", message: heldForKey(this.heldForKey) }] : []),
       ];
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
@@ -1541,8 +1549,14 @@ export class SyncEngine {
     // Encrypt only with the newest epoch, and only in a role that writes.
     if (!this.keysFresh && this.canReload()) await this.reloadKeys();
     // Pending, a reader, or waiting for the owner's new epoch: the edits
-    // stay on disk and upload once the keys allow it.
-    if (!canWrite(this.k)) return { stale: [], deferred, committed: false };
+    // stay on disk and upload once the keys allow it. A writing role that
+    // waits is told so instead of being shown as synced.
+    if (!canWrite(this.k)) {
+      const writer = this.k.role === "owner" || this.k.role === "editor";
+      this.heldForKey = writer ? ops.length : 0;
+      return { stale: [], deferred, committed: false };
+    }
+    this.heldForKey = 0;
 
     const epoch = this.k.currentEpoch;
     const key = this.k.epochs.get(epoch)!;

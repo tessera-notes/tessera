@@ -1093,6 +1093,27 @@ describe("SyncEngine with roles", () => {
     expect(await member.adapter.read("old-owner.md")).toBe("written while waiting\n");
   });
 
+  it("edits held back for the owner's new key are reported until they upload", async () => {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor");
+    await owner.engine!.syncNow();
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId);
+    await owner.vault.create("one.md", "one\n");
+    await owner.vault.create("two.md", "two\n");
+    await owner.engine!.syncNow();
+    expect(owner.engine!.keys?.needsRotation).toBe(true);
+    expect(owner.engine!.status.state).toBe("error");
+    expect(owner.engine!.status.errors).toEqual([{ path: "", message: "Waiting for the owner's new key; 2 changes not uploaded yet" }]);
+
+    // The new owner's device makes the new epoch; the edits upload.
+    await keyringEngine(member, vaultId);
+    await owner.engine!.syncNow();
+    expect(owner.engine!.status.errors).toEqual([]);
+    expect(owner.engine!.status.state).toBe("idle");
+    expect(await changesBy(owner.account.api, vaultId, owner.account.userId).then((c) => c.length)).toBe(3);
+  });
+
   it("refuses a chain or epoch set older than one seen before", async () => {
     let replay: KeysResponse | null = null;
     const f: typeof fetch = async (input, init) => {
