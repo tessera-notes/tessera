@@ -6,14 +6,17 @@
 // The link holds the invite's secret: it is kept only until the invite is
 // accepted, and never logged or shown.
 
+import type { DataAdapter } from "@tessera-notes/core";
 import {
   acceptInvite,
+  DEFAULT_SYNC_OPTIONS,
   InviteError,
   KeyChangedError,
   normalizeServerUrl,
   parseInviteLink,
   previewInvite,
   safetyCode,
+  shouldSync,
   SyncAccount,
   SyncApi,
   SyncApiError,
@@ -26,7 +29,22 @@ import { loadConnection } from "./idb-sync-state";
 import { loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 import { describeError } from "./sync-controller.svelte";
 
-export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "error";
+export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "share-files" | "error";
+
+/** Files in a folder that joining a vault would upload to its members: the
+ * ones the default sync choices sync, outside hidden folders (settings
+ * files in the config folder are not counted). */
+export async function countSharedFiles(adapter: DataAdapter): Promise<number> {
+  let n = 0;
+  const walk = async (dir: string) => {
+    if (!(await adapter.exists(dir))) return;
+    const listed = await adapter.list(dir);
+    for (const f of listed.files) if (shouldSync(f, "file", DEFAULT_SYNC_OPTIONS, ".obsidian")) n++;
+    for (const sub of listed.folders) if (shouldSync(sub, "folder", DEFAULT_SYNC_OPTIONS, ".obsidian")) await walk(sub);
+  };
+  await walk("/");
+  return n;
+}
 
 export interface AcceptedVault {
   vaultId: string;
@@ -60,6 +78,8 @@ export class InviteFlow {
   private keyring: Keyring | null = null;
   /** Keyring disagreements found while accepting, shown once a vault is open. */
   private conflicts: KeyringSaveResult[] = [];
+  /** A folder holding files, picked and waiting for the user to agree. */
+  private picked: string | null = null;
 
   constructor(
     private readonly platform: Platform,
@@ -83,6 +103,7 @@ export class InviteFlow {
     this.account = null;
     this.keyring = null;
     this.conflicts = [];
+    this.picked = null;
   }
 
   close(): void {
@@ -273,20 +294,58 @@ export class InviteFlow {
     this.fail(e);
   }
 
-  /** Pick a folder for the vault, open it and connect it. */
+  /** Pick a folder for the vault, suggesting a new one named after it. A
+   * folder that already holds files that would sync is opened only once the
+   * user agrees to share them (`shareFiles`). */
   async chooseFolder(): Promise<void> {
     const vault = this.vault;
-    const account = this.account;
-    const keyring = this.keyring;
-    if (!vault || !account || !keyring) return;
+    if (!vault || !this.account || !this.keyring) return;
     this.error = null;
-    const path = await this.platform.pickVaultFolder();
+    const path = await this.platform.pickVaultFolder({ suggestedName: vault.vaultName });
     if (!path) return;
     const existing = await loadConnection(path).catch(() => null);
     if (existing && existing.vaultId !== vault.vaultId) {
       this.error = "This folder already syncs with another vault. Choose another folder.";
       return;
     }
+    let count: number;
+    try {
+      count = await countSharedFiles(this.platform.createAdapter(path));
+    } catch {
+      this.error = "Could not read that folder. Choose another folder.";
+      return;
+    }
+    if (count > 0) {
+      this.picked = path;
+      this.message = `${count} ${count === 1 ? "file" : "files"} here will be shared with the members of "${vault.vaultName}". Continue?`;
+      this.step = "share-files";
+      return;
+    }
+    await this.connectFolder(path);
+  }
+
+  /** The user agreed to share the files in the folder picked. */
+  async shareFiles(): Promise<void> {
+    const path = this.picked;
+    if (!path || this.step !== "share-files") return;
+    this.picked = null;
+    await this.connectFolder(path);
+  }
+
+  /** Back to choosing a folder, without opening the one picked. */
+  chooseAnother(): void {
+    if (this.step !== "share-files") return;
+    this.picked = null;
+    this.message = "";
+    this.step = "choose";
+  }
+
+  /** Open the folder and connect it. */
+  private async connectFolder(path: string): Promise<void> {
+    const vault = this.vault;
+    const account = this.account;
+    const keyring = this.keyring;
+    if (!vault || !account || !keyring) return;
     this.step = "working";
     this.message = `Opening "${vault.vaultName}"...`;
     this.busy = true;

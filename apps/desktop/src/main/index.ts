@@ -1,7 +1,7 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -148,15 +148,38 @@ function setupSecrets() {
   });
 }
 
+/** Make a new, empty folder in `parent` named after `name` ("Notes", then
+ * "Notes 2", ...), for the picker to suggest. */
+async function newEmptyFolder(parent: string, name: string): Promise<string | null> {
+  const safe = [...name].map((c) => (c < " " || '\\/:*?"<>|'.includes(c) ? "-" : c)).join("");
+  const base = safe.replace(/^\.+/, "").trim().slice(0, 100) || "Shared vault";
+  for (let n = 1; n < 100; n++) {
+    const p = join(parent, n === 1 ? base : `${base} ${n}`);
+    try {
+      await mkdir(p);
+      return p;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return null;
+    }
+  }
+  return null;
+}
+
 function setupIpc() {
   setupSecrets();
-  ipcMain.handle("vault:pick", async (event) => {
+  ipcMain.handle("vault:pick", async (event, suggestedName: unknown) => {
     const win = BrowserWindow.fromWebContents(event.sender);
+    const suggested =
+      typeof suggestedName === "string" && suggestedName.trim() ? await newEmptyFolder(app.getPath("documents"), suggestedName) : null;
     const res = await dialog.showOpenDialog(win!, {
       title: "Open folder as vault",
       properties: ["openDirectory", "createDirectory"],
+      ...(suggested ? { defaultPath: suggested } : {}),
     });
-    return res.canceled ? null : (res.filePaths[0] ?? null);
+    const picked = res.canceled ? null : (res.filePaths[0] ?? null);
+    // Not taken: the suggestion goes again (only while still empty).
+    if (suggested && picked !== suggested) await rmdir(suggested).catch(() => {});
+    return picked;
   });
   ipcMain.handle("shell:trash", async (_e, fullPath: string) => {
     try {

@@ -44,7 +44,7 @@ function start(secretStore: SecretStore | undefined) {
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
     os: "linux",
-    pickVaultFolder: () => ipcRenderer.invoke("vault:pick") as Promise<string | null>,
+    pickVaultFolder: (opts) => ipcRenderer.invoke("vault:pick", opts?.suggestedName ?? null) as Promise<string | null>,
     createAdapter: (vaultPath) =>
       new NodeFsAdapter(vaultPath, {
         trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,

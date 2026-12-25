@@ -81,9 +81,18 @@
             <p>Choose a folder on this device for its notes. Files already in that folder are kept and merged, never overwritten. Until the owner's device approves you, you can read the notes but not change them.</p>
             <button class="mod-cta" disabled={flow.busy} onclick={() => void flow.chooseFolder()}>Choose folder</button>
           </div>
+        {:else if flow.step === "share-files" && flow.vault}
+          <div class="invite-share-files">
+            <p class="setting-item-name">{flow.message}</p>
+            <p>The folder you chose already holds files. Joining uploads them to the vault, where every member can read them. Choose an empty folder to keep them to yourself.</p>
+            <div class="modal-button-container">
+              <button class="mod-warning" disabled={flow.busy} onclick={() => void flow.shareFiles()}>Continue</button>
+              <button onclick={() => flow.chooseAnother()}>Choose another folder</button>
+            </div>
+          </div>
         {/if}
       </div>
-      {#if flow.step !== "confirm"}
+      {#if flow.step !== "confirm" && flow.step !== "share-files"}
         <div class="modal-button-container">
           <button onclick={() => flow.close()}>{flow.step === "choose" ? "Later" : flow.step === "error" ? "Close" : "Cancel"}</button>
         </div>

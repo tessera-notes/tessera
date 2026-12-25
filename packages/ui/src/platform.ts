@@ -13,8 +13,9 @@ export interface Platform {
   readonly isMobile: boolean;
   /** "linux", "android", ... used for body classes. */
   readonly os: string;
-  /** Ask the user for a folder to open as a vault. */
-  pickVaultFolder(): Promise<string | null>;
+  /** Ask the user for a folder to open as a vault. `suggestedName`: offer a
+   * new, empty folder with (about) this name as the default choice. */
+  pickVaultFolder(opts?: { suggestedName?: string }): Promise<string | null>;
   /** Create a folder for a new vault inside a parent chosen by the user. */
   createVaultFolder?(name: string): Promise<string | null>;
   createAdapter(vaultPath: string): DataAdapter;

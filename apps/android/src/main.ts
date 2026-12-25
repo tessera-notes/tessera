@@ -26,6 +26,21 @@ async function ensureAccess(): Promise<boolean> {
   });
 }
 
+/** A folder name in `parent` after `name` that does not exist yet ("Notes",
+ * then "Notes 2", ...): the suggestion for a new, empty folder. */
+async function newFolderName(parent: string, name: string): Promise<string> {
+  const base = name.replace(/[\\/:]/g, "-").replace(/^\.+/, "").trim() || "Shared vault";
+  for (let n = 1; n < 100; n++) {
+    const candidate = n === 1 ? base : `${base} ${n}`;
+    try {
+      await Filesystem.stat({ path: `file://${parent}/${candidate}` });
+    } catch {
+      return candidate;
+    }
+  }
+  return base;
+}
+
 const resumeCallbacks = new Set<() => void>();
 void CapApp.addListener("resume", () => resumeCallbacks.forEach((cb) => cb()));
 
@@ -38,12 +53,12 @@ startTessera(document.getElementById("app")!, {
   },
   deviceName: "Android phone",
   os: "android",
-  async pickVaultFolder() {
+  async pickVaultFolder(opts) {
     if (!(await ensureAccess())) return null;
     const docs = (await TesseraStorage.documentsPath()).path;
     const name = window.prompt(
       `Vault folder inside ${docs}.\nType the name of an existing folder to open it, or a new name to create a vault.`,
-      "Tessera",
+      opts?.suggestedName ? await newFolderName(docs, opts.suggestedName) : "Tessera",
     );
     if (!name || !name.trim() || /[\\/:]/.test(name)) return null;
     const path = `${docs}/${name.trim()}`;
