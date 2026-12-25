@@ -140,8 +140,15 @@ export class SyncAccount {
     // copies in the response are never trusted.
     const keys = unlockPrivateKeys(fromB64u(res.encPrivateMaster), masterKey);
     const previous = res.encPreviousKeys ? unwrapPreviousKeys(fromB64u(res.encPreviousKeys), masterKey) : [];
-    // An account from before next keys gets one now, with the password.
-    const nextSignHash = await ensureNextKey(api, masterKey, authKey);
+    // An account from before next keys gets one now, with the password. The
+    // session exists already, so only a broken session (401) fails the
+    // login; otherwise the next password login or `commitNextKey` retries.
+    let nextSignHash: string | null = null;
+    try {
+      nextSignHash = await ensureNextKey(api, masterKey, authKey);
+    } catch (e) {
+      if (e instanceof SyncApiError && e.status === 401) throw e;
+    }
     return new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, nextSignHash, previous);
   }
 

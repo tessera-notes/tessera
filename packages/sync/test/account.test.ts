@@ -149,6 +149,29 @@ describe("SyncAccount", () => {
     expect(c.nextSignHash).toBe(a.nextSignHash);
   });
 
+  it("logIn succeeds when the next-key bootstrap fails", async () => {
+    const e = email();
+    await signUpWithoutNextKey(e, "pw flaky");
+    const refusing = (status: number, code: string): typeof fetch => async (input, init) =>
+      String(input).endsWith("/auth/next-key")
+        ? new Response(JSON.stringify({ error: code }), { status, headers: { "Content-Type": "application/json" } })
+        : fetch(input, init);
+    const throwing: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/next-key")) throw new TypeError("fetch failed");
+      return fetch(input, init);
+    };
+    for (const f of [refusing(429, "rate_limited"), refusing(500, "internal"), throwing]) {
+      const account = await SyncAccount.logIn(new SyncApi(server.url, f), e, "pw flaky", phone);
+      expect(account.nextSignHash).toBeNull();
+      expect(await account.checkSession()).toBe(true);
+    }
+    // A broken session still fails the login.
+    await expect(SyncAccount.logIn(new SyncApi(server.url, refusing(401, "session_revoked")), e, "pw flaky", phone)).rejects.toThrow();
+    // The next password login commits one.
+    const later = await SyncAccount.logIn(new SyncApi(server.url), e, "pw flaky", phone);
+    expect(later.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
   it("commitNextKey commits for a restored session", async () => {
     const e = email();
     await signUpWithoutNextKey(e, "pw commit");
