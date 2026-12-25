@@ -10,9 +10,27 @@ export interface SyncedFile {
   base?: string;
   deleted?: boolean;
   mtime?: number;
-  /** Known on the server but never written here (its category is off). */
+  /** Known on the server but not written here (its category or folder is
+   * off). */
   absent?: boolean;
+  /** On an `absent` file this device still has: what it last synced for it,
+   * the starting point once it syncs here again. */
+  here?: { path: string; version: number; sha256: string; base?: string };
+  /** Left out by this device's sync choices: not compared with the disk, so
+   * nothing done to it here meanwhile is uploaded. */
+  outOfScope?: boolean;
 }
+
+/** A change from the server that failed a signature or key check and was
+ * not applied. */
+export interface RejectedChange {
+  seq: number;
+  fileId: string;
+  reason: string;
+}
+
+/** The most rejected changes kept in the state: the latest ones. */
+export const MAX_REJECTED = 200;
 
 export interface PendingChange {
   fileId: string;
@@ -31,6 +49,14 @@ export interface VaultSyncState {
   failed?: number[];
   /** Content hashes of local files by path, with the mtime and size seen. */
   hashes?: Record<string, { mtime: number; size: number; sha: string }>;
+  /** Local copies of a reader's edits (`Name (local copy).ext`): kept on
+   * this device and never uploaded. */
+  localOnly?: string[];
+  /** Changes rejected here, oldest first (at most `MAX_REJECTED`). */
+  rejected?: RejectedChange[];
+  /** The highest membership version and epoch verified for the vault: keys
+   * from the server behind either are refused. */
+  chainHead?: { membershipVersion: number; epoch: number };
 }
 
 export interface SyncState {

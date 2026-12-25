@@ -11,6 +11,8 @@
     offline: "Offline",
     error: "Sync error",
     "signed-out": "Signed out",
+    removed: "Removed from this vault",
+    "log-in": "Log in to sync",
   };
   const ICON: Record<string, string> = {
     idle: "cloud",
@@ -18,15 +20,24 @@
     offline: "cloud-off",
     error: "alert-triangle",
     "signed-out": "log-out",
+    removed: "user-x",
+    "log-in": "log-in",
   };
   const state = $derived(sync.uiState);
+  const LOG_IN = "Log in to sync";
+
+  function activate() {
+    if (state === "log-in") sync.openLogIn();
+    else sync.panelOpen = !sync.panelOpen;
+  }
 </script>
 
 {#if state !== "off"}
-  <div class="status-bar-item mod-clickable sync-status" data-state={state} role="button" tabindex="0"
-    aria-label={`Sync: ${LABEL[state]}`} title={`Sync: ${LABEL[state]}`}
-    onclick={() => (sync.panelOpen = !sync.panelOpen)} onkeydown={(e) => e.key === "Enter" && (sync.panelOpen = !sync.panelOpen)}>
+  <div class="status-bar-item mod-clickable sync-status" data-state={state} data-role={sync.status.role ?? ""} role="button" tabindex="0"
+    aria-label={state === "log-in" ? LOG_IN : `Sync: ${LABEL[state]}`} title={state === "log-in" ? LOG_IN : `Sync: ${LABEL[state]}`}
+    onclick={activate} onkeydown={(e) => e.key === "Enter" && activate()}>
     <Icon name={ICON[state] ?? "cloud"} />
+    {#if state === "log-in"}<span class="sync-log-in">{LOG_IN}</span>{/if}
     {#if state === "syncing" && sync.status.pending > 0}<span class="sync-count">{sync.status.pending}</span>{/if}
   </div>
 {/if}

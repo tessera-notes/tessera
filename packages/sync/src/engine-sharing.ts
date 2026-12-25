@@ -1,0 +1,125 @@
+// The sync engine's part in sharing (protocol doc, "Milestone 2"): loading a
+// vault's keys with the keyring's owner pin, keeping that pin current,
+// refusing a chain or a set of epochs older than one seen before, and the
+// duties of an owner device on every sync.
+
+import type { SyncAccount } from "./account";
+import { SyncApiError, type SyncApi } from "./api";
+import { equalBytes } from "./crypto";
+import type { Keyring } from "./keyring";
+import { activatePending, rotateEpoch, type ChangedInvitee } from "./sharing";
+import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
+
+/** The server no longer knows this account as a member of the vault: it
+ * answered 404 to the vault's keys or changes. */
+export class RemovedError extends Error {
+  constructor() {
+    super("You are no longer a member of this vault");
+    this.name = "RemovedError";
+  }
+}
+
+/** The server sent an older chain, or fewer epochs, than this device has
+ * verified before. A replayed chain from before a removal would otherwise
+ * make devices encrypt with a key the removed member holds. */
+export class ChainRollbackError extends TrustError {
+  constructor() {
+    super("The server sent an older version of this vault's members");
+    this.name = "ChainRollbackError";
+  }
+}
+
+/** The highest chain version and epoch verified for a vault, kept in its
+ * sync state. */
+export interface ChainHead {
+  membershipVersion: number;
+  epoch: number;
+}
+
+export const newestEpoch = (k: VaultKeys): number => Math.max(0, ...k.epochSigners.keys());
+
+/** Map a 404 from `f` to `RemovedError`. */
+export async function asMember<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    if (e instanceof SyncApiError && e.status === 404) throw new RemovedError();
+    throw e;
+  }
+}
+
+/** The same session, where a 404 on the vault's keys (and only there) means
+ * removed. */
+function keysAsMember(api: SyncApi): SyncApi {
+  const scoped = Object.create(api) as SyncApi;
+  scoped.keys = (vaultId: string) => asMember(() => api.keys(vaultId));
+  return scoped;
+}
+
+/** Refuse keys behind `seen`; returns the new highest head. */
+export function checkHead(keys: VaultKeys, seen: ChainHead | undefined): ChainHead {
+  const head = { membershipVersion: keys.membershipVersion, epoch: newestEpoch(keys) };
+  if (!seen) return head;
+  if (head.membershipVersion < seen.membershipVersion || head.epoch < seen.epoch) throw new ChainRollbackError();
+  return head;
+}
+
+/** The newest epoch is the head owner's, made since taking over and naming
+ * its chain record, so the chain is anchored to the head owner too. Without
+ * `needsRotation` that holds whenever the owner changed since genesis. */
+function anchoredByHeadOwner(keys: VaultKeys): boolean {
+  return !keys.needsRotation && (keys.epochSigners.get(newestEpoch(keys)) ?? 0) >= keys.takeoverVersion;
+}
+
+/** Keep the keyring's `vaults` entry for keys just verified with `pin`: a
+ * vault verified without one is this account's own (`loadVaultKeys` accepts
+ * nothing else), and gets its entry; a pinned owner who handed the vault on
+ * is replaced by the head owner once the head owner's epoch anchors the
+ * chain. Saved before the keys are used. */
+async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
+  if (!pin) {
+    if (keys.role !== "owner" || keys.ownerId !== account.userId) return;
+    keyring.pinOwnVault(keys.vaultId, account);
+  } else {
+    const same = pin.ownerId === keys.ownerId && equalBytes(pin.ownerSignPublic, keys.ownerSignPublic);
+    if (same || !anchoredByHeadOwner(keys)) return;
+    keyring.vaults.set(keys.vaultId, { ownerId: keys.ownerId, ownerSignPublic: keys.ownerSignPublic });
+  }
+  await keyring.save();
+}
+
+/** Load and verify the vault's keys with the keyring's pin (none without a
+ * keyring: own vaults only), refuse them when behind `seen`, then keep the
+ * keyring's pin current. A 404 on the keys throws `RemovedError`. */
+export async function loadEngineKeys(
+  api: SyncApi,
+  account: SyncAccount,
+  vaultId: string,
+  keyring: Keyring | undefined,
+  seen: ChainHead | undefined,
+): Promise<{ keys: VaultKeys; head: ChainHead }> {
+  const pin = keyring?.pinFor(vaultId);
+  const keys = await loadVaultKeys(keysAsMember(api), account, vaultId, pin);
+  const head = checkHead(keys, seen);
+  if (keyring) await keepPin(keyring, account, keys, pin);
+  return { keys, head };
+}
+
+/** An owner device's duties on each sync: make the new epoch the vault waits
+ * for (after a transfer to this account, or a removal whose rotation did not
+ * happen), then add the members who accepted invites. `changed` says the
+ * keys must be loaded again. Needs a freshly loaded keyring. */
+export async function ownerDuties(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[] }> {
+  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys) {
+    return { changed: false, warnings: [], keyChanges: [] };
+  }
+  let current = keys;
+  if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current);
+  const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);
+  return { changed: current !== keys || activated > 0, warnings, keyChanges };
+}

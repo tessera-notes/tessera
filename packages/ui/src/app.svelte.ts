@@ -97,6 +97,9 @@ export class TesseraApp {
   readonly recovery: FileRecovery | null;
   readonly sync: SyncController;
   recoveryOpen = $state<string | null | false>(false);
+  /** The file whose version history is open. */
+  historyFile = $state.raw<TFile | null>(null);
+  deletedOpen = $state(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
   /** A generic pick-one prompt (templates, merge target...). */
@@ -115,7 +118,11 @@ export class TesseraApp {
   notices = $state<Notice[]>([]);
   confirmRequest = $state<ConfirmRequest | null>(null);
   settingsOpen = $state(false);
+  /** The settings tab to show when settings open next (then cleared). */
+  settingsTab = $state<string | null>(null);
   menu = $state<MenuRequest | null>(null);
+  /** Start accepting an invite link (set by the app shell). */
+  onInvite: ((link: string) => void) | null = null;
   private noticeId = 0;
   private cleanups: (() => void)[] = [];
 

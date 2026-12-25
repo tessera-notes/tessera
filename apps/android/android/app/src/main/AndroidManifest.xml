@@ -32,6 +32,14 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
+            <!-- Invite links to shared vaults: tessera://invite?... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tessera" android:host="invite" />
+            </intent-filter>
+
         </activity>
 
         <provider

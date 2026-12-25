@@ -23,6 +23,16 @@ const secrets: SecretStore = {
   delete: (name) => ipcRenderer.invoke("secret:delete", name) as Promise<void>,
 };
 
+// Invite links from the main process; kept until the UI listens. They hold a
+// secret: never log them.
+let onInvite: ((url: string) => void) | null = null;
+const invites: string[] = [];
+ipcRenderer.on("invite:open", (_e, url: unknown) => {
+  if (typeof url !== "string") return;
+  if (onInvite) onInvite(url);
+  else invites.push(url);
+});
+
 async function main() {
   const hasKeystore = (await ipcRenderer.invoke("secret:available")) as boolean;
   start(hasKeystore ? secrets : undefined);
@@ -34,7 +44,7 @@ function start(secretStore: SecretStore | undefined) {
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
     os: "linux",
-    pickVaultFolder: () => ipcRenderer.invoke("vault:pick") as Promise<string | null>,
+    pickVaultFolder: (opts) => ipcRenderer.invoke("vault:pick", opts?.suggestedName ?? null) as Promise<string | null>,
     createAdapter: (vaultPath) =>
       new NodeFsAdapter(vaultPath, {
         trash: (p) => ipcRenderer.invoke("shell:trash", p) as Promise<boolean>,
@@ -59,6 +69,12 @@ function start(secretStore: SecretStore | undefined) {
     initialVault: () => env("TESSERA_OPEN_VAULT") ?? null,
     exportPdf: (opts) => ipcRenderer.invoke("print:pdf", opts) as Promise<string | null>,
     print: () => ipcRenderer.invoke("print:print") as Promise<boolean>,
+    onInviteLink: (cb) => {
+      onInvite = cb;
+      for (const url of invites.splice(0)) cb(url);
+      // A link the app was started with.
+      void (ipcRenderer.invoke("invite:take") as Promise<string | null>).then((url) => url && cb(url));
+    },
     onBeforeClose: (save) => {
       ipcRenderer.on("app:before-close", () => {
         void save().finally(() => ipcRenderer.send("app:ready-to-close"));

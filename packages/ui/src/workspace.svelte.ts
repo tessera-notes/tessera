@@ -493,6 +493,13 @@ export class Workspace {
     );
   }
 
+  /** Make open notes of `file` show what was just written to it. */
+  async reload(file: TFile) {
+    await Promise.all(
+      this.leaves.map((l) => (l.view instanceof MarkdownView && l.view.file === file ? l.view.reloadFromDisk() : Promise.resolve())),
+    );
+  }
+
   closeAll() {
     for (const l of this.leaves) void l.view.onClose();
     const sp = new Split("vertical");

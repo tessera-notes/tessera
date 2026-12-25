@@ -1276,6 +1276,67 @@ select.dropdown:focus {
   grid-template-rows: auto auto 1fr;
 }
 
+/* ---------- version history and deleted files ---------- */
+
+.history-entry {
+  padding: 4px 8px;
+  border-radius: var(--radius-s);
+}
+.history-entry.is-clickable:hover {
+  background: var(--background-modifier-hover);
+}
+.history-entry.is-active {
+  background: var(--background-modifier-active-hover);
+}
+.history-entry.is-unverified {
+  opacity: 0.5;
+}
+.history-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.mod-version-history .file-recovery-body {
+  grid-template-columns: 300px 180px 1fr;
+}
+.is-mobile .mod-version-history .file-recovery-body {
+  grid-template-columns: 1fr;
+}
+.is-mobile .mod-version-history .file-recovery-snapshots {
+  max-height: 24vh;
+}
+.modal.mod-deleted-files {
+  width: min(700px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.deleted-list {
+  overflow: auto;
+}
+.deleted-entry {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.deleted-entry-info {
+  flex: 1;
+  min-width: 0;
+}
+.sync-excluded-folders {
+  max-height: 200px;
+  overflow: auto;
+}
+.sync-excluded-folders label,
+.sync-category {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
 /* ---------- split panes ---------- */
 
 .workspace-split.mod-root > .workspace-split {
@@ -1480,6 +1541,12 @@ select.dropdown:focus {
   margin-left: 4px;
   font-size: var(--font-ui-smaller);
 }
+.sync-status .sync-log-in {
+  margin-left: 4px;
+}
+.sync-status[data-state="log-in"] {
+  color: var(--text-accent);
+}
 .sync-status[data-state="error"],
 .sync-status[data-state="signed-out"] {
   color: var(--text-error);
@@ -1534,4 +1601,52 @@ select.dropdown:focus {
 }
 .sync-error-row {
   color: var(--text-error);
+}
+.sync-settings select,
+.invite-accept input {
+  min-width: 120px;
+}
+.sync-join input[name="inviteLink"] {
+  min-width: 260px;
+}
+.sync-safety-code {
+  font-family: var(--font-monospace);
+  white-space: nowrap;
+}
+.sync-invite-made {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.sync-invite-made .sync-invite-link {
+  flex: 1 1 100%;
+  font-family: var(--font-monospace);
+}
+.sync-invite-made .sync-note {
+  flex: 1;
+  margin: 0;
+}
+.sync-open-invite.is-revoking .setting-item-description {
+  color: var(--text-error);
+}
+.sync-pending-note {
+  color: var(--text-accent, var(--text-muted));
+}
+.invite-accept {
+  width: min(560px, calc(100vw - 32px));
+}
+.invite-accept .invite-choose p {
+  margin: 0 0 8px;
+}
+.sync-readonly-notice {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 4px 12px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  background: var(--background-secondary);
+  border-bottom: 1px solid var(--background-modifier-border);
 }

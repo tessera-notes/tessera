@@ -6,6 +6,7 @@ import "./styles/app.css";
 
 export type { Platform, RecentVault } from "./platform";
 export { TesseraApp } from "./app.svelte";
+export { launchLinkPair } from "./sync/invite-links";
 
 /** Start the Tessera UI in `target`. */
 export function startTessera(target: HTMLElement, platform: Platform) {

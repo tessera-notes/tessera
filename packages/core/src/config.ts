@@ -113,9 +113,7 @@ export class ConfigStore extends Events<ConfigEvents> {
       this.unwatch = this.adapter.watch((c) => {
         const prefix = this.configDir + "/";
         if (c.kind !== "file" || !c.path.startsWith(prefix)) return;
-        const file = c.path.slice(prefix.length);
-        if (!this.data.has(file)) return;
-        void this.onExternal(file);
+        void this.changedOnDisk(c.path.slice(prefix.length));
       });
     }
   }
@@ -124,7 +122,12 @@ export class ConfigStore extends Events<ConfigEvents> {
     this.unwatch?.();
   }
 
-  private async onExternal(file: string) {
+  /** A config file changed on disk without this store (another program, or
+   * sync where nothing watches the disk): load it again and report it,
+   * unless it holds what this store last wrote. Files not loaded are left
+   * alone. */
+  async changedOnDisk(file: string): Promise<void> {
+    if (!this.data.has(file)) return;
     const text = await this.adapter.read(this.path(file)).catch(() => null);
     if (text !== null && this.ownWrites.get(file) === hash(text)) return;
     await this.reload(file);

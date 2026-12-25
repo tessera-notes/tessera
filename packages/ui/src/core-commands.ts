@@ -6,6 +6,7 @@ import type { Hotkey } from "./commands";
 import { registerComposerCommands } from "./composer-commands";
 import { registerCorePluginCommands } from "./core-plugins";
 import { printNote } from "./print";
+import { KEYS_NOT_LOADED } from "./sync/sync-controller.svelte";
 
 const hk = (key: string, ...modifiers: Hotkey["modifiers"]): Hotkey[] => [{ key, modifiers }];
 
@@ -205,6 +206,28 @@ export function registerCoreCommands(app: TesseraApp) {
       }
       return true;
     },
+  });
+  // Version history and deleted files, for a folder that syncs.
+  const withHistory = (checking: boolean, open: () => void) => {
+    if (!app.sync.connection) return false;
+    if (!checking) {
+      if (app.sync.loadedKeys) open();
+      else app.notice(KEYS_NOT_LOADED);
+    }
+    return true;
+  };
+  c.add({
+    id: "sync:open-history",
+    name: "Open version history",
+    checkCallback: (checking) => {
+      const f = ws.activeFile;
+      return !!f && withHistory(checking, () => (app.historyFile = f));
+    },
+  });
+  c.add({
+    id: "sync:open-deleted",
+    name: "Show deleted files",
+    checkCallback: (checking) => withHistory(checking, () => (app.deletedOpen = true)),
   });
   c.add({
     id: "app:delete-file",

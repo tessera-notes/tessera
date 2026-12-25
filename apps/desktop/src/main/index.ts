@@ -1,7 +1,7 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -18,6 +18,27 @@ protocol.registerSchemesAsPrivileged([
 if (process.env["TESSERA_USER_DATA"]) app.setPath("userData", process.env["TESSERA_USER_DATA"]);
 
 const isDev = !app.isPackaged && !!process.env["ELECTRON_RENDERER_URL"];
+
+// ----- invite links (tessera://invite?...) -----
+// A link opened by the system starts the app with it on the command line, or
+// reaches the running instance through "second-instance". The link holds the
+// invite's secret: it is handed to the renderer and never logged.
+
+const inviteArg = (argv: readonly string[]) => argv.find((a) => a.startsWith("tessera://invite"));
+
+/** A link that came before the renderer could take it. */
+let pendingInvite: string | null = inviteArg(process.argv) ?? null;
+
+function deliverInvite(url: string) {
+  const [win] = BrowserWindow.getAllWindows();
+  if (!win || win.webContents.isLoading()) {
+    pendingInvite = url;
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  win.webContents.send("invite:open", url);
+}
 
 function isSafeExternal(url: string) {
   return /^(https?:|mailto:)/i.test(url);
@@ -127,15 +148,38 @@ function setupSecrets() {
   });
 }
 
+/** Make a new, empty folder in `parent` named after `name` ("Notes", then
+ * "Notes 2", ...), for the picker to suggest. */
+async function newEmptyFolder(parent: string, name: string): Promise<string | null> {
+  const safe = [...name].map((c) => (c < " " || '\\/:*?"<>|'.includes(c) ? "-" : c)).join("");
+  const base = safe.replace(/^\.+/, "").trim().slice(0, 100) || "Shared vault";
+  for (let n = 1; n < 100; n++) {
+    const p = join(parent, n === 1 ? base : `${base} ${n}`);
+    try {
+      await mkdir(p);
+      return p;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return null;
+    }
+  }
+  return null;
+}
+
 function setupIpc() {
   setupSecrets();
-  ipcMain.handle("vault:pick", async (event) => {
+  ipcMain.handle("vault:pick", async (event, suggestedName: unknown) => {
     const win = BrowserWindow.fromWebContents(event.sender);
+    const suggested =
+      typeof suggestedName === "string" && suggestedName.trim() ? await newEmptyFolder(app.getPath("documents"), suggestedName) : null;
     const res = await dialog.showOpenDialog(win!, {
       title: "Open folder as vault",
       properties: ["openDirectory", "createDirectory"],
+      ...(suggested ? { defaultPath: suggested } : {}),
     });
-    return res.canceled ? null : (res.filePaths[0] ?? null);
+    const picked = res.canceled ? null : (res.filePaths[0] ?? null);
+    // Not taken: the suggestion goes again (only while still empty).
+    if (suggested && picked !== suggested) await rmdir(suggested).catch(() => {});
+    return picked;
   });
   ipcMain.handle("shell:trash", async (_e, fullPath: string) => {
     try {
@@ -154,6 +198,11 @@ function setupIpc() {
     documents: app.getPath("documents"),
   }));
   ipcMain.on("window:new", () => createWindow());
+  ipcMain.handle("invite:take", () => {
+    const url = pendingInvite;
+    pendingInvite = null;
+    return url;
+  });
   ipcMain.handle(
     "print:pdf",
     async (
@@ -203,13 +252,24 @@ function setupIpc() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_e, argv) => {
     const [win] = BrowserWindow.getAllWindows();
     if (win) {
       if (win.isMinimized()) win.restore();
       win.focus();
     }
+    const url = inviteArg(argv);
+    if (url) deliverInvite(url);
   });
+  // macOS hands links over with this event instead.
+  app.on("open-url", (e, url) => {
+    if (!url.startsWith("tessera://invite")) return;
+    e.preventDefault();
+    deliverInvite(url);
+  });
+  // Only an installed app registers: in development the bare Electron binary
+  // would be registered, which cannot open the app.
+  if (app.isPackaged) app.setAsDefaultProtocolClient("tessera");
 
   void app.whenReady().then(() => {
     app.setName("Tessera");

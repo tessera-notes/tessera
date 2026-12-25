@@ -3,7 +3,7 @@
 import { App as CapApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
-import { type RecentVault, startTessera } from "@tessera-notes/ui";
+import { launchLinkPair, type RecentVault, startTessera } from "@tessera-notes/ui";
 import { CapacitorAdapter } from "./capacitor-adapter";
 import { TesseraStorage } from "./native";
 
@@ -26,6 +26,21 @@ async function ensureAccess(): Promise<boolean> {
   });
 }
 
+/** A folder name in `parent` after `name` that does not exist yet ("Notes",
+ * then "Notes 2", ...): the suggestion for a new, empty folder. */
+async function newFolderName(parent: string, name: string): Promise<string> {
+  const base = name.replace(/[\\/:]/g, "-").replace(/^\.+/, "").trim() || "Shared vault";
+  for (let n = 1; n < 100; n++) {
+    const candidate = n === 1 ? base : `${base} ${n}`;
+    try {
+      await Filesystem.stat({ path: `file://${parent}/${candidate}` });
+    } catch {
+      return candidate;
+    }
+  }
+  return base;
+}
+
 const resumeCallbacks = new Set<() => void>();
 void CapApp.addListener("resume", () => resumeCallbacks.forEach((cb) => cb()));
 
@@ -38,12 +53,12 @@ startTessera(document.getElementById("app")!, {
   },
   deviceName: "Android phone",
   os: "android",
-  async pickVaultFolder() {
+  async pickVaultFolder(opts) {
     if (!(await ensureAccess())) return null;
     const docs = (await TesseraStorage.documentsPath()).path;
     const name = window.prompt(
       `Vault folder inside ${docs}.\nType the name of an existing folder to open it, or a new name to create a vault.`,
-      "Tessera",
+      opts?.suggestedName ? await newFolderName(docs, opts.suggestedName) : "Tessera",
     );
     if (!name || !name.trim() || /[\\/:]/.test(name)) return null;
     const path = `${docs}/${name.trim()}`;
@@ -87,6 +102,15 @@ startTessera(document.getElementById("app")!, {
       cb(s);
     });
     void TesseraStorage.takePendingShare().then((r) => r.share && cb(r.share));
+  },
+  onInviteLink: (cb) => {
+    // tessera://invite links (the manifest's intent filter): the one that
+    // started the app, then any opened while it runs. A cold start can report
+    // the launch link both ways; it is shown once, and the same link opened
+    // again later is shown again. They hold a secret: never log them.
+    const links = launchLinkPair(cb);
+    void CapApp.addListener("appUrlOpen", (e) => links.open(e.url));
+    void CapApp.getLaunchUrl().then((r) => links.launch(r?.url));
   },
   onResume: (cb) => {
     resumeCallbacks.add(cb);

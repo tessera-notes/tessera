@@ -13,6 +13,8 @@ import PropertiesEditor from "../components/PropertiesEditor.svelte";
 import { type EditorHost, type LinkSuggestion, MarkdownEditor } from "@tessera-notes/editor";
 import { extractMetadata } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
+import { ACCESS_NOTICE } from "../sync/access-notice";
+import type { Access } from "../sync/sync-controller.svelte";
 import { renderEmbed } from "../render/embeds";
 import { renderMath } from "../render/math";
 import { renderMarkdownInto } from "../render/reading";
@@ -33,6 +35,9 @@ export class MarkdownView implements View {
   private readonly titleEl: HTMLElement;
   private readonly inlineTitleEl: HTMLElement;
   private readonly modeButton: HTMLElement;
+  private readonly accessEl: HTMLElement;
+  /** The shared vault's role allows no editing here (reader, or pending). */
+  private readOnly = false;
   /** Content as last read from or written to disk. */
   private base = "";
   private dirty = false;
@@ -59,6 +64,7 @@ export class MarkdownView implements View {
     this.modeButton.addEventListener("click", () => this.toggleMode());
 
     const content = c.createDiv("view-content");
+    this.accessEl = content.createDiv({ cls: "sync-readonly-notice", attr: { role: "status" } });
     this.sourceEl = content.createDiv("markdown-source-view-wrapper");
     this.inlineTitleEl = this.sourceEl.createDiv({
       cls: "inline-title",
@@ -98,8 +104,21 @@ export class MarkdownView implements View {
       () => app.vault.offref(onModify),
       () => app.vault.offref(onRename),
       () => app.config.offref(onSettings),
+      app.sync.onAccess((a) => this.applyAccess(a)),
     );
+    this.applyAccess(app.sync.access);
     this.applyMode();
+  }
+
+  /** Block typing in a shared vault this account may only read (or not yet
+   * edit), with a notice saying why. File operations stay allowed: what a
+   * reader changes stays on this device. */
+  private applyAccess(access: Access) {
+    this.readOnly = access !== "edit";
+    this.editor.setReadOnly(this.readOnly);
+    this.accessEl.textContent = access === "edit" ? "" : ACCESS_NOTICE[access];
+    this.accessEl.style.display = access === "edit" ? "none" : "";
+    this.containerEl.classList.toggle("is-readonly", this.readOnly);
   }
 
   getDisplayText() {
@@ -159,6 +178,11 @@ export class MarkdownView implements View {
       }
     });
     return this.saving;
+  }
+
+  /** Show what was just written to this file by the app itself. */
+  reloadFromDisk(): Promise<void> {
+    return this.onExternalModify();
   }
 
   private async onExternalModify() {
@@ -265,6 +289,7 @@ export class MarkdownView implements View {
   }
 
   private toggleTask(index: number, checked: boolean) {
+    if (this.readOnly) return;
     const text = this.editor.getValue();
     const items = (extractMetadata(text).listItems ?? []).filter((l) => l.task !== undefined);
     const item = items[index];
@@ -490,6 +515,10 @@ export class MarkdownView implements View {
 
   /** Edit this note's properties; the frontmatter block is rewritten, the body untouched. */
   updateProperties(fn: (p: Properties) => void) {
+    if (this.readOnly) {
+      this.app.notice("This shared vault is read-only for you.");
+      return;
+    }
     const next = processFrontMatter(this.editor.getValue(), fn);
     if (next === null) {
       this.app.notice(
@@ -505,6 +534,7 @@ export class MarkdownView implements View {
 
   /** Show the properties editor with a new empty property focused. */
   addProperty() {
+    if (this.readOnly) return;
     if (this.mode === "preview") this.toggleMode();
     if (!parseProperties(this.editor.getValue())) return;
     // Make sure a (possibly empty) block exists so the widget is shown.

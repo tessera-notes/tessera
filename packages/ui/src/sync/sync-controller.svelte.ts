@@ -2,33 +2,112 @@
 // for the settings tab, status icon and panel (sync design 9).
 
 import {
+  changeRole,
   connectExistingVault,
   connectNewVault,
+  categoryOf,
+  createInvite,
   decryptVaultName,
   DEFAULT_SYNC_OPTIONS,
-  loadVaultKeys,
+  deletedFiles,
+  fileVersions,
+  InviteAlreadyJoinedError,
+  InviteError,
+  KeyChangedError,
   normalizeServerUrl,
+  numberedPath,
+  readVersion,
+  removeMember,
+  revokeInvite,
+  safetyCode,
   SyncAccount,
   SyncApi,
   SyncApiError,
   SyncEngine,
+  transferOwnership,
   TrustError,
+  verifyListedVaults,
   type Activity,
   type ConflictCopy,
+  type DeletedEntry,
   type DeviceInfo,
+  type InviteRole,
+  type Keyring,
+  type MemberInfo,
   type RejectedChange,
+  type Role,
+  type SharingAlert,
+  type SyncOptions,
   type SyncStatus,
+  type VaultKeys,
+  type VersionEntry,
 } from "@tessera-notes/sync";
+import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, saveConnection, type Connection } from "./idb-sync-state";
+import { ACCESS_NOTICE } from "./access-notice";
+import { followConfigWrites } from "./config-writes";
+import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
+import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
 
-export type SyncUiState = SyncStatus["state"] | "off";
+/** `log-in`: this folder syncs, but no account is signed in on this device
+ * (with no system keystore, a session is not kept between starts). */
+export type SyncUiState = SyncStatus["state"] | "off" | "log-in";
 
 export interface RemoteVault {
   id: string;
   name: string;
   role: string;
 }
+
+/** What this device may do in the editor: "read" for a reader, "pending"
+ * while the owner has not added this account (or not given it the keys). */
+export type Access = "edit" | "read" | "pending";
+
+export interface MemberRow {
+  userId: string;
+  /** As the server reports it: not signed by anyone. */
+  email: string | null;
+  role: Role | "pending";
+  /** From the keys in the verified membership chain; null while pending. */
+  safetyCode: string | null;
+  self: boolean;
+}
+
+export interface InviteRow {
+  id: string;
+  role: InviteRole;
+  expiresAt: number;
+  /** Accepted, waiting for an owner device to add the member. */
+  accepted: boolean;
+  /** A revocation started and is not finished: it is retried. */
+  revoking: boolean;
+}
+
+export interface MembersView {
+  isOwner: boolean;
+  members: MemberRow[];
+  invites: InviteRow[];
+}
+
+/** A sharing problem to show in the panel: keyring disagreements and changed keys. */
+export interface SharingWarning {
+  time: number;
+  message: string;
+  oldCode?: string | null;
+  newCode?: string | null;
+}
+
+export interface VersionRow extends VersionEntry {
+  /** Of the keys that signed this version; null when it does not verify. */
+  safetyCode: string | null;
+}
+
+export interface DeletedRow extends DeletedEntry {
+  deletion: VersionRow;
+}
+
+export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
 
 /** Plain-language messages for server error codes. */
 export function describeError(e: unknown): string {
@@ -54,13 +133,17 @@ export function describeError(e: unknown): string {
     return `The sync server answered with an error (${e.code}).`;
   }
   if (e instanceof TrustError) return `Sync stopped for safety: ${e.message}.`;
+  if (e instanceof InviteError) return e.message;
+  if (e instanceof KeyChangedError) {
+    return "Someone's keys differ from the ones pinned for them earlier, so nothing was changed. Compare safety codes with them.";
+  }
   return e instanceof Error ? e.message : String(e);
 }
 
 export class SyncController {
   account = $state.raw<SyncAccount | null>(null);
   connection = $state.raw<Connection | null>(null);
-  status = $state.raw<SyncStatus>({ state: "idle", pending: 0, lastSync: null, errors: [] });
+  status = $state.raw<SyncStatus>({ state: "idle", role: null, pending: 0, lastSync: null, errors: [] });
   activity = $state.raw<Activity[]>([]);
   conflicts = $state.raw<ConflictCopy[]>([]);
   rejected = $state.raw<RejectedChange[]>([]);
@@ -74,20 +157,73 @@ export class SyncController {
   ready = $state(false);
   /** Mirrors the account's state reactively (the account object is plain). */
   accountState = $state<"active" | "signed-out">("active");
+  /** The engine's last verified keys (members, roles, safety codes). */
+  vaultKeys = $state.raw<VaultKeys | null>(null);
+  /** Keyring disagreements and changed keys, newest first. */
+  sharingWarnings = $state.raw<SharingWarning[]>([]);
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
   private readonly stateStore: IdbSyncState;
+  /** This account's keyring, loaded once signed in (null until then, or
+   * while the server cannot be reached). */
+  private keyring: Keyring | null = null;
+  /** Emails the server reported, by user id. */
+  private emails = new Map<string, string>();
+  private accessListeners = new Set<(a: Access) => void>();
+  private lastAccess: Access = "edit";
+  /** Invites whose revocation failed here: tried again after a sync. */
+  private unfinishedRevocations = new Set<string>();
+  private retrying = false;
+  /** Sharing warnings already shown, so a cause found again is not repeated. */
+  private shownWarnings = new Set<string>();
+  /** Why the last sharing call failed. */
+  private lastFailure: unknown = null;
+  private readonly initDone: Promise<void>;
+  private finishInit!: () => void;
 
   constructor(private readonly app: TesseraApp) {
     this.stateStore = new IdbSyncState(app.vaultPath);
+    this.initDone = new Promise((resolve) => (this.finishInit = resolve));
+  }
+
+  /** Whether the editor may change notes of this vault. A removed member's
+   * files are their own again. */
+  get access(): Access {
+    if (!this.connection || this.status.state === "removed") return "edit";
+    const role = this.status.role ?? this.connection.role ?? null;
+    if (role === "reader") return "read";
+    if (role === "pending" || (role !== "owner" && this.vaultKeys?.pendingKeys)) return "pending";
+    return "edit";
+  }
+
+  /** Called whenever `access` changes. Returns an unsubscribe function. */
+  onAccess(cb: (a: Access) => void): () => void {
+    this.accessListeners.add(cb);
+    return () => this.accessListeners.delete(cb);
+  }
+
+  private noteAccess() {
+    const a = this.access;
+    if (a === this.lastAccess) return;
+    this.lastAccess = a;
+    for (const cb of this.accessListeners) cb(a);
   }
 
   /** What the status icon shows. */
   get uiState(): SyncUiState {
     if (this.account && this.accountState === "signed-out") return "signed-out";
+    // Only once a saved session had its chance to be restored.
+    if (!this.account && this.connection && this.ready) return "log-in";
     if (!this.engine) return "off";
     return this.status.state;
+  }
+
+  /** Open Sync settings at the login form. */
+  openLogIn(): void {
+    this.panelOpen = false;
+    this.app.settingsTab = "sync";
+    this.app.settingsOpen = true;
   }
 
   private get secrets() {
@@ -103,6 +239,7 @@ export class SyncController {
   async init(): Promise<void> {
     try {
       this.connection = await loadConnection(this.app.vaultPath);
+      this.noteAccess();
       const saved = this.secrets ? await SyncAccount.savedServer(this.secrets) : null;
       this.serverUrl = this.connection?.serverUrl ?? saved ?? "";
       if (saved && this.secrets) {
@@ -111,11 +248,93 @@ export class SyncController {
       if (this.account && this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
       }
+      this.pinOwnVaults();
     } catch (e) {
       this.error = describeError(e);
     } finally {
       this.ready = true;
+      this.finishInit();
     }
+  }
+
+  // ----- keyring -----
+
+  /** Load this account's keyring afresh, taking in what its other devices
+   * wrote. Its saves report disagreements in the panel. */
+  private async loadKeyring(): Promise<Keyring> {
+    const account = this.account;
+    if (!account) throw new Error("Log in to sync first.");
+    const ring = await loadKeyring(account, (r) => this.keyringConflicts(r));
+    if (this.account === account) this.keyring = ring;
+    return ring;
+  }
+
+  private who(userId: string): string {
+    return this.emails.get(userId) ?? `the user ${userId}`;
+  }
+
+  /** Show a sharing warning as a notice and in the panel, once per
+   * distinct cause however often it is found again. */
+  private warn(w: Omit<SharingWarning, "time">) {
+    const key = JSON.stringify([w.message, w.oldCode ?? null, w.newCode ?? null]);
+    if (this.shownWarnings.has(key)) return;
+    this.shownWarnings.add(key);
+    this.sharingWarnings = [{ ...w, time: Date.now() }, ...this.sharingWarnings].slice(0, 50);
+    this.app.notice(w.message, 10_000);
+  }
+
+  /** Tell the user about disagreements a keyring save found. */
+  keyringConflicts(r: KeyringSaveResult): void {
+    for (const userId of r.conflicts) {
+      this.warn({
+        message: `Another of your devices pinned different keys for ${this.who(userId)}. The keys pinned first were kept. Compare safety codes with them before sharing further.`,
+      });
+    }
+    for (const vaultId of r.vaultConflicts) {
+      const name = this.connection?.vaultId === vaultId ? `"${this.connection.vaultName}"` : `the vault ${vaultId}`;
+      this.warn({
+        message: `Another of your devices recorded a different owner for ${name}. This device's record was kept. Check with the owner before syncing it elsewhere.`,
+      });
+    }
+  }
+
+  /** A member's keys differ from the pinned ones (found by a sharing call
+   * here): name them and show both codes. */
+  private keyChanged(e: KeyChangedError, keys: VaultKeys | null, keyring: Keyring | null) {
+    const pinned = keyring?.pins.get(e.userId);
+    const now = e.keys ?? keys?.members.get(e.userId);
+    this.keyChangedWarning(
+      e.userId,
+      pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null,
+      now ? safetyCode(now.boxPublic, now.signPublic) : null,
+    );
+  }
+
+  private keyChangedWarning(userId: string, oldCode: string | null, newCode: string | null, email?: string) {
+    const known = email ?? this.emails.get(userId);
+    const who = known ? `${known} (email as reported by the server)` : `the user ${userId}`;
+    this.warn({
+      message: `The keys of ${who} differ from the ones pinned for them, so nothing was changed for them. Compare safety codes with them.`,
+      oldCode,
+      newCode,
+    });
+  }
+
+  /** What the engine found while syncing: changed keys and keyring
+   * disagreements, shown like the ones found here. */
+  private async engineAlert(a: SharingAlert): Promise<void> {
+    if (a.kind === "keyring-conflict") {
+      this.keyringConflicts(a);
+      return;
+    }
+    if (a.email === undefined && !this.emails.has(a.userId) && this.account) {
+      try {
+        for (const m of await this.account.api.members(a.vaultId)) if (typeof m.email === "string") this.emails.set(m.userId, m.email);
+      } catch {
+        // Named by user id instead.
+      }
+    }
+    this.keyChangedWarning(a.userId, a.pinnedCode, a.newCode, a.email);
   }
 
   private async run<T>(fn: () => Promise<T>): Promise<T | undefined> {
@@ -143,6 +362,7 @@ export class SyncController {
       const { account, recoveryWords } = await SyncAccount.signUp(this.api(server), email, password, setupCode || undefined, this.device);
       this.account = account;
       this.accountState = "active";
+      this.keyring = null;
       this.recoveryWords = recoveryWords;
       await this.persistAccount();
     });
@@ -157,11 +377,25 @@ export class SyncController {
       await this.stopEngine();
       this.account = await SyncAccount.logIn(this.api(server), email, password, this.device);
       this.accountState = "active";
+      this.keyring = null;
       await this.persistAccount();
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
       }
+      this.pinOwnVaults();
     });
+  }
+
+  /** In the background, once signed in: pin this account's own vaults that
+   * verify without a pin (made before keyrings recorded them), so that no
+   * invite can later name another owner for them. A failure waits for the
+   * next sign-in or listing. */
+  private pinOwnVaults(): void {
+    const account = this.account;
+    if (!account) return;
+    void this.loadKeyring()
+      .then((keyring) => verifyListedVaults(account.api, account, keyring))
+      .catch(() => {});
   }
 
   private async persistAccount() {
@@ -176,6 +410,7 @@ export class SyncController {
         else await this.account.api.logout().catch(() => {});
       }
       this.account = null;
+      this.keyring = null;
       this.recoveryWords = null;
     });
   }
@@ -185,14 +420,15 @@ export class SyncController {
     if (!account) return [];
     return (
       (await this.run(async () => {
-        const list = await account.api.vaults();
+        const keyring = await this.loadKeyring();
         const out: RemoteVault[] = [];
-        for (const v of list) {
-          let name: string;
+        // Own vaults that verify without a pin are pinned on the way.
+        for (const { summary: v, keys } of await verifyListedVaults(account.api, account, keyring)) {
+          let name = "(vault that could not be verified)";
           try {
-            name = decryptVaultName(await loadVaultKeys(account.api, account, v.id), v.encName);
+            if (keys) name = decryptVaultName(keys, v.encName);
           } catch {
-            name = "(vault that could not be verified)";
+            // Shown as not verified.
           }
           out.push({ id: v.id, name, role: v.role });
         }
@@ -204,17 +440,22 @@ export class SyncController {
   async connectNew(name: string): Promise<void> {
     const account = this.account;
     if (!account) return;
+    const vaultName = name.trim() || this.app.name;
     await this.run(async () => {
-      const { engine, vaultId } = await connectNewVault({
+      const keyring = await this.loadKeyring();
+      await connectNewVault({
         vault: this.app.vault,
         api: account.api,
         account,
+        keyring,
+        keyringSeen: keyringSeen(account),
         state: this.stateStore,
         deviceName: this.device.name,
         options: DEFAULT_SYNC_OPTIONS,
-        name: name.trim() || this.app.name,
+        name: vaultName,
+        beforeStart: (engine, vaultId) =>
+          this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName, options: DEFAULT_SYNC_OPTIONS }),
       });
-      await this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName: name.trim() || this.app.name, options: DEFAULT_SYNC_OPTIONS });
     });
   }
 
@@ -222,16 +463,20 @@ export class SyncController {
     const account = this.account;
     if (!account) return;
     await this.run(async () => {
-      const engine = await connectExistingVault({
+      const keyring = await this.loadKeyring();
+      await connectExistingVault({
         vault: this.app.vault,
         api: account.api,
         account,
+        keyring,
+        keyringSeen: keyringSeen(account),
         state: this.stateStore,
         deviceName: this.device.name,
         options: DEFAULT_SYNC_OPTIONS,
         vaultId: vault.id,
+        beforeStart: (engine) =>
+          this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId: vault.id, vaultName: vault.name, options: DEFAULT_SYNC_OPTIONS }),
       });
-      await this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId: vault.id, vaultName: vault.name, options: DEFAULT_SYNC_OPTIONS });
     });
   }
 
@@ -242,17 +487,23 @@ export class SyncController {
       if (this.connection) await this.stateStore.forget(this.connection.vaultId);
       await saveConnection(this.app.vaultPath, null);
       this.connection = null;
+      this.noteAccess();
     });
   }
 
+  /** Keep the connection and follow the engine, before its first sync
+   * starts: an app closed during that sync still has the folder connected,
+   * and the sync shows its progress. */
   private async adopt(engine: SyncEngine, c: Connection) {
     await saveConnection(this.app.vaultPath, c);
     this.connection = c;
+    this.noteAccess();
     this.watch(engine);
   }
 
-  /** Start syncing this folder. Keys load inside the engine, so it starts
-   * (showing "offline") even when the server cannot be reached. */
+  /** Start syncing this folder. Keys and the keyring load inside the
+   * engine on every cycle, so it starts (showing "offline") even when the
+   * server cannot be reached. */
   private async startEngine(vaultId: string) {
     await this.stopEngine();
     const account = this.account!;
@@ -262,6 +513,9 @@ export class SyncController {
       api: account.api,
       account,
       vaultId,
+      ...(this.keyring ? { keyring: this.keyring } : {}),
+      useKeyring: true,
+      keyringSeen: keyringSeen(account),
       state: this.stateStore,
       deviceName: this.device.name,
       options: c.options ?? DEFAULT_SYNC_OPTIONS,
@@ -280,8 +534,31 @@ export class SyncController {
       this.activity = [...engine.activity];
       this.conflicts = [...engine.conflicts];
       this.rejected = [...engine.rejected];
+      this.vaultKeys = engine.keys;
+      const role = engine.status.role;
+      const c = this.connection;
+      if (role && c && c.vaultId === engine.vaultId && c.role !== role) {
+        this.connection = { ...c, role };
+        void saveConnection(this.app.vaultPath, this.connection).catch(() => {});
+      }
+      this.noteAccess();
+      if (engine.status.state === "idle" && this.unfinishedRevocations.size > 0) void this.retryRevocations();
     };
-    this.offEngine.push(engine.on("status", refresh), engine.on("activity", refresh), engine.on("error", refresh));
+    this.offEngine.push(
+      engine.on("status", refresh),
+      engine.on("activity", refresh),
+      engine.on("error", refresh),
+      engine.on("options", (o) => {
+        if (this.engine === engine) this.followOptions(engine, o as SyncOptions);
+      }),
+      engine.on("sharing", (a) => {
+        if (this.engine === engine) void this.engineAlert(a as SharingAlert);
+      }),
+      // The running app takes in settings sync wrote.
+      followConfigWrites(engine, this.app.config),
+    );
+    // Found before this controller listened (the first sync of a connect).
+    for (const a of engine.alerts) void this.engineAlert(a);
     refresh();
   }
 
@@ -289,6 +566,8 @@ export class SyncController {
     for (const off of this.offEngine.splice(0)) off();
     const e = this.engine;
     this.engine = null;
+    this.vaultKeys = null;
+    this.noteAccess();
     await e?.stop();
   }
 
@@ -312,6 +591,352 @@ export class SyncController {
     const account = this.account;
     if (!account) return;
     await this.run(() => account.api.deleteDevice(id));
+  }
+
+  // ----- sharing -----
+
+  /** Join the vault of an invite this account just accepted, in this
+   * folder: `account` becomes this folder's account if it has none (or
+   * another), and `keyring` (holding the new owner pin) its keyring. */
+  async joinAccepted(account: SyncAccount, keyring: Keyring, vault: { id: string; name: string }): Promise<boolean> {
+    await this.initDone;
+    const same = this.account && this.account.userId === account.userId && this.account.api.baseUrl === account.api.baseUrl;
+    if (!same) {
+      await this.stopEngine();
+      this.account = account;
+      this.accountState = "active";
+      this.serverUrl = account.api.baseUrl;
+    }
+    this.keyring = keyring;
+    if (this.connection) {
+      if (this.connection.vaultId === vault.id && this.connection.serverUrl === account.api.baseUrl) {
+        if (!this.engine) await this.run(() => this.startEngine(vault.id));
+        return true;
+      }
+      this.error = "This folder already syncs with another vault. Choose another folder.";
+      return false;
+    }
+    await this.connectExisting({ id: vault.id, name: vault.name, role: "pending" });
+    const connected = this.connection as Connection | null;
+    return connected?.vaultId === vault.id;
+  }
+
+  /** Run a sharing call with the engine's verified keys and a freshly
+   * loaded keyring. A head that moved meanwhile syncs and tries once more.
+   * Afterwards the engine syncs, so its keys show the change. */
+  private async sharing<T>(fn: (c: { account: SyncAccount; keyring: Keyring; keys: VaultKeys }) => Promise<T>): Promise<T | undefined> {
+    const engine = this.engine;
+    const account = this.account;
+    if (!engine || !account) {
+      this.error = "This folder does not sync with a vault.";
+      return undefined;
+    }
+    this.lastFailure = null;
+    const result = await this.run(async () => {
+      let keyring: Keyring | null = null;
+      const attempt = (ring: Keyring) => {
+        const keys = engine.keys;
+        if (!keys) throw new Error("This vault's keys have not loaded yet. Sync first.");
+        return fn({ account, keyring: ring, keys });
+      };
+      try {
+        keyring = await this.loadKeyring();
+        try {
+          return await attempt(keyring);
+        } catch (e) {
+          if (!(e instanceof SyncApiError && e.code === "stale")) throw e;
+          await engine.syncNow();
+          return await attempt(keyring);
+        }
+      } catch (e) {
+        this.lastFailure = e;
+        if (e instanceof KeyChangedError) this.keyChanged(e, engine.keys, keyring);
+        throw e;
+      }
+    });
+    if (this.engine === engine) await engine.syncNow();
+    return result;
+  }
+
+  /** The vault's members from the verified chain, with the emails the
+   * server reports, those waiting to be added, and (for the owner) the open
+   * invites from the keyring. Null while the keys have not loaded. */
+  async members(): Promise<MembersView | null> {
+    const engine = this.engine;
+    const account = this.account;
+    const keys = engine?.keys;
+    if (!engine || !account || !keys) return null;
+    let listed: MemberInfo[] = [];
+    try {
+      listed = await account.api.members(keys.vaultId);
+    } catch {
+      // Emails are only a help: the list stands without them.
+    }
+    for (const m of listed) if (typeof m.email === "string") this.emails.set(m.userId, m.email);
+    const members: MemberRow[] = [...keys.members].map(([userId, m]) => ({
+      userId,
+      email: this.emails.get(userId) ?? null,
+      role: m.role,
+      safetyCode: safetyCode(m.boxPublic, m.signPublic),
+      self: userId === account.userId,
+    }));
+    for (const m of listed) {
+      if (m.status !== "pending" || keys.members.has(m.userId)) continue;
+      members.push({ userId: m.userId, email: m.email ?? null, role: "pending", safetyCode: null, self: m.userId === account.userId });
+    }
+    const rank = { owner: 0, editor: 1, reader: 2, pending: 3 };
+    members.sort((a, b) => rank[a.role] - rank[b.role] || (a.email ?? "").localeCompare(b.email ?? ""));
+
+    const isOwner = keys.role === "owner" && keys.ownerId === account.userId;
+    const invites: InviteRow[] = [];
+    if (isOwner) {
+      const keyring = await this.loadKeyring().catch(() => this.keyring);
+      const accepted = new Set<string>();
+      try {
+        for (const i of await account.api.listInvites(keys.vaultId)) if (i.status === "accepted") accepted.add(i.id);
+      } catch {
+        // Shown as open until the server answers.
+      }
+      for (const [id, i] of keyring?.invites ?? []) {
+        if (i.vaultId !== keys.vaultId) continue;
+        if (i.revoking) this.unfinishedRevocations.add(id);
+        const revoking = !!i.revoking || this.unfinishedRevocations.has(id);
+        invites.push({ id, role: i.role, expiresAt: i.expiresAt, accepted: accepted.has(id) || !!i.accepted, revoking });
+      }
+      invites.sort((a, b) => a.expiresAt - b.expiresAt);
+    }
+    return { isOwner, members, invites };
+  }
+
+  /** Make an invite link for the role. Shown once, never stored here. */
+  async createInviteLink(role: InviteRole): Promise<string | null> {
+    const name = this.connection?.vaultName ?? this.app.name;
+    const link = await this.sharing(({ account, keyring, keys }) => createInvite(account.api, account, keyring, keys, name, role));
+    return link ?? null;
+  }
+
+  async setRole(userId: string, role: "editor" | "reader"): Promise<void> {
+    await this.sharing(({ account, keys }) => changeRole(account.api, account, keys, userId, role));
+  }
+
+  async removeMember(userId: string): Promise<void> {
+    await this.sharing(({ account, keyring, keys }) => removeMember(account.api, account, keyring, keys, userId));
+  }
+
+  async makeOwner(userId: string): Promise<void> {
+    await this.sharing(({ account, keyring, keys }) => transferOwnership(account.api, account, keyring, keys, userId));
+  }
+
+  /** Revoke an invite. If it does not finish, the keyring keeps it marked
+   * and it is tried again after the next sync. */
+  async revokeInvite(inviteId: string): Promise<boolean> {
+    this.unfinishedRevocations.add(inviteId);
+    const done = await this.sharing(async ({ account, keyring, keys }) => {
+      try {
+        await revokeInvite(account.api, account, keyring, keys, inviteId);
+      } catch (e) {
+        // Retrying cannot help until the keys are sorted out with that
+        // person. Dropped before the sync that follows, so that sync neither
+        // retries it nor shows it as being revoked.
+        if (e instanceof KeyChangedError || e instanceof InviteAlreadyJoinedError) this.unfinishedRevocations.delete(inviteId);
+        throw e;
+      }
+      return true;
+    });
+    if (this.lastFailure instanceof InviteAlreadyJoinedError) {
+      // Revoked, but too late for whoever joined with it.
+      this.unfinishedRevocations.delete(inviteId);
+      this.error = this.alreadyJoined(this.lastFailure);
+    } else if (done || this.lastFailure instanceof KeyChangedError) {
+      this.unfinishedRevocations.delete(inviteId);
+    } else if (this.error) {
+      this.error = `${this.error} The revocation will be retried.`;
+    }
+    return !!done;
+  }
+
+  private alreadyJoined(e: InviteAlreadyJoinedError): string {
+    const names = e.userIds.map((id) => this.who(id)).join(", ");
+    return `The invite is revoked, but ${names} already joined with it and kept access. Remove them from the members to take it away.`;
+  }
+
+  private async retryRevocations(): Promise<void> {
+    const engine = this.engine;
+    const account = this.account;
+    const keys = engine?.keys;
+    if (this.retrying || !engine || !account || !keys || keys.role !== "owner") return;
+    this.retrying = true;
+    try {
+      const keyring = await this.loadKeyring();
+      for (const id of [...this.unfinishedRevocations]) {
+        const stored = keyring.invites.get(id);
+        if (!stored || stored.vaultId !== keys.vaultId) {
+          this.unfinishedRevocations.delete(id);
+          continue;
+        }
+        try {
+          await revokeInvite(account.api, account, keyring, engine.keys ?? keys, id);
+          this.unfinishedRevocations.delete(id);
+        } catch (e) {
+          if (e instanceof KeyChangedError) {
+            this.keyChanged(e, engine.keys, keyring);
+            this.unfinishedRevocations.delete(id);
+          }
+          if (e instanceof InviteAlreadyJoinedError) {
+            this.unfinishedRevocations.delete(id);
+            this.warn({ message: this.alreadyJoined(e) });
+            continue;
+          }
+          break;
+        }
+      }
+    } catch {
+      // Offline or refused: the next sync tries again.
+    } finally {
+      this.retrying = false;
+    }
+  }
+
+  // ----- history and deleted files -----
+
+  /** The engine's verified keys: history is checked against these only,
+   * never against keys loaded some other way. */
+  get loadedKeys(): VaultKeys | null {
+    return this.engine?.keys ?? null;
+  }
+
+  private historySource() {
+    const account = this.account;
+    const keys = this.loadedKeys;
+    if (!account || !keys) throw new Error(KEYS_NOT_LOADED);
+    return { account, keys };
+  }
+
+  private versionRow(keys: VaultKeys, v: VersionEntry): VersionRow {
+    const author = v.verified ? keys.membersAt.get(v.change.membershipVersion)?.get(v.author.userId) : undefined;
+    return { ...v, safetyCode: author ? safetyCode(author.boxPublic, author.signPublic) : null };
+  }
+
+  /** The server's versions of the file at `path`, newest first; null for a
+   * file never synced. */
+  async history(path: string): Promise<VersionRow[] | null> {
+    const { account, keys } = this.historySource();
+    const fileId = this.engine!.fileIdOf(path);
+    if (!fileId) return null;
+    const versions = await fileVersions(account.api, account, keys, fileId);
+    return versions.reverse().map((v) => this.versionRow(keys, v));
+  }
+
+  /** Deleted files, the most recently deleted first. */
+  async deleted(): Promise<DeletedRow[]> {
+    const { account, keys } = this.historySource();
+    const list = await deletedFiles(account.api, account, keys);
+    return list
+      .sort((a, b) => b.deletedAt - a.deletedAt)
+      .map((d) => ({ ...d, deletion: this.versionRow(keys, d.deletion) }));
+  }
+
+  versionContent(entry: VersionEntry): Promise<Uint8Array> {
+    const { account, keys } = this.historySource();
+    return readVersion(account.api, keys, entry);
+  }
+
+  private checkMayRestore() {
+    const access = this.access;
+    if (access !== "edit") throw new Error(ACCESS_NOTICE[access]);
+  }
+
+  /** Where a restore over `file` will keep what it holds now. */
+  async keptWhere(file: TFile): Promise<string> {
+    const current = this.app.vault.getFileByPath(file.path);
+    if (!current) return "";
+    const text = textOf(new Uint8Array(await this.app.vault.readBinary(current)));
+    return text !== null && this.app.recovery
+      ? "The current content is first saved as a file recovery snapshot on this device, or, if that fails, as a copy in the vault's .trash folder."
+      : "The current content is first copied to the vault's .trash folder on this device.";
+  }
+
+  /** Put a version's bytes into `file` as an ordinary edit, which the engine
+   * then uploads under the current key. What `file` held is kept first. */
+  async restoreVersion(file: TFile, bytes: Uint8Array): Promise<Kept | null> {
+    this.checkMayRestore();
+    const { vault, workspace, recovery } = this.app;
+    // Unsaved typing is written first, so it cannot overwrite the restore.
+    await workspace.flushAll();
+    if (vault.getFileByPath(file.path) !== file) {
+      // Deleted while the history was open.
+      const text = textOf(bytes);
+      if (text !== null) await vault.create(file.path, text);
+      else await vault.createBinary(file.path, bufferOf(bytes));
+      return null;
+    }
+    const kept = await overwriteKeeping(vault, recovery, file, bytes);
+    await workspace.reload(file);
+    return kept;
+  }
+
+  /** Create a deleted file again, at its path or at `name 1.ext` when that
+   * is taken. Returns where it went. */
+  async restoreDeleted(entry: DeletedEntry): Promise<string> {
+    this.checkMayRestore();
+    const { vault } = this.app;
+    // Only where sync itself would write: a member who can write must not be
+    // able to have a restore put a file in, say, the plugins folder.
+    if (categoryOf(entry.path, vault.configDir) === null) throw new Error("This file is in a place that does not sync");
+    const bytes = await this.versionContent(entry.lastVersion);
+    const loaded = new Set(vault.getAllLoadedFiles().map((f) => f.path.toLowerCase()));
+    let path = entry.path;
+    // Settings files are not vault files, so the disk is asked as well.
+    for (const taken = new Set<string>(); loaded.has(path.toLowerCase()) || (await vault.adapter.exists(path)); ) {
+      taken.add(path);
+      path = numberedPath(entry.path, (p) => loaded.has(p.toLowerCase()) || taken.has(p));
+    }
+    const text = textOf(bytes);
+    if (path.startsWith(vault.configDir + "/")) {
+      const dir = path.slice(0, path.lastIndexOf("/"));
+      if (!(await vault.adapter.exists(dir))) await vault.adapter.mkdir(dir);
+      if (text !== null) await vault.adapter.write(path, text);
+      else await vault.adapter.writeBinary(path, bufferOf(bytes));
+      void this.syncNow();
+    } else if (text !== null) await vault.create(path, text);
+    else await vault.createBinary(path, bufferOf(bytes));
+    return path;
+  }
+
+  // ----- per-device choices -----
+
+  get syncOptions(): SyncOptions {
+    return this.connection?.options ?? DEFAULT_SYNC_OPTIONS;
+  }
+
+  /** Change what this device syncs. Kept with the connection on this
+   * device only. */
+  async setSyncOptions(options: SyncOptions): Promise<void> {
+    if (!this.connection) return;
+    this.connection = { ...this.connection, options };
+    this.error = null;
+    const applied = this.engine?.setOptions(options);
+    try {
+      await this.saveOptions();
+      await applied;
+    } catch (e) {
+      this.error = `Could not save what this device syncs: ${describeError(e)}`;
+    }
+  }
+
+  private saveOptions(): Promise<void> {
+    return saveConnection(this.app.vaultPath, this.connection);
+  }
+
+  /** An excluded folder was renamed here: the choices follow it. */
+  private followOptions(engine: SyncEngine, options: SyncOptions) {
+    const c = this.connection;
+    if (!c || c.vaultId !== engine.vaultId) return;
+    this.connection = { ...c, options };
+    void this.saveOptions().catch((e) => {
+      this.error = `Could not save what this device syncs: ${describeError(e)}`;
+      this.app.notice(this.error, 10_000);
+    });
   }
 
   dispose(): void {

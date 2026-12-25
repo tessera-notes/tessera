@@ -94,7 +94,12 @@ export function conflictCopyPath(path: string, device: string, when: Date, taken
   const stem = dot > 0 ? name.slice(0, dot) : name;
   const ext = dot > 0 ? name.slice(dot) : "";
   const stamp = `${when.getFullYear()}${pad(when.getMonth() + 1)}${pad(when.getDate())}${pad(when.getHours())}${pad(when.getMinutes())}`;
-  const safeDevice = device.replace(/[\\/:*?"<>|#^[\]]/g, "-").trim() || "device";
+  // The name may come from the server (an email, a device name): no
+  // control or bidi characters, which could disguise the file name, and at
+  // most 40 characters.
+  const cleaned = device.replace(/[\p{Cc}\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, "");
+  const short = [...cleaned.replace(/[\\/:*?"<>|#^[\]]/g, "-").trim()].slice(0, 40).join("").trim();
+  const safeDevice = short || "device";
   const base = `${dir}${stem} (conflicted copy ${safeDevice} ${stamp})`;
   let candidate = base + ext;
   for (let i = 2; taken(candidate); i++) candidate = `${base} ${i}${ext}`;
@@ -112,4 +117,16 @@ export function numberedPath(path: string, taken: (p: string) => boolean): strin
   let i = 1;
   while (taken(`${dir}${stem} ${i}${ext}`)) i++;
   return `${dir}${stem} ${i}${ext}`;
+}
+
+/** The `n`th name for a local copy of a file: `Name (local copy).ext`, then
+ * `Name (local copy 2).ext`... beside the original. */
+export function localCopyPath(path: string, n = 1): string {
+  const slash = path.lastIndexOf("/");
+  const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
+  const name = path.slice(slash + 1);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  return `${dir}${stem} (local copy${n > 1 ? ` ${n}` : ""})${ext}`;
 }

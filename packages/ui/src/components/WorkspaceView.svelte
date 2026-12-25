@@ -5,7 +5,9 @@
   import BookmarksPane from "./BookmarksPane.svelte";
   import CommandPalette from "./CommandPalette.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
+  import DeletedFilesModal from "./DeletedFilesModal.svelte";
   import FileRecoveryModal from "./FileRecoveryModal.svelte";
+  import VersionHistoryModal from "./VersionHistoryModal.svelte";
   import GenericSuggest from "./GenericSuggest.svelte";
   import QuickSwitcher from "./QuickSwitcher.svelte";
   import RightSidebar from "./RightSidebar.svelte";
@@ -187,8 +189,11 @@
 {#if app.prompt === "palette"}<CommandPalette {app} />{:else if app.prompt === "switcher"}<QuickSwitcher {app} />{/if}
 {#if app.suggest}<GenericSuggest {app} req={app.suggest} />{/if}
 {#if app.recoveryOpen !== false}<FileRecoveryModal {app} initialPath={app.recoveryOpen} onClose={() => (app.recoveryOpen = false)} />{/if}
+{#if app.historyFile}<VersionHistoryModal {app} file={app.historyFile} onClose={() => (app.historyFile = null)} />{/if}
+{#if app.deletedOpen}<DeletedFilesModal {app} onClose={() => (app.deletedOpen = false)} />{/if}
 <Menu {app} />
-<ConfirmModal {app} />
 <SettingsModal {app} />
+<!-- After the settings, so that a confirmation asked from there shows on top. -->
+<ConfirmModal {app} />
 <SyncPanel {app} />
 <Notices {app} />

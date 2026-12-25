@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { SyncApi, SyncApiError } from "../src/api";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { SyncAccount } from "../src/account";
+import { SyncApi, SyncApiError, type SocketState } from "../src/api";
 import { deriveAccountKeys, fromB64u, newAccount } from "../src/crypto";
 import { startServer, type TestServer } from "./helpers/server";
 
@@ -8,6 +9,9 @@ beforeAll(async () => {
   server = await startServer();
 });
 afterAll(() => server.stop());
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("SyncApi", () => {
   it("signs up, logs in, lists devices", async () => {
@@ -48,4 +52,209 @@ describe("SyncApi", () => {
     expect(err).toBeInstanceOf(SyncApiError);
     expect((err as SyncApiError).code).toBe("network");
   });
+
+  it("passes a notice's event on with its vault and seq", async () => {
+    const api = new SyncApi(server.url);
+    const sockets: FakeSocket[] = [];
+    vi.stubGlobal("WebSocket", class extends FakeSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    });
+    const seen: unknown[][] = [];
+    const stop = api.subscribe(["v1"], (...a) => seen.push(a));
+    sockets[0]!.open();
+    sockets[0]!.message({ vaultId: "v1", seq: 4 });
+    sockets[0]!.message({ vaultId: "v1", seq: 4, event: "invite-accepted" });
+    stop();
+    expect(seen).toEqual([["v1", 4], ["v1", 4, "invite-accepted"]]);
+  });
+
+  it("after three failed socket upgrades in a row, a revoked session stops reconnecting and reports revoked", async () => {
+    const e = "socket@example.com";
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "a long password", undefined, { name: "x", platform: "test" });
+    const other = await SyncAccount.logIn(new SyncApi(server.url), e, "a long password", { name: "y", platform: "test" });
+    await other.api.deleteDevice(account.deviceId);
+    let upgrades = 0;
+    const Real = globalThis.WebSocket;
+    vi.stubGlobal("WebSocket", class extends Real {
+      constructor(url: string | URL) {
+        super(url);
+        upgrades++;
+      }
+    });
+    const states: SocketState[] = [];
+    const stop = account.api.subscribe(["v1"], () => {}, (s) => states.push(s), { checkSession: () => account.checkSession() });
+    const end = Date.now() + 10_000;
+    while (!states.includes("revoked") && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+    expect(states.at(-1)).toBe("revoked");
+    expect(states.filter((s) => s === "closed")).toHaveLength(3);
+    expect(account.state).toBe("signed-out");
+    await new Promise((r) => setTimeout(r, 2500));
+    expect(upgrades).toBe(3);
+    stop();
+  });
 });
+
+describe("SyncApi request timeouts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A server that never answers, until the request is aborted. */
+  const silent: typeof fetch = (_input, init) =>
+    new Promise((_ok, fail) => init?.signal?.addEventListener("abort", () => fail(new DOMException("aborted", "AbortError"))));
+
+  it("gives up on a JSON call after 30 seconds, as a network error", async () => {
+    vi.useFakeTimers();
+    const api = new SyncApi("http://127.0.0.1:1", silent);
+    const err = api.me().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(29_000);
+    let settled = false;
+    void err.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const e = await err;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+
+  /** A server that answers a blob upload with its size after `ms`, unless
+   * the request is aborted first. */
+  const answersAfter =
+    (ms: number): typeof fetch =>
+    (_input, init) =>
+      new Promise((ok, fail) => {
+        const t = setTimeout(() => ok(new Response(JSON.stringify({ size: 1 }), { status: 201 })), ms);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          fail(new DOMException("aborted", "AbortError"));
+        });
+      });
+
+  /** A blob download whose body sends `chunks` chunks, one every `everyMs`,
+   * then stays silent (or ends when `end`). */
+  const trickle =
+    (chunks: number, everyMs: number, end: boolean): typeof fetch =>
+    async (_input, init) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            let sent = 0;
+            const t = setInterval(() => {
+              if (sent === chunks) {
+                clearInterval(t);
+                if (end) c.close();
+                return;
+              }
+              sent++;
+              c.enqueue(new Uint8Array([sent]));
+            }, everyMs);
+            init?.signal?.addEventListener("abort", () => {
+              clearInterval(t);
+              c.error(new DOMException("aborted", "AbortError"));
+            });
+          },
+        }),
+        { status: 200 },
+      );
+
+  it("gives a small blob upload 10 minutes", async () => {
+    vi.useFakeTimers();
+    const api = new SyncApi("http://127.0.0.1:1", silent);
+    let settled = false;
+    const up = api.putBlob("v", "b", new Uint8Array(4)).catch((e: unknown) => e).finally(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const e = await up;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+
+  it("gives a large blob upload time for 64 KiB per second, and no more", async () => {
+    vi.useFakeTimers();
+    // 64 MiB: 1024 seconds at 64 KiB per second, past the 10 minutes.
+    const big = new Uint8Array(64 * 1024 * 1024);
+    const slow = new SyncApi("http://127.0.0.1:1", answersAfter(15 * 60_000));
+    const ok = slow.putBlob("v", "b", big).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(await ok).toBe(1);
+
+    const tooSlow = new SyncApi("http://127.0.0.1:1", answersAfter(18 * 60_000));
+    const late = tooSlow.putBlob("v", "b", big).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1024_000);
+    const e = await late;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+
+  it("lets a blob download that keeps receiving data run past 10 minutes", async () => {
+    vi.useFakeTimers();
+    // A chunk a minute for 15 minutes.
+    const api = new SyncApi("http://127.0.0.1:1", trickle(15, 60_000, true));
+    const down = api.getBlob("v", "b").catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    const got = await down;
+    expect(got).toBeInstanceOf(Uint8Array);
+    expect([...(got as Uint8Array)]).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+  });
+
+  it("gives up on a blob download after 2 minutes without data", async () => {
+    vi.useFakeTimers();
+    const api = new SyncApi("http://127.0.0.1:1", trickle(3, 1000, false));
+    let settled = false;
+    const down = api.getBlob("v", "b").catch((e: unknown) => e).finally(() => (settled = true));
+    // The last chunk arrives at 3 s; silence from then on.
+    await vi.advanceTimersByTimeAsync(3000 + 119_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    const e = await down;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+
+    // No answer at all counts the same.
+    const silentApi = new SyncApi("http://127.0.0.1:1", silent);
+    const none = silentApi.getBlob("v", "b").catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(((await none) as SyncApiError).code).toBe("network");
+  });
+
+  it("counts a body that stops arriving against the same limit", async () => {
+    vi.useFakeTimers();
+    const stalled: typeof fetch = async (_input, init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            init?.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const api = new SyncApi("http://127.0.0.1:1", stalled);
+    const err = api.me().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const e = await err;
+    expect(e).toBeInstanceOf(SyncApiError);
+    expect((e as SyncApiError).code).toBe("network");
+  });
+});
+
+/** A WebSocket stand-in that the test drives. */
+class FakeSocket {
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {}
+  send() {}
+  close() {}
+  open() {
+    this.onopen?.();
+  }
+  message(m: unknown) {
+    this.onmessage?.({ data: JSON.stringify(m) });
+  }
+}

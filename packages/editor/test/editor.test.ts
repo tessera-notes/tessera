@@ -273,3 +273,43 @@ describe("list commands", () => {
     expect(ed.getValue()).toBe("one\ntwo");
   });
 });
+
+describe("read-only", () => {
+  test("blocks typing and commands, but not changes from disk", () => {
+    const { ed, changes } = make("hello");
+    ed.setReadOnly(true);
+    expect(ed.isReadOnly).toBe(true);
+    expect(ed.view.state.readOnly).toBe(true);
+    expect(ed.view.contentDOM.getAttribute("contenteditable")).toBe("false");
+    // A user edit dispatched by a command or widget changes nothing.
+    ed.view.dispatch({ changes: { from: 0, insert: "typed " }, userEvent: "input.type" });
+    toggleWrap("**")(ed.view);
+    expect(ed.getValue()).toBe("hello");
+    expect(changes).toEqual([]);
+    // Remote updates still arrive.
+    ed.applyExternal("hello from disk");
+    expect(ed.getValue()).toBe("hello from disk");
+  });
+
+  test("survives opening another file and can be lifted", () => {
+    const { ed } = make("one");
+    ed.setReadOnly(true);
+    ed.setValue("two");
+    expect(ed.view.state.readOnly).toBe(true);
+    expect(ed.view.contentDOM.getAttribute("contenteditable")).toBe("false");
+    ed.setReadOnly(false);
+    expect(ed.view.contentDOM.getAttribute("contenteditable")).toBe("true");
+    ed.view.dispatch({ changes: { from: 3, insert: "!" } });
+    expect(ed.getValue()).toBe("two!");
+  });
+
+  test("can start read-only", () => {
+    const parent = document.createElement("div");
+    document.body.append(parent);
+    const ed = new MarkdownEditor({ parent, doc: "x", host: nullHost, readOnly: true });
+    editors.push(ed);
+    expect(ed.view.state.readOnly).toBe(true);
+    ed.view.dispatch({ changes: { from: 0, insert: "y" } });
+    expect(ed.getValue()).toBe("x");
+  });
+});

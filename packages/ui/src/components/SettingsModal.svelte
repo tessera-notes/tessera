@@ -37,6 +37,12 @@
   $effect(() => {
     if (app.settingsOpen && tab === "appearance") void refreshLists();
   });
+  $effect(() => {
+    if (app.settingsOpen && app.settingsTab) {
+      tab = app.settingsTab;
+      app.settingsTab = null;
+    }
+  });
 
   const plugin = (file: string) => {
     void app.settingsVersion;
