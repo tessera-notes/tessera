@@ -11,12 +11,42 @@ const idb = vi.hoisted(() => ({
   },
 }));
 vi.mock("../src/sync/idb-sync-state", async (real) => ({ ...(await real<object>()), ...idb }));
-const lib = vi.hoisted(() => ({ finishKeyChange: vi.fn() }));
+const lib = vi.hoisted(() => {
+  /** Stands in for the sync engine: the test emits its events. */
+  class FakeEngine {
+    static made: FakeEngine[] = [];
+    readonly vaultId: string;
+    status = { state: "idle", role: "owner", pending: 0, lastSync: null, errors: [] as { path: string; message: string }[] };
+    activity = [];
+    conflicts = [];
+    rejected = [];
+    alerts = [];
+    keyNotices = [];
+    keys = null;
+    private listeners = new Map<string, Set<(...a: unknown[]) => void>>();
+    constructor(opts: { vaultId: string }) {
+      this.vaultId = opts.vaultId;
+      FakeEngine.made.push(this);
+    }
+    on(event: string, cb: (...a: unknown[]) => void) {
+      if (!this.listeners.has(event)) this.listeners.set(event, new Set());
+      this.listeners.get(event)!.add(cb);
+      return () => this.listeners.get(event)!.delete(cb);
+    }
+    emit(event: string, ...args: unknown[]) {
+      for (const cb of this.listeners.get(event) ?? []) cb(...args);
+    }
+    async start() {}
+    async stop() {}
+    async syncNow() {}
+  }
+  return { finishKeyChange: vi.fn(), SyncEngine: FakeEngine };
+});
 vi.mock("@tessera-notes/sync", async (real) => ({ ...(await real<object>()), ...lib }));
 const tools = vi.hoisted(() => ({ loadKeyring: vi.fn() }));
 vi.mock("../src/sync/keyring-tools", async (real) => ({ ...(await real<object>()), ...tools }));
 
-import { DEFAULT_SYNC_OPTIONS, type KeyNotice, type SyncAccount } from "@tessera-notes/sync";
+import { ACCOUNT_SECRET, b64u, DEFAULT_SYNC_OPTIONS, ForeignKeysError, randomBytes, type KeyNotice, type SyncAccount } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
 import { SyncController } from "../src/sync/sync-controller.svelte";
 
@@ -105,5 +135,84 @@ describe("SyncController key notices", () => {
     await again.sync.lostDevice("current password", "new password long");
     expect(again.sync.keyNotices).toHaveLength(0);
     expect(again.notices.filter((t) => t.includes("changed keys"))).toHaveLength(0);
+  });
+});
+
+describe("SyncController and the account saved on this device", () => {
+  const ALARM = new ForeignKeysError().message;
+
+  /** What a window saves: an account with fresh (random) keys. */
+  const saved = (token: string) =>
+    JSON.stringify({
+      serverUrl: connection.serverUrl,
+      token,
+      userId: "me",
+      deviceId: "d1",
+      email: "me@example.com",
+      keys: { boxPublic: b64u(randomBytes(32)), boxPrivate: b64u(randomBytes(32)), signPublic: b64u(randomBytes(32)), signPrivate: b64u(randomBytes(64)) },
+      nextSignHash: "hash",
+      previousKeys: [],
+    });
+
+  /** A window of a device whose keystore is `store`, syncing the connected folder. */
+  async function window(store: Map<string, string>) {
+    const secrets = { get: async (n: string) => store.get(n) ?? null, set: async (n: string, v: string) => void store.set(n, v), delete: async (n: string) => void store.delete(n) };
+    const notices: string[] = [];
+    const a = {
+      ...app(),
+      platform: { isMobile: false, os: "linux", secrets },
+      notice: (t: string) => void notices.push(t),
+      config: { configDir: ".obsidian", changedOnDisk: async () => {} },
+    } as unknown as TesseraApp;
+    const sync = new SyncController(a);
+    await sync.init();
+    return { sync, notices };
+  }
+
+  type Fake = { status: { state: string; errors: { path: string; message: string }[] }; emit(e: string, ...a: unknown[]): void };
+  const engines = () => (lib.SyncEngine as unknown as { made: Fake[] }).made;
+
+  /** The engine stops for keys it does not hold, as the real one does. */
+  function foreignKeys(engine: Fake) {
+    engine.emit("error", new ForeignKeysError());
+    engine.status = { ...engine.status, state: "error", errors: [{ path: "", message: ALARM }] };
+    engine.emit("status");
+  }
+
+  test("an engine stopped for keys replaced in another window adopts the saved account, with no alarm", async () => {
+    idb.loadConnection.mockResolvedValue(connection);
+    tools.loadKeyring.mockRejectedValue(new Error("offline"));
+    const store = new Map([[ACCOUNT_SECRET, saved("t1")]]);
+    const { sync, notices } = await window(store);
+    const before = sync.account!;
+    const engine = engines().at(-1)!;
+    // Another window replaced the keys and saved them.
+    store.set(ACCOUNT_SECRET, saved("t1"));
+
+    foreignKeys(engine);
+    // Held back while the saved account is read.
+    expect(sync.foreignKeys).toBeNull();
+    expect(sync.status.errors).toEqual([]);
+    await vi.waitFor(() => expect(sync.account).not.toBe(before));
+    expect(b64u(sync.account!.keys.signPublic)).toBe(JSON.parse(store.get(ACCOUNT_SECRET)!).keys.signPublic);
+    expect(engines().at(-1)).not.toBe(engine);
+    expect(sync.foreignKeys).toBeNull();
+    expect(sync.uiState).toBe("idle");
+    expect(notices.join(" ")).not.toContain(ALARM);
+  });
+
+  test("the alarm shows when the saved account still holds the same keys", async () => {
+    idb.loadConnection.mockResolvedValue(connection);
+    tools.loadKeyring.mockRejectedValue(new Error("offline"));
+    const store = new Map([[ACCOUNT_SECRET, saved("t1")]]);
+    const { sync } = await window(store);
+    const before = sync.account!;
+    const engine = engines().at(-1)!;
+
+    foreignKeys(engine);
+    await vi.waitFor(() => expect(sync.foreignKeys).toBe(ALARM));
+    expect(sync.account).toBe(before);
+    expect(sync.status.errors).toEqual([{ path: "", message: ALARM }]);
+    expect(engines().at(-1)).toBe(engine);
   });
 });

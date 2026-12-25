@@ -86,11 +86,11 @@ let apps = 0;
 const device = { name: "Check", platform: "test" };
 const nextEmail = (who: string) => `${who}${++apps}-${Date.now()}@example.com`;
 
-/** A vault open in the app on a device with a keystore. */
-async function appFor(name: string) {
+/** A vault open in the app on a device with a keystore (`secrets`, shared
+ * by the windows of one device). */
+async function appFor(name: string, secrets = new MemorySecrets()) {
   const vault = new Vault(new MemoryAdapter({ "Note.md": `from ${name}\n` }));
   await vault.load();
-  const secrets = new MemorySecrets();
   const notices: string[] = [];
   const app = {
     vault,
@@ -199,5 +199,60 @@ describe("SyncController with a server", () => {
       },
       { timeout: 15_000, interval: 500 },
     );
+  });
+
+  test("a window adopts keys replaced in another window without raising the alarm", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("first", "first password long");
+    // A second window on the same device, syncing another vault of the account.
+    const b = await appFor("second", a.secrets);
+    expect(b.sync.account?.userId).toBe(a.sync.account!.userId);
+    await b.sync.connectNew("Other notes");
+    expect(b.sync.error).toBeNull();
+    const old = b.sync.account!;
+
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.error).toBeNull();
+    const replaced = b64u(a.sync.account!.keys.signPublic);
+
+    // B's next syncs find the change and take the saved account.
+    await vi.waitFor(
+      async () => {
+        await b.sync.syncNow();
+        expect(b.sync.account).not.toBe(old);
+        expect(b.sync.uiState).toBe("idle");
+      },
+      { timeout: 20_000, interval: 300 },
+    );
+    expect(b64u(b.sync.account!.keys.signPublic)).toBe(replaced);
+    expect(b.sync.foreignKeys).toBeNull();
+    expect(b.sync.status.errors).toEqual([]);
+    expect(b.notices.join(" ")).not.toMatch(/compromised/);
+    expect(b.sync.vaultKeys?.awaitingRekey).toBeFalsy();
+    // And keeps syncing with the new keys.
+    await b.app.vault.create("After.md", "after\n");
+    await vi.waitFor(async () => {
+      await b.sync.syncNow();
+      expect(b.sync.status.pending).toBe(0);
+    }, { timeout: 10_000, interval: 300 });
+    expect(b.sync.uiState).toBe("idle");
+  });
+
+  test("a window whose saved session is gone asks to log in instead of raising the alarm", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("first", "first password long");
+    const b = await appFor("second", a.secrets);
+    await b.sync.connectNew("Other notes");
+    // The first window replaces the keys, then logs out: nothing is saved.
+    await a.sync.lostDevice("first password long", "second password long");
+    await a.sync.logOut();
+    await vi.waitFor(
+      async () => {
+        await b.sync.syncNow();
+        expect(b.sync.uiState).toBe("log-in");
+      },
+      { timeout: 20_000, interval: 300 },
+    );
+    expect(b.sync.account).toBeNull();
+    expect(b.sync.foreignKeys).toBeNull();
+    expect(b.notices.join(" ")).not.toMatch(/compromised/);
   });
 });

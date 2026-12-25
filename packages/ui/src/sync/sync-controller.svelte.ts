@@ -10,6 +10,7 @@ import {
   decryptVaultName,
   DEFAULT_SYNC_OPTIONS,
   deletedFiles,
+  equalBytes,
   fileVersions,
   finishKeyChange,
   ForeignKeysError,
@@ -126,6 +127,9 @@ export interface KeyNoticeRow {
   at: number;
 }
 
+/** The alarm's text, to hold it back while it is checked. */
+const FOREIGN_KEYS = new ForeignKeysError().message;
+
 const warningKey = (w: Omit<SharingWarning, "time" | "confirm">) => JSON.stringify([w.message, w.oldCode ?? null, w.newCode ?? null]);
 
 export interface VersionRow extends VersionEntry {
@@ -224,6 +228,18 @@ export class SyncController {
   private lastFailure: unknown = null;
   /** Key notices already handled here, shown or seen before. */
   private noticed = new Set<string>();
+  /** The engine whose ForeignKeysError is being checked against the saved
+   * account: its alarm is held back meanwhile. */
+  private alarmUnchecked: SyncEngine | null = null;
+  /** Engines whose sign-out was checked against the saved account. */
+  private signOutChecked = new WeakSet<SyncEngine>();
+  /** The check against the saved account running now, if any. */
+  private following: Promise<boolean> | null = null;
+  /** The last save of the account to the keystore failed: the saved one is
+   * older than this one and never adopted. */
+  private saveFailed = false;
+  /** The running engine's refresh, to show its status again. */
+  private refreshEngine: (() => void) | null = null;
   private readonly initDone: Promise<void>;
   private finishInit!: () => void;
 
@@ -471,6 +487,10 @@ export class SyncController {
     try {
       return await fn();
     } catch (e) {
+      if ((e instanceof ForeignKeysError || (e instanceof SyncApiError && e.status === 401)) && (await this.followSaved())) {
+        this.error = "This account changed in another window of this device. Try again.";
+        return undefined;
+      }
       if (e instanceof ForeignKeysError) this.foreignKeys = e.message;
       this.error = describeError(e);
       return undefined;
@@ -544,7 +564,86 @@ export class SyncController {
   }
 
   private async persistAccount() {
-    if (this.account && this.secrets) await this.account.save(this.secrets);
+    if (!this.account || !this.secrets) return;
+    try {
+      await this.account.save(this.secrets);
+      this.saveFailed = false;
+    } catch (e) {
+      this.saveFailed = true;
+      throw e;
+    }
+  }
+
+  /** The account saved on this device, compared with the one in memory:
+   * "same" (or nothing to compare), "gone" (none saved for this account and
+   * server), or the saved one when another window of this device replaced
+   * the keys or logged in again. */
+  private async savedAccount(current: SyncAccount): Promise<"same" | "gone" | SyncAccount> {
+    const secrets = this.secrets;
+    if (!secrets || this.saveFailed) return "same";
+    const server = await SyncAccount.savedServer(secrets);
+    if (server !== current.api.baseUrl) return "gone";
+    const saved = await SyncAccount.restore(new SyncApi(server), secrets);
+    if (!saved || saved.userId !== current.userId) return "gone";
+    const same =
+      equalBytes(saved.keys.signPublic, current.keys.signPublic) &&
+      equalBytes(saved.keys.boxPublic, current.keys.boxPublic) &&
+      saved.api.token === current.api.token;
+    return same ? "same" : saved;
+  }
+
+  /** Something another window of this device could explain went wrong: it
+   * may have replaced this account's keys (a lost device) or logged in or
+   * out again. Follows the saved account: a newer one is adopted and sync
+   * starts again quietly; with none saved, the folder asks to log in.
+   * Returns whether it did either; false when the saved account is the one
+   * in memory. Concurrent calls share one check. */
+  private followSaved(): Promise<boolean> {
+    this.following ??= this.adoptSaved().finally(() => (this.following = null));
+    return this.following;
+  }
+
+  private async adoptSaved(): Promise<boolean> {
+    const account = this.account;
+    if (!account) return false;
+    let saved: Awaited<ReturnType<SyncController["savedAccount"]>>;
+    try {
+      saved = await this.savedAccount(account);
+    } catch {
+      return false;
+    }
+    if (this.account !== account) return true;
+    if (saved === "same") return false;
+    await this.stopEngine();
+    this.keyring = null;
+    this.alarmUnchecked = null;
+    if (saved === "gone") {
+      this.account = null;
+      this.noteAccount();
+      return true;
+    }
+    this.account = saved;
+    this.accountState = "active";
+    this.noteAccount();
+    const c = this.connection;
+    if (c && c.serverUrl === saved.api.baseUrl) {
+      try {
+        await this.startEngine(c.vaultId);
+      } catch (e) {
+        this.error = describeError(e);
+      }
+    }
+    return true;
+  }
+
+  /** An engine stopped with ForeignKeysError: the alarm shows only when the
+   * saved account still holds the keys in memory. */
+  private async foreignKeysFound(engine: SyncEngine, e: ForeignKeysError): Promise<void> {
+    if (await this.followSaved()) return;
+    if (this.engine !== engine) return;
+    this.alarmUnchecked = null;
+    this.foreignKeys = e.message;
+    this.refreshEngine?.();
   }
 
   private noteAccount() {
@@ -766,8 +865,20 @@ export class SyncController {
     this.engine = engine;
     const refresh = () => {
       if (this.engine !== engine) return;
-      this.status = { ...engine.status };
-      if (engine.status.state === "signed-out") this.accountState = "signed-out";
+      const status = engine.status;
+      // A ForeignKeysError not checked yet shows as a sync in progress, so no
+      // alarm flashes up for keys another window replaced.
+      this.status =
+        this.alarmUnchecked === engine
+          ? { ...status, state: "syncing", errors: status.errors.filter((x) => x.message !== FOREIGN_KEYS) }
+          : { ...status };
+      if (status.state === "signed-out") {
+        this.accountState = "signed-out";
+        if (!this.signOutChecked.has(engine)) {
+          this.signOutChecked.add(engine);
+          void this.followSaved();
+        }
+      }
       this.activity = [...engine.activity];
       this.conflicts = [...engine.conflicts];
       this.rejected = [...engine.rejected];
@@ -786,8 +897,15 @@ export class SyncController {
       engine.on("status", refresh),
       engine.on("activity", refresh),
       engine.on("error", (e) => {
-        // The alarm: shown until the user signs out or starts the app again.
-        if (this.engine === engine && e instanceof ForeignKeysError) this.foreignKeys = e.message;
+        if (this.engine === engine) {
+          // The alarm, shown until the user signs out or starts the app
+          // again, unless another window replaced the keys. Other errors
+          // may come from that too (a keyring this window cannot open).
+          if (e instanceof ForeignKeysError) {
+            this.alarmUnchecked = engine;
+            void this.foreignKeysFound(engine, e);
+          } else void this.followSaved();
+        }
         refresh();
       }),
       engine.on("options", (o) => {
@@ -801,6 +919,7 @@ export class SyncController {
     );
     // Found before this controller listened (the first sync of a connect).
     for (const a of engine.alerts) void this.engineAlert(a);
+    this.refreshEngine = refresh;
     refresh();
   }
 
