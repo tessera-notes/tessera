@@ -1847,8 +1847,10 @@ describe("roles, removal and transfer", () => {
     const link = await createInvite(owner.api, owner, t.keyring, await t.ownerKeys(), "Team notes", "reader");
     const member = await memberDevice();
     await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    // Its own vault anchors through the pin of its old key.
+    const pin = { ownerId: owner.userId, ownerSignPublic: owner.keys.signPublic };
     await owner.replaceKeys(t.user.password, "the owner's new password");
-    const keys = await loadVaultKeys(owner.api, owner, t.vaultId, t.keyring.pinFor(t.vaultId));
+    const keys = await loadVaultKeys(owner.api, owner, t.vaultId, pin);
     expect(keys.role).toBe("owner");
     expect(keys.awaitingRekey).toBe(true);
 

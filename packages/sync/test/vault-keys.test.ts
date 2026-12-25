@@ -874,7 +874,9 @@ describe("key changes", () => {
     const entry = rekeyRecord(await headRecord(owner.api, vaultId), oldMe, memberOf(owner), "owner", owner.keys, old);
     await owner.api.appendMembership(vaultId, entry);
 
-    for (const pin of [undefined, oldPin]) {
+    // Unpinned, only the previous key vouches for the chain yet.
+    await expect(loadVaultKeys(owner.api, owner, vaultId)).rejects.toBeInstanceOf(TrustError);
+    for (const pin of [oldPin]) {
       const k = await loadVaultKeys(owner.api, owner, vaultId, pin);
       expect(k.role).toBe("owner");
       expect(k.awaitingRekey).toBe(false);
@@ -924,18 +926,13 @@ describe("key changes", () => {
     const next = await newNextKey();
     const hash = hashNextKey(next.signPublic);
     const add: Build = (prev) => nextRecord(prev, "add", dave.member, "editor", account.keys);
-    const commit: Build = (prev) => commitNextRecord(prev, dave.member, "editor", hash, account.keys);
+    const commit: Build = (prev) =>
+      commitNextRecord(prev, dave.member, "editor", hash, account.keys, commitNextRequest(vaultId, dave.member, hash, dave.key));
     const before = await loadVaultKeys(appended(account, add), account, vaultId);
     expect(before.members.get(dave.member.userId)!.nextSignHash).toBeUndefined();
     const after = await loadVaultKeys(appended(account, add, commit), account, vaultId);
     expect(after.members.get(dave.member.userId)!.nextSignHash).toBe(hash);
     expect(after.members.get(dave.member.userId)!.rekeyedAt).toBeUndefined();
-    // With the member's own request embedded.
-    const requested: Build = (prev) =>
-      commitNextRecord(prev, dave.member, "editor", hash, account.keys, commitNextRequest(vaultId, dave.member, hash, dave.key));
-    expect(
-      (await loadVaultKeys(appended(account, add, requested), account, vaultId)).members.get(dave.member.userId)!.nextSignHash,
-    ).toBe(hash);
 
     const committed = await synthetic("erin");
     const other = randomBytes(32);
@@ -1014,10 +1011,10 @@ describe("key changes", () => {
     expect(asBob.currentEpoch).toBe(1);
     expect(hex(asBob.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
 
-    // The owner waiting for its own rekey is still this account, with or
-    // without the pin of its old key.
+    // The owner waiting for its own rekey is still this account, through
+    // the pin of its old key.
     await owner.replaceKeys(PW, "owner's new password");
-    for (const pin of [undefined, ownerPin]) {
+    for (const pin of [ownerPin]) {
       const asOwner = await loadVaultKeys(owner.api, owner, vaultId, pin);
       expect(asOwner.role).toBe("owner");
       expect(asOwner.ownerId).toBe(owner.userId);
@@ -1092,6 +1089,86 @@ describe("key changes", () => {
       },
     });
     await expect(loadVaultKeys(forged, carol, v2, pinOf(account))).rejects.toThrow(message);
+  });
+
+  it("an unpinned chain anchored only to a previous key is refused", async () => {
+    const owner = await newUser(server, "owner");
+    const { vaultId } = await createRemoteVault(owner.api, owner, "Unpinned");
+    const oldPin = pinOf(owner);
+    const { old } = await owner.replaceKeys(PW, "owner's new password");
+    // The genuine vault, still naming the old key, loads through its pin only.
+    await expect(loadVaultKeys(owner.api, owner, vaultId)).rejects.toThrow(/history is not vouched/);
+    expect((await loadVaultKeys(owner.api, owner, vaultId, oldPin)).awaitingRekey).toBe(true);
+
+    // The lost device's key, with the server, forges an "own vault": a
+    // genesis without a commitment, a bootstrap rekey to the real new keys
+    // and an epoch key of its choosing. Unpinned, nothing vouches for it.
+    const oldMe = { userId: owner.userId, boxPublic: old.boxPublic, signPublic: old.signPublic };
+    const forged = tamperedApi(owner, {
+      keys: (k) => {
+        const genesis: MembershipRecord = {
+          vaultId,
+          version: 1,
+          prev: null,
+          op: "create",
+          userId: owner.userId,
+          role: "owner",
+          boxPublic: b64u(old.boxPublic),
+          signPublic: b64u(old.signPublic),
+        };
+        const rekey = rekeyRecord(genesis, oldMe, memberOf(owner), "owner", old, old);
+        k.membership = [signedEntry(genesis, old), rekey];
+        const sealed = seal(randomBytes(32), owner.keys.boxPublic);
+        const e1 = {
+          vaultId,
+          epoch: 1,
+          members: [owner.userId],
+          envelopeHashes: { [owner.userId]: b64u(sha256(sealed)) },
+          membershipVersion: 1,
+          membershipHash: recordHash(MEMBERSHIP_DOMAIN, genesis),
+        };
+        k.epochs = [{ epoch: 1, record: e1, signature: b64u(sign(EPOCH_DOMAIN, e1, old.signPrivate)) }];
+        k.envelopes = [{ epoch: 1, sealed: b64u(sealed) }];
+        k.grants = [];
+      },
+    });
+    await expect(loadVaultKeys(forged, owner, vaultId)).rejects.toThrow(/history is not vouched/);
+  });
+
+  it("refuses a commit-next for another member without their signed request", async () => {
+    const { vaultId } = await createRemoteVault(account.api, account, "Commit request");
+    const dave = await synthetic("dave", false);
+    const next = await newNextKey();
+    const hash = hashNextKey(next.signPublic);
+    const add: Build = (prev) => nextRecord(prev, "add", dave.member, "editor", account.keys);
+    // The owner plants a commitment of its own choosing: refused.
+    await expect(
+      loadVaultKeys(appended(account, add, (prev) => commitNextRecord(prev, dave.member, "editor", hash, account.keys)), account, vaultId),
+    ).rejects.toThrow(/carries no key-change request/);
+    // With the member's request it loads.
+    const k = await loadVaultKeys(
+      appended(account, add, (prev) =>
+        commitNextRecord(prev, dave.member, "editor", hash, account.keys, commitNextRequest(vaultId, dave.member, hash, dave.key)),
+      ),
+      account,
+      vaultId,
+    );
+    expect(k.members.get(dave.member.userId)!.nextSignHash).toBe(hash);
+
+    // The owner's own commit-next needs none: the owner signs it. A vault
+    // whose genesis has no commitment, re-signed by the owner.
+    const own = tamperedApi(account, {
+      keys: (k) => {
+        const genesis = { ...k.membership[0]!.record };
+        delete genesis.nextSignHash;
+        k.membership = [signedEntry(genesis, account.keys)];
+        const e = k.epochs[0]!;
+        e.record = { ...e.record, membershipHash: recordHash(MEMBERSHIP_DOMAIN, genesis) };
+        e.signature = b64u(sign(EPOCH_DOMAIN, e.record, account.keys.signPrivate));
+        k.membership.push(commitNextRecord(genesis, memberOf(account), "owner", hash, account.keys));
+      },
+    });
+    expect((await loadVaultKeys(own, account, vaultId)).members.get(account.userId)!.nextSignHash).toBe(hash);
   });
 
   it("bootstrap window: a rekey without commitment verifies with the current chain key", async () => {

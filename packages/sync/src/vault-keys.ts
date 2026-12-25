@@ -253,7 +253,8 @@ function verifyRekey(r: MembershipRecord, target: VaultMember, vaultId: string, 
 }
 
 /** An embedded `commit-next` request names the record's commitment and is
- * signed with the member's current chain key. */
+ * signed with the member's current chain key. Required for every member
+ * but the owner. */
 function verifyCommitRequest(r: MembershipRecord, target: VaultMember, vaultId: string, what: string): void {
   const { record, signature: sig } = embeddedRequest(r, "commit-next", target, vaultId, what);
   if (record.nextSignHash !== r.nextSignHash) {
@@ -368,7 +369,12 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
         }
         const next = commitment(r.nextSignHash, `Membership record ${version}`);
         if (next === undefined) throw new TrustError(`Membership record ${version} commits no next key`);
-        if (r.request !== undefined) verifyCommitRequest(r, current, vaultId, `Membership record ${version}`);
+        // Another member's commitment needs the member's own signed request:
+        // otherwise the owner could commit a key of its choosing and later
+        // rekey the member with it. The owner's own is signed by the owner.
+        if (r.request !== undefined || r.userId !== ownerId) {
+          verifyCommitRequest(r, current, vaultId, `Membership record ${version}`);
+        }
         members.set(r.userId, { ...current, nextSignHash: next });
       } else {
         throw new TrustError(`Unknown membership operation ${String(r.op)}`);
@@ -398,9 +404,9 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
  *
  * The chain may name this account with one of its previous keys (the keys
  * were replaced and the vault does not record it yet): it then reads with
- * them and writes nothing (`awaitingRekey`). Without a pin, the previous
- * sign keys anchor the chain too, as this account's own. Keys that are
- * neither current nor previous throw `ForeignKeysError`. */
+ * them and writes nothing (`awaitingRekey`). Previous keys never anchor a
+ * chain without a pin. Keys that are neither current nor previous throw
+ * `ForeignKeysError`. */
 export function loadVaultKeys(api: SyncApi, account: SyncAccount, vaultId: string, pin?: OwnerPin): Promise<VaultKeys> {
   return load(api, account, vaultId, pin, true);
 }
@@ -445,12 +451,12 @@ async function load(
   const namesChain = (r: EpochRecord, mv: number) => r.membershipHash === hashAt.get(mv);
 
   // Anchor the chain to the pinned owner key, or without a pin to this
-  // account's own keys (a previous one too, while its own vault waits for
-  // its rekey).
+  // account's current key only: a previous key is also the lost device's,
+  // so it vouches for nothing unpinned. A genuine own vault still naming it
+  // anchors through its keyring pin.
+  const anchor = pin ?? { ownerId: account.userId, ownerSignPublic: account.keys.signPublic };
   const isAnchor = (o: { userId: string; signPublic: Uint8Array }) =>
-    pin
-      ? o.userId === pin.ownerId && eq(o.signPublic, pin.ownerSignPublic)
-      : o.userId === account.userId && held.some((k) => eq(o.signPublic, k.signPublic));
+    o.userId === anchor.ownerId && eq(o.signPublic, anchor.ownerSignPublic);
   const anchored =
     isAnchor(ownerAt.get(1)!) ||
     [...epochRecords].some(([n, r]) => {
