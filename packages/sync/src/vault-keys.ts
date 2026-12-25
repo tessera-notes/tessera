@@ -265,6 +265,44 @@ function verifyCommitRequest(r: MembershipRecord, target: VaultMember, vaultId: 
   }
 }
 
+/** The member a `rekey` or `commit-next` record leaves behind, by the chain
+ * rules: `current` is the member as the chain names it before the record
+ * (undefined for a non-member), `ownerId` the owner then. Throws
+ * `TrustError` for a record that breaks them. The record's own signature is
+ * the caller's to check. Also used to check a member's request before an
+ * owner device appends it. */
+export function applyKeyChange(
+  r: MembershipRecord,
+  current: VaultMember | undefined,
+  ownerId: string,
+  vaultId: string,
+  what: string,
+): VaultMember {
+  const recordKeys = { signPublic: publicKey(r.signPublic, what), boxPublic: publicKey(r.boxPublic, what) };
+  if (r.op === "rekey") {
+    if (!current) throw new TrustError(`${what} changes the keys of a non-member`);
+    if (r.role !== current.role) throw new TrustError(`${what} changes a role with new keys`);
+    const next = commitment(r.nextSignHash, what);
+    if (next === undefined) throw new TrustError(`${what} changes keys without a next-key commitment`);
+    verifyRekey(r, current, vaultId, what);
+    return { role: current.role, ...recordKeys, nextSignHash: next, rekeyedAt: r.version };
+  }
+  if (r.op !== "commit-next") throw new TrustError(`${what} is not a key change`);
+  if (!current) throw new TrustError(`${what} commits a next key for a non-member`);
+  if (r.role !== current.role) throw new TrustError(`${what} changes a role with a commitment`);
+  if (!eq(current.signPublic, recordKeys.signPublic) || !eq(current.boxPublic, recordKeys.boxPublic)) {
+    throw new TrustError(`${what} changes a member's keys`);
+  }
+  if (current.nextSignHash !== undefined) throw new TrustError(`${what} commits a next key for a member who has one`);
+  const next = commitment(r.nextSignHash, what);
+  if (next === undefined) throw new TrustError(`${what} commits no next key`);
+  // Another member's commitment needs the member's own signed request:
+  // otherwise the owner could commit a key of its choosing and later rekey
+  // the member with it. The owner's own is signed by the owner.
+  if (r.request !== undefined || r.userId !== ownerId) verifyCommitRequest(r, current, vaultId, what);
+  return { ...current, nextSignHash: next };
+}
+
 interface Chain {
   ownerId: string;
   takeoverVersion: number;
@@ -350,32 +388,11 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
         members.set(r.userId, { ...current, role: "owner" });
         ownerId = r.userId;
         takeoverVersion = version;
-      } else if (r.op === "rekey") {
-        if (!current) throw new TrustError(`Membership record ${version} changes the keys of a non-member`);
-        if (r.role !== current.role) throw new TrustError(`Membership record ${version} changes a role with new keys`);
-        const next = commitment(r.nextSignHash, `Membership record ${version}`);
-        if (next === undefined) throw new TrustError(`Membership record ${version} changes keys without a next-key commitment`);
-        verifyRekey(r, current, vaultId, `Membership record ${version}`);
+      } else if (r.op === "rekey" || r.op === "commit-next") {
+        members.set(r.userId, applyKeyChange(r, current, ownerId, vaultId, `Membership record ${version}`));
         // A self-rekey of the owner moves the owner key: `ownerAt` below
         // takes it from here on.
-        members.set(r.userId, { role: current.role, ...recordKeys, nextSignHash: next, rekeyedAt: version });
-        lastRekey = version;
-      } else if (r.op === "commit-next") {
-        if (!current) throw new TrustError(`Membership record ${version} commits a next key for a non-member`);
-        if (r.role !== current.role) throw new TrustError(`Membership record ${version} changes a role with a commitment`);
-        if (!sameKeys) throw new TrustError(`Membership record ${version} changes a member's keys`);
-        if (current.nextSignHash !== undefined) {
-          throw new TrustError(`Membership record ${version} commits a next key for a member who has one`);
-        }
-        const next = commitment(r.nextSignHash, `Membership record ${version}`);
-        if (next === undefined) throw new TrustError(`Membership record ${version} commits no next key`);
-        // Another member's commitment needs the member's own signed request:
-        // otherwise the owner could commit a key of its choosing and later
-        // rekey the member with it. The owner's own is signed by the owner.
-        if (r.request !== undefined || r.userId !== ownerId) {
-          verifyCommitRequest(r, current, vaultId, `Membership record ${version}`);
-        }
-        members.set(r.userId, { ...current, nextSignHash: next });
+        if (r.op === "rekey") lastRekey = version;
       } else {
         throw new TrustError(`Unknown membership operation ${String(r.op)}`);
       }

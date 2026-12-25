@@ -24,6 +24,7 @@ import {
   sha256,
   sign,
   sodiumReady,
+  type UserKeys,
 } from "./crypto";
 import { inHistory, KeyChangedError, type AcceptedKeys, type KeyNotice, type Keyring, type Pin, type PublicKeys } from "./keyring";
 import type { InviteAcceptance, InviteRole, InviteSummary, VaultSummary } from "./protocol";
@@ -475,6 +476,63 @@ const GRANT_ATTEMPTS = 3;
 
 const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.status < 500;
 
+/** Delete an invite on the server; one already gone (404) counts as deleted. */
+export async function deleteInviteOnServer(api: SyncApi, vaultId: string, inviteId: string): Promise<void> {
+  try {
+    await api.deleteInvite(vaultId, inviteId);
+  } catch (e) {
+    if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
+  }
+}
+
+/** A membership record without its place in the chain. */
+export type MembershipFields = Omit<MembershipRecord, "vaultId" | "version" | "prev">;
+
+/** Sign the record that follows the verified `head` with `signer` (the owner
+ * as of `head`) and append it. Returns the record. A stale head throws: the
+ * caller reloads and decides again. */
+export async function appendMembership(
+  api: SyncApi,
+  vaultId: string,
+  head: { version: number; hash: string },
+  fields: MembershipFields,
+  signer: Pick<UserKeys, "signPrivate">,
+): Promise<MembershipRecord> {
+  const record: MembershipRecord = { vaultId, version: head.version + 1, prev: head.hash, ...fields };
+  const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate));
+  await api.appendMembership(vaultId, { version: record.version, record, signature });
+  return record;
+}
+
+/** Seal each of `epochs` to `boxPublic` and post this owner's grant for them
+ * to `userId`, vouched for at `membershipVersion`, which must be at or after
+ * every epoch's own version (the head is). Posting it again replaces the same
+ * envelopes. Returns the epochs granted. */
+export async function grantEpochs(
+  api: SyncApi,
+  account: SyncAccount,
+  vaultId: string,
+  userId: string,
+  boxPublic: Uint8Array,
+  epochs: Map<number, Uint8Array>,
+  membershipVersion: number,
+): Promise<number[]> {
+  const sealed = [...epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, boxPublic) }));
+  const record: GrantRecord = {
+    vaultId,
+    userId,
+    membershipVersion,
+    envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
+  };
+  await api.putGrant(vaultId, {
+    userId,
+    record,
+    signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
+    envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
+  });
+  return sealed.map((x) => x.epoch);
+}
+
 /** Add the members who accepted this owner's invites: for each accepted
  * invite whose secret is in the keyring, check the MAC over the invitee's
  * keys and the keyring's expiry, pin the keys, record them in the keyring
@@ -513,14 +571,8 @@ export async function activatePending(
       warnings.push("Another of your devices pinned different keys for someone. Compare safety codes before sharing further.");
     }
   };
-  const deleteInvite = async (inviteId: string) => {
-    try {
-      await api.deleteInvite(vaultId, inviteId);
-    } catch (e) {
-      // After an `add` the server has already deleted it.
-      if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
-    }
-  };
+  // After an `add` the server has already deleted it.
+  const deleteInvite = (inviteId: string) => deleteInviteOnServer(api, vaultId, inviteId);
   /** Withdraw an invite on the server first, so a failure retries later. */
   const withdraw = async (inviteId: string, warning?: string) => {
     await deleteInvite(inviteId);
@@ -546,10 +598,7 @@ export async function activatePending(
   /** Append the `add` record; on a stale head, reload and retry once. */
   const append = async (invitee: AcceptedKeys, role: InviteRole): Promise<"added" | "same" | "other" | "unfit"> => {
     for (let attempt = 1; ; attempt++) {
-      const record: MembershipRecord = {
-        vaultId,
-        version: head.version + 1,
-        prev: head.hash,
+      const fields: MembershipFields = {
         op: "add",
         userId: invitee.userId,
         role,
@@ -557,9 +606,8 @@ export async function activatePending(
         signPublic: b64u(invitee.signPublic),
         ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
       };
-      const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
       try {
-        await api.appendMembership(vaultId, { version: record.version, record, signature });
+        const record = await appendMembership(api, vaultId, head, fields, account.keys);
         head = { version: record.version, hash: recordHash(MEMBERSHIP_DOMAIN, record) };
         return "added";
       } catch (e) {
@@ -583,21 +631,9 @@ export async function activatePending(
    * grants; past that the entry stays and the next pass finishes it). */
   const finish = async (inviteId: string, invitee: AcceptedKeys) => {
     for (let attempt = 1; ; attempt++) {
-      const sealed = [...current.epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, invitee.boxPublic) }));
-      const record: GrantRecord = {
-        vaultId,
-        userId: invitee.userId,
-        membershipVersion: head.version,
-        envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
-      };
-      await api.putGrant(vaultId, {
-        userId: invitee.userId,
-        record,
-        signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
-        envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
-      });
+      const sealed = await grantEpochs(api, account, vaultId, invitee.userId, invitee.boxPublic, current.epochs, head.version);
       const fresh = await loadVaultKeys(api, account, vaultId, keyring.pinFor(vaultId));
-      if (!fit(fresh) || sealed.some((x) => x.epoch === newestEpoch(fresh))) break;
+      if (!fit(fresh) || sealed.includes(newestEpoch(fresh))) break;
       current = fresh;
       head = { version: current.membershipVersion, hash: current.headHash };
       // Removed or replaced meanwhile: nothing more to grant.
@@ -785,19 +821,9 @@ async function appendChange(
   member: VaultMember,
   role: MembershipRecord["role"],
 ): Promise<MembershipRecord> {
-  const record: MembershipRecord = {
-    vaultId: keys.vaultId,
-    version: keys.membershipVersion + 1,
-    prev: keys.headHash,
-    op,
-    userId,
-    role,
-    boxPublic: b64u(member.boxPublic),
-    signPublic: b64u(member.signPublic),
-  };
-  const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
-  await api.appendMembership(keys.vaultId, { version: record.version, record, signature });
-  return record;
+  const head = { version: keys.membershipVersion, hash: keys.headHash };
+  const fields = { op, userId, role, boxPublic: b64u(member.boxPublic), signPublic: b64u(member.signPublic) };
+  return appendMembership(api, keys.vaultId, head, fields, account.keys);
 }
 
 /** The keys the verified chain held for a member before its current ones,
@@ -825,7 +851,7 @@ function rekeyedFrom(keys: VaultKeys, userId: string, m: VaultMember): PublicKey
  * to `notices` once the keyring holding it is saved, before the check after
  * the save (which may still throw); a failed save moves the pins back, so
  * the next check finds the change and its notice again. */
-async function checkPins(
+export async function checkPins(
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
@@ -870,7 +896,7 @@ async function checkPins(
 /** Reload the keys with the keyring's pin, as owner, never behind `floor`:
  * a chain or epoch set that went back could bring back a removed member or
  * an epoch the removed member holds. */
-async function reloadOwnerKeys(
+export async function reloadOwnerKeys(
   api: SyncApi,
   account: SyncAccount,
   vaultId: string,
@@ -879,6 +905,11 @@ async function reloadOwnerKeys(
 ): Promise<VaultKeys> {
   const k = await loadVaultKeys(api, account, vaultId, pin);
   requireOwner(account, k, false);
+  return notBehind(k, floor);
+}
+
+/** Refuse keys whose chain or epochs went back from `floor`. */
+export function notBehind(k: VaultKeys, floor: VaultKeys): VaultKeys {
   if (k.membershipVersion < floor.membershipVersion) {
     throw new TrustError("The vault's membership went back to an older version");
   }
@@ -1049,11 +1080,7 @@ export async function revokeInvite(
   // The save merged in what other devices wrote: a recorded acceptance, or
   // the entry gone because one of them finished activating it.
   const merged = keyring.invites.get(inviteId);
-  try {
-    await api.deleteInvite(vaultId, inviteId);
-  } catch (e) {
-    if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
-  }
+  await deleteInviteOnServer(api, vaultId, inviteId);
   const rotated = await rotateEpoch(api, account, keyring, fresh, notices);
   if (keyring.invites.delete(inviteId)) await keyring.save();
   // Someone activated from it meanwhile is a member, sealed the new key: say
