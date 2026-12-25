@@ -1852,10 +1852,12 @@ describe("SyncEngine after a key replacement", () => {
 
   it("shows waiting status until the owner accepts", async () => {
     const log: string[] = [];
-    const { owner, member, engine } = await withEditor(logging(log));
+    const { owner, vaultId, member, engine } = await withEditor(logging(log));
     await member.account.replaceKeys("engine test password", NEW_PASSWORD);
     await owner.vault.create("while-waiting.md", "from the owner\n");
     await owner.engine!.syncNow();
+    // Every owner device is offline until the end.
+    await owner.engine!.stop();
     await member.vault.create("held.md", "held until accepted\n");
     log.length = 0;
     await engine.syncNow();
@@ -1866,16 +1868,78 @@ describe("SyncEngine after a key replacement", () => {
     // Still reading with the previous keys.
     expect(await member.adapter.read("while-waiting.md")).toBe("from the owner\n");
 
-    expect(await requestKeyChange(member.account.api, member.account, engine.keys!)).toBe("requested");
     await engine.syncNow();
     expect(engine.status.errors).toEqual([{ path: "", message: "Waiting for the owner to accept your new keys" }]);
-    await owner.engine!.syncNow();
+    await keyringEngine(owner, vaultId);
     await engine.syncNow();
     expect(engine.keys?.awaitingRekey).toBe(false);
     expect(engine.status.errors).toEqual([]);
     expect(engine.status.state).toBe("idle");
     await owner.engine!.syncNow();
     expect(await owner.adapter.read("held.md")).toBe("held until accepted\n");
+  });
+
+  it("an owner device finishes its own vault's rekey on its next cycle", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    await owner.engine!.stop();
+    const before = (await ownerKeys(owner, vaultId)).keys.membershipVersion;
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    await owner.vault.create("after.md", "written after the change\n");
+    expect((await ownerKeys(owner, vaultId)).keys.awaitingRekey).toBe(true);
+
+    const engine = await keyringEngine(owner, vaultId);
+    expect(engine.keys).toMatchObject({ awaitingRekey: false, needsRotation: false, membershipVersion: before + 1 });
+    expect(canWrite(engine.keys!)).toBe(true);
+    expect(engine.status.errors).toEqual([]);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    const stored = await Keyring.load(owner.account.api, owner.account);
+    expect(stored.pinFor(vaultId)).toEqual({ ownerId: owner.account.userId, ownerSignPublic: owner.account.keys.signPublic });
+    expect((await changesBy(owner.account.api, vaultId, owner.account.userId)).length).toBe(2);
+  });
+
+  it("an owner device shows why its own rekey failed and finishes on a later cycle", async () => {
+    let failRekey = false;
+    const { owner, vaultId, user } = await sharedVault(undefined, async (input, init) =>
+      failRekey && (init?.method ?? "GET") === "POST" && String(input).endsWith("/membership")
+        ? new Response(JSON.stringify({ error: "internal" }), { status: 500, headers: { "Content-Type": "application/json" } })
+        : fetch(input, init),
+    );
+    await owner.engine!.stop();
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    failRekey = true;
+    const engine = await keyringEngine(owner, vaultId);
+    await engine.syncNow();
+    expect(engine.keys?.awaitingRekey).toBe(true);
+    expect(engine.status.state).toBe("error");
+    expect(engine.status.errors).toEqual([
+      { path: "", message: expect.any(String) },
+      { path: "", message: "Waiting for the owner to accept your new keys" },
+    ]);
+    expect(engine.status.errors[0]!.message).not.toBe("Waiting for the owner to accept your new keys");
+
+    failRekey = false;
+    await engine.syncNow();
+    expect(canWrite(engine.keys!)).toBe(true);
+    expect(engine.status.errors).toEqual([]);
+  });
+
+  it("a member device requests the key change on its next cycle", async () => {
+    const { owner, vaultId, member, engine } = await withEditor();
+    await owner.engine!.stop();
+    await member.account.replaceKeys("engine test password", NEW_PASSWORD);
+    await engine.syncNow();
+    expect(engine.status.errors).toEqual([{ path: "", message: "Waiting for the owner to accept your new keys" }]);
+    expect(await owner.account.api.keyChanges(vaultId)).toMatchObject([{ userId: member.account.userId, kind: "rekey" }]);
+    // Asked again on each cycle while waiting: the server keeps one.
+    await engine.syncNow();
+    expect(await owner.account.api.keyChanges(vaultId)).toHaveLength(1);
+
+    // An owner device comes back and accepts; the member writes again.
+    await keyringEngine(owner, vaultId);
+    await engine.syncNow();
+    expect(engine.keys?.awaitingRekey).toBe(false);
+    expect(engine.status.errors).toEqual([]);
   });
 
   it("owner engine accepts a key change on the ws event", async () => {

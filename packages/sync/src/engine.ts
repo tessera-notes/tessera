@@ -35,6 +35,7 @@ import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
+import { requestKeyChange, selfRekey } from "./keychange";
 import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
@@ -285,6 +286,9 @@ export class SyncEngine {
   /** The verified chain named this account with keys it does not hold: the
    * engine stopped for good, showing the alarm. */
   private foreignKeys = false;
+  /** Why this cycle's step towards the account's new keys failed (the own
+   * rekey or the key-change request), shown until one succeeds. */
+  private keyChangeError: string | null = null;
   /** Names for conflict copies, looked up at most once per cycle. */
   private copyNames: { devices?: Map<string, string>; members?: Map<string, string> } = {};
   private unsubscribe: (() => void) | null = null;
@@ -601,6 +605,7 @@ export class SyncEngine {
     this.setStatus({ state: "syncing" });
     try {
       await this.refreshKeys();
+      await this.followKeyChange();
       await this.ownerDuties();
       if (this.maxFileBytes === null) {
         const h = await this.api.health();
@@ -632,8 +637,10 @@ export class SyncEngine {
         ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
         ...this.warnings.map((message) => ({ path: "", message })),
         ...(this.waitingForKeys ? [{ path: "", message: WAITING_FOR_KEYS }] : []),
+        ...(this.keyChangeError !== null ? [{ path: "", message: this.keyChangeError }] : []),
         // Held edits wait for the owner's acceptance then, not for an epoch.
-        ...(this.k.awaitingRekey
+        // An owner waits for nobody unless its own rekey failed.
+        ...(this.k.awaitingRekey && (this.k.ownerId !== this.account.userId || this.keyChangeError !== null)
           ? [{ path: "", message: AWAITING_NEW_KEYS }]
           : this.heldForKey > 0
             ? [{ path: "", message: heldForKey(this.heldForKey) }]
@@ -721,6 +728,32 @@ export class SyncEngine {
       }
     }
     if (!this.vaultKeys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
+  }
+
+  /** While the chain names this account's previous keys (spec: any device
+   * of the account finishes the change on its next cycle): in a vault this
+   * account owns, record its own `rekey` (`selfRekey`, with the keyring,
+   * which also revokes the invites and rotates) and load the keys again; in
+   * one owned by someone else, ask its owner once per cycle
+   * (`requestKeyChange`; the server keeps the latest request). A failure is
+   * shown and retried on the next cycle, never in a loop. */
+  private async followKeyChange(): Promise<void> {
+    this.keyChangeError = null;
+    const keys = this.vaultKeys;
+    if (!keys?.awaitingRekey || !this.ring || keys.role === "pending") return;
+    try {
+      if (keys.role === "owner" && keys.ownerId === this.account.userId) {
+        await selfRekey(this.api, this.account, this.ring, keys, this.keyNotices);
+        await this.reloadKeys();
+      } else {
+        await requestKeyChange(this.api, this.account, keys);
+      }
+    } catch (e) {
+      // Offline, signed out, removed, keys gone back or changed by someone
+      // else: the cycle ends as for any other step. Anything else is shown.
+      if (stopsCycle(e)) throw e;
+      this.keyChangeError = e instanceof Error ? e.message : String(e);
+    }
   }
 
   /** On an owner device with a keyring: record members' key changes, make a

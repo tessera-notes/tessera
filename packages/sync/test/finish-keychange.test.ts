@@ -104,14 +104,13 @@ describe("finishKeyChange", () => {
       const summary = (await phone.account.api.vaults()).find((v) => v.id === id)!;
       expect(decryptVaultName(k, summary.encName)).toBe(name);
     }
-    await connect(phoneTheirs, theirs);
-    expect(await phoneTheirs.adapter.read("theirs.md")).toBe("their note\n");
     await other.vault.create("while-waiting.md", "written while waiting\n");
     await other.engine!.syncNow();
-    await phoneTheirs.engine!.syncNow();
-    expect(await phoneTheirs.adapter.read("while-waiting.md")).toBe("written while waiting\n");
     // The other owner's devices are offline for now.
     await other.engine!.stop();
+    await connect(phoneTheirs, theirs);
+    expect(await phoneTheirs.adapter.read("theirs.md")).toBe("their note\n");
+    expect(await phoneTheirs.adapter.read("while-waiting.md")).toBe("written while waiting\n");
 
     // One call finishes the vaults the user owns and asks for the other.
     const result = await finishKeyChange(phone.account.api, phone.account);
