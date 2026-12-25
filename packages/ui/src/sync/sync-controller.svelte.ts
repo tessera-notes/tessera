@@ -11,6 +11,7 @@ import {
   DEFAULT_SYNC_OPTIONS,
   deletedFiles,
   fileVersions,
+  InviteAlreadyJoinedError,
   InviteError,
   KeyChangedError,
   normalizeServerUrl,
@@ -737,17 +738,26 @@ export class SyncController {
         // Retrying cannot help until the keys are sorted out with that
         // person. Dropped before the sync that follows, so that sync neither
         // retries it nor shows it as being revoked.
-        if (e instanceof KeyChangedError) this.unfinishedRevocations.delete(inviteId);
+        if (e instanceof KeyChangedError || e instanceof InviteAlreadyJoinedError) this.unfinishedRevocations.delete(inviteId);
         throw e;
       }
       return true;
     });
-    if (done || this.lastFailure instanceof KeyChangedError) {
+    if (this.lastFailure instanceof InviteAlreadyJoinedError) {
+      // Revoked, but too late for whoever joined with it.
+      this.unfinishedRevocations.delete(inviteId);
+      this.error = this.alreadyJoined(this.lastFailure);
+    } else if (done || this.lastFailure instanceof KeyChangedError) {
       this.unfinishedRevocations.delete(inviteId);
     } else if (this.error) {
       this.error = `${this.error} The revocation will be retried.`;
     }
     return !!done;
+  }
+
+  private alreadyJoined(e: InviteAlreadyJoinedError): string {
+    const names = e.userIds.map((id) => this.who(id)).join(", ");
+    return `The invite is revoked, but ${names} already joined with it and kept access. Remove them from the members to take it away.`;
   }
 
   private async retryRevocations(): Promise<void> {
@@ -771,6 +781,11 @@ export class SyncController {
           if (e instanceof KeyChangedError) {
             this.keyChanged(e, engine.keys, keyring);
             this.unfinishedRevocations.delete(id);
+          }
+          if (e instanceof InviteAlreadyJoinedError) {
+            this.unfinishedRevocations.delete(id);
+            this.warn({ message: this.alreadyJoined(e) });
+            continue;
           }
           break;
         }

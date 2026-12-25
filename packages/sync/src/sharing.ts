@@ -59,6 +59,16 @@ const SERVER_REFUSALS: Record<Exclude<InviteErrorCode, "bad_link">, string> = {
 };
 
 const DAY_MS = 86_400_000;
+/** A revocation finished (the invite is gone and the key replaced), but the
+ * invitee had already been added from it meanwhile and stays a member, with
+ * the new key: the owner must remove them to take their access away. */
+export class InviteAlreadyJoinedError extends Error {
+  constructor(readonly userIds: string[]) {
+    super("The invite was revoked, but someone had already joined with it, so they kept their access. Remove them from the members if they should not have it.");
+    this.name = "InviteAlreadyJoinedError";
+  }
+}
+
 export const DEFAULT_INVITE_DAYS = 7;
 export const MAX_INVITE_DAYS = 30;
 
@@ -939,6 +949,9 @@ export async function revokeInvite(
     if (!stored.revoking) keyring.invites.set(inviteId, { ...stored, revoking: true });
     await keyring.save();
   }
+  // The save merged in what other devices wrote: a recorded acceptance, or
+  // the entry gone because one of them finished activating it.
+  const merged = keyring.invites.get(inviteId);
   try {
     await api.deleteInvite(vaultId, inviteId);
   } catch (e) {
@@ -946,6 +959,16 @@ export async function revokeInvite(
   }
   const rotated = await rotateEpoch(api, account, keyring, fresh);
   if (keyring.invites.delete(inviteId)) await keyring.save();
+  // Someone activated from it meanwhile is a member, sealed the new key: say
+  // so rather than report the invite as revoked. Without any record of who
+  // accepted it (finished elsewhere), whoever joined since `keys` counts.
+  const invitee = merged?.accepted?.userId ?? stored?.accepted?.userId;
+  const joined = invitee
+    ? [invitee].filter((id) => rotated.members.has(id))
+    : merged
+      ? []
+      : [...rotated.members.keys()].filter((id) => !keys.members.has(id));
+  if (joined.length > 0) throw new InviteAlreadyJoinedError(joined);
   return rotated;
 }
 

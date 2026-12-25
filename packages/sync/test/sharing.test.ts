@@ -25,6 +25,7 @@ import {
   activatePending,
   changeRole,
   createInvite,
+  InviteAlreadyJoinedError,
   InviteError,
   parseInviteLink,
   previewInvite,
@@ -1335,15 +1336,18 @@ describe("roles, removal and transfer", () => {
     expect(sorted(second.members)).toEqual(sorted([owner.userId, t.alice.userId, t.bob.userId, carol.userId]));
     expect(await memberKeys(carol.d, carol.ring, t.vaultId)).toMatchObject({ currentEpoch: 2, needsRotation: false });
 
-    // Revoking from stale keys: a member activated meanwhile stays and gets the key.
+    // Revoking from stale keys: a member activated meanwhile stays and gets
+    // the key, and the revocation says so instead of reporting success.
     const link = await createInvite(owner.api, owner, t.keyring, rotated, "Team notes", "reader");
     const inviteId = parseInviteLink(link).inviteId;
     const dave = await memberDevice("Dave");
     const daveRing = await Keyring.load(dave.account.api, dave.account);
     await acceptInvite(dave.account.api, dave.account, daveRing, link);
     expect(await activatePending(owner.api, owner, t.keyring, await t.ownerKeys())).toEqual({ activated: 1, warnings: [], keyChanges: [] });
-    const revoked = await revokeInvite(owner.api, owner, t.keyring, rotated, inviteId);
-    expect(revoked).toMatchObject({ needsRotation: false, currentEpoch: 3, membershipVersion: 5 });
+    const joined = await revokeInvite(owner.api, owner, t.keyring, rotated, inviteId).catch((e: unknown) => e);
+    expect(joined).toBeInstanceOf(InviteAlreadyJoinedError);
+    expect((joined as InviteAlreadyJoinedError).userIds).toEqual([dave.account.userId]);
+    expect(await t.ownerKeys()).toMatchObject({ needsRotation: false, currentEpoch: 3, membershipVersion: 5 });
     expect((await epochRecords(owner.api, t.vaultId))[2]!.members).toContain(dave.account.userId);
     expect(await memberKeys(dave, daveRing, t.vaultId)).toMatchObject({ role: "reader", currentEpoch: 3, needsRotation: false });
   });
@@ -1473,6 +1477,37 @@ describe("roles, removal and transfer", () => {
     expect(ring.invites.has(inviteId)).toBe(false);
     expect((await Keyring.load(owner.api, owner)).invites.has(inviteId)).toBe(false);
     await expect(memberKeys(eve, eveRing, o.vaultId)).rejects.toThrow();
+  });
+
+  it("revoking an invite someone was activated from meanwhile says they joined", async () => {
+    const o = await ownerVault();
+    const owner = o.owner.account;
+    const keys = await memberKeys(o.owner, o.keyring, o.vaultId);
+    const link = await createInvite(owner.api, owner, o.keyring, keys, "Team notes", "editor");
+    const inviteId = parseInviteLink(link).inviteId;
+    const eve = await memberDevice("Eve");
+    await acceptInvite(eve.account.api, eve.account, await Keyring.load(eve.account.api, eve.account), link);
+
+    // The owner's phone activates Eve just before this device stores its mark.
+    let raced = false;
+    const racing = hooked(owner.api, async (method, path) => {
+      if (raced || method !== "PUT" || !path.endsWith("/keyring")) return undefined;
+      raced = true;
+      const phone = await Keyring.load(owner.api, owner);
+      expect((await activatePending(owner.api, owner, phone, await memberKeys(o.owner, phone, o.vaultId))).activated).toBe(1);
+      return undefined;
+    });
+    const ring = await Keyring.load(racing, owner);
+    const err = await revokeInvite(racing, owner, ring, keys, inviteId).catch((e: unknown) => e);
+    expect(raced).toBe(true);
+    expect(err).toBeInstanceOf(InviteAlreadyJoinedError);
+    expect((err as InviteAlreadyJoinedError).userIds).toEqual([eve.account.userId]);
+    expect((err as Error).message).toMatch(/already joined.*[Rr]emove them/);
+    // The revocation itself finished: a new key, and the entry is gone.
+    const after = await memberKeys(o.owner, o.keyring, o.vaultId);
+    expect(after.currentEpoch).toBe(2);
+    expect(after.members.has(eve.account.userId)).toBe(true);
+    expect(ring.invites.has(inviteId)).toBe(false);
   });
 
   it("a revocation mark whose save failed is stored by the retry", async () => {
