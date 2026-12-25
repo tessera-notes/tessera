@@ -111,6 +111,51 @@ describe("keyring", () => {
     );
   });
 
+  it("keeps fields it does not know through load, merge and save", async () => {
+    const [a, b] = await twoDevices();
+    const sodium = (await import("libsodium-wrappers-sumo")).default;
+    const key = sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), a.keys.boxPrivate);
+    const raw = async () => {
+      const blob = await a.api.getKeyring();
+      return { version: blob.version, plain: JSON.parse(td.decode(decrypt(key, fromB64u(blob.data!), `keyring|${a.userId}|${blob.version}`))) };
+    };
+    const ring = await Keyring.load(a.api, a);
+    ring.pin("friend", someKeys(), "invite");
+    ring.vaults.set("v1", owner("friend"));
+    ring.invites.set("i1", invite("v1"));
+    await ring.save();
+    // Loaded before a newer client adds fields.
+    const stale = await Keyring.load(b.api, b);
+
+    // A newer client writes fields this one does not know.
+    const { version, plain } = await raw();
+    plain.future = { list: [1, 2] };
+    plain.pins.friend.trust = "verified";
+    plain.vaults.v1.note = "kept";
+    plain.invites.i1.label = "for Sam";
+    const data = b64u(encrypt(key, te.encode(canonicalJson(plain)), `keyring|${a.userId}|${version + 1}`));
+    await a.api.putKeyring(version, data);
+
+    // Load and save, with the entries changed here.
+    const loaded = await Keyring.load(a.api, a);
+    loaded.invites.set("i1", { ...loaded.invites.get("i1")!, revoking: true });
+    loaded.pin("other", someKeys(), "chain");
+    await loaded.save();
+    // A save from an older load merges with it.
+    stale.vaults.set("v2", owner("someone"));
+    await stale.save();
+
+    const after = (await raw()).plain;
+    expect(after.future).toEqual({ list: [1, 2] });
+    expect(after.pins.friend.trust).toBe("verified");
+    expect(after.vaults.v1.note).toBe("kept");
+    expect(after.invites.i1).toMatchObject({ label: "for Sam", revoking: true });
+    expect(Object.keys(after.pins).sort()).toEqual(["friend", "other"]);
+    expect(Object.keys(after.vaults).sort()).toEqual(["v1", "v2"]);
+    // Known fields still decode as before.
+    expect((await Keyring.load(a.api, a)).invites.get("i1")).toMatchObject({ vaultId: "v1", role: "editor", revoking: true });
+  });
+
   it("concurrent saves merge", async () => {
     const [a, b] = await twoDevices();
     const first = await Keyring.load(a.api, a);

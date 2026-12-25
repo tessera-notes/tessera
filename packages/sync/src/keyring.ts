@@ -119,19 +119,63 @@ interface Encoded {
   >;
 }
 
-function mapValues<A, B>(map: Map<string, A>, f: (a: A) => B): Record<string, B> {
-  return Object.fromEntries([...map].map(([k, v]) => [k, f(v)]));
+/** Fields a newer client may add, which this one keeps as they are: at the
+ * top level of the keyring, and on each entry. */
+type Extra = Record<string, unknown>;
+
+interface Extras {
+  top: Extra;
+  pins: Map<string, Extra>;
+  vaults: Map<string, Extra>;
+  invites: Map<string, Extra>;
+}
+
+const KNOWN = {
+  top: ["invites", "pins", "vaults"],
+  pins: ["at", "boxPublic", "signPublic", "via"],
+  vaults: ["ownerId", "ownerSignPublic"],
+  invites: ["accepted", "expiresAt", "revoking", "role", "secret", "vaultId"],
+};
+
+function unknownFields(o: object, known: string[]): Extra {
+  return Object.fromEntries(Object.entries(o).filter(([k]) => !known.includes(k)));
+}
+
+function entryExtras(record: Record<string, object>, known: string[]): Map<string, Extra> {
+  const out = new Map<string, Extra>();
+  for (const [id, e] of Object.entries(record)) {
+    const extra = unknownFields(e, known);
+    if (Object.keys(extra).length > 0) out.set(id, extra);
+  }
+  return out;
+}
+
+function extrasOf(e: Encoded): Extras {
+  return {
+    top: unknownFields(e, KNOWN.top),
+    pins: entryExtras(e.pins, KNOWN.pins),
+    vaults: entryExtras(e.vaults, KNOWN.vaults),
+    invites: entryExtras(e.invites, KNOWN.invites),
+  };
+}
+
+const noExtras = (): Extras => ({ top: {}, pins: new Map(), vaults: new Map(), invites: new Map() });
+
+/** Each entry, encoded by `f`, over the fields kept for it (known fields win). */
+function mapValues<A, B>(map: Map<string, A>, extras: Map<string, Extra>, f: (a: A) => B): Record<string, B> {
+  return Object.fromEntries([...map].map(([k, v]) => [k, { ...extras.get(k), ...f(v) } as B]));
 }
 
 function fromRecord<A, B>(record: Record<string, A>, f: (a: A) => B): Map<string, B> {
   return new Map(Object.entries(record).map(([k, v]) => [k, f(v)]));
 }
 
-function encode(c: Contents): Encoded {
+function encode(c: Contents, x: Extras = noExtras()): Encoded {
   return {
-    pins: mapValues(c.pins, (p) => ({ at: p.at, boxPublic: b64u(p.boxPublic), signPublic: b64u(p.signPublic), via: p.via })),
-    vaults: mapValues(c.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
-    invites: mapValues(c.invites, (i) => ({
+    ...x.top,
+    pins: mapValues(c.pins, x.pins, (p) => ({ at: p.at, boxPublic: b64u(p.boxPublic), signPublic: b64u(p.signPublic), via: p.via })),
+    vaults: mapValues(c.vaults, x.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
+    invites: mapValues(c.invites, x.invites, (i) => ({
       ...(i.accepted && {
         accepted: { boxPublic: b64u(i.accepted.boxPublic), signPublic: b64u(i.accepted.signPublic), userId: i.accepted.userId },
       }),
@@ -146,14 +190,16 @@ function encode(c: Contents): Encoded {
 
 function decode(e: Encoded): Contents {
   return {
-    pins: fromRecord(e.pins, (p) => ({ ...p, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
+    pins: fromRecord(e.pins, (p) => ({ at: p.at, via: p.via, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
     vaults: fromRecord(e.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
-    invites: fromRecord(e.invites, ({ accepted, revoking, ...i }) => ({
-      ...i,
-      ...(revoking === true && { revoking }),
+    invites: fromRecord(e.invites, (i) => ({
+      vaultId: i.vaultId,
+      role: i.role,
+      expiresAt: i.expiresAt,
+      ...(i.revoking === true && { revoking: true as const }),
       secret: fromB64u(i.secret),
-      ...(accepted && {
-        accepted: { userId: accepted.userId, boxPublic: fromB64u(accepted.boxPublic), signPublic: fromB64u(accepted.signPublic) },
+      ...(i.accepted && {
+        accepted: { userId: i.accepted.userId, boxPublic: fromB64u(i.accepted.boxPublic), signPublic: fromB64u(i.accepted.signPublic) },
       }),
     })),
   };
@@ -224,6 +270,8 @@ export class Keyring {
   private readonly conflicts = new Set<string>();
   private readonly vaultConflicts = new Set<string>();
   private saving: Promise<unknown> = Promise.resolve();
+  /** Fields this client does not know, kept from what it read. */
+  private extras: Extras;
   /** Also told about every save's disagreements, including saves made
    * inside other calls (sharing calls, the engine's owner duties). */
   onConflicts: ((r: { conflicts: string[]; vaultConflicts: string[] }) => void) | null = null;
@@ -239,7 +287,9 @@ export class Keyring {
     readonly pins: Map<string, Pin>,
     readonly vaults: Map<string, OwnerPin>,
     readonly invites: Map<string, InviteSecret>,
-  ) {}
+  ) {
+    this.extras = extrasOf(base);
+  }
 
   /** `seen` remembers the newest version on this device, so that the server
    * cannot later hand out an older keyring (`KeyringRollbackError`). */
@@ -299,7 +349,7 @@ export class Keyring {
     for (let attempt = 1; ; attempt++) {
       this.noteRemovedInvites();
       const next = this.version + 1;
-      const written = encode(this);
+      const written = encode(this, this.extras);
       const data = b64u(encrypt(this.key, te.encode(canonicalJson(written)), `keyring|${this.account.userId}|${next}`));
       try {
         await this.api.putKeyring(this.version, data);
@@ -330,7 +380,7 @@ export class Keyring {
   }
 
   private merge({ version, stored }: { version: number; stored: Encoded }): void {
-    const local = encode(this);
+    const local = encode(this, this.extras);
     const remote = decode(stored);
     mergeMap(this.pins, local.pins, this.base.pins, stored.pins, remote.pins, {
       agree: (a, b) => a.boxPublic === b.boxPublic && a.signPublic === b.signPublic,
@@ -363,6 +413,20 @@ export class Keyring {
         });
       }
     }
+    // This client never changes fields it does not know, so the stored ones
+    // are the newest for every entry the server holds.
+    const theirs = extrasOf(stored);
+    const take = (mine: Map<string, Extra>, remote: Map<string, Extra>, ids: Iterable<string>) => {
+      for (const id of ids) {
+        const r = remote.get(id);
+        if (r) mine.set(id, r);
+        else mine.delete(id);
+      }
+    };
+    take(this.extras.pins, theirs.pins, Object.keys(stored.pins));
+    take(this.extras.vaults, theirs.vaults, Object.keys(stored.vaults));
+    take(this.extras.invites, theirs.invites, Object.keys(stored.invites));
+    this.extras.top = theirs.top;
     this.base = stored;
     this.version = version;
   }
