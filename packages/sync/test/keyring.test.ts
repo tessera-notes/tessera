@@ -618,51 +618,125 @@ describe("keyring", () => {
     }
   });
 
-  it("load reads a keyring saved under a previous key and re-saves it", async () => {
+  it("a keyring blob under a previous key is refused", async () => {
     const [a] = await twoDevices();
-    const seen = new MemoryKeyringVersionStore();
-    const ring = await Keyring.load(a.api, a, seen);
-    const friend = someKeys();
-    ring.pin("friend", friend, "invite");
+    const ring = await Keyring.load(a.api, a);
+    ring.pin("friend", someKeys(), "invite");
     await ring.save();
     const keyOf = async (boxPrivate: Uint8Array) =>
       (await import("libsodium-wrappers-sumo")).default.crypto_generichash(32, te.encode("tessera-keyring-v1"), boxPrivate);
     const oldKey = await keyOf(a.keys.boxPrivate);
-
     await a.replaceKeys("sharing test password", "a new keyring password");
-    await a.replaceKeys("a new keyring password", "a newer keyring password");
-    expect(a.previousKeys).toHaveLength(2);
-    const loaded = await Keyring.load(a.api, a, seen);
-    expect(loaded.pins.get("friend")).toEqual(ring.pins.get("friend"));
-    // Saved again under the current key, as the next version.
-    const blob = await a.api.getKeyring();
-    expect(blob.version).toBe(2);
-    expect(loaded.loadedVersion).toBe(2);
-    expect(await seen.get()).toBe(2);
-    const sealed = fromB64u(blob.data!);
-    expect(() => decrypt(oldKey, sealed, `keyring|${a.userId}|2`)).toThrow(DecryptError);
-    const plain = JSON.parse(td.decode(decrypt(await keyOf(a.keys.boxPrivate), sealed, `keyring|${a.userId}|2`)));
-    expect(Object.keys(plain.pins)).toEqual(["friend"]);
+    expect(a.previousKeys).toHaveLength(1);
+    const version = (await a.api.getKeyring()).version;
 
-    // Loaded again: nothing to re-save.
-    await Keyring.load(a.api, a, seen);
-    expect((await a.api.getKeyring()).version).toBe(2);
-    // The rollback floor still holds.
-    const replayed = hostile(a, (k) => {
-      k.version = 1;
-      k.data = b64u(encrypt(oldKey, te.encode(canonicalJson({ invites: {}, pins: {}, vaults: {} })), `keyring|${a.userId}|1`));
-    });
-    await expect(Keyring.load(replayed.api, { ...replayed, previousKeys: a.previousKeys } as SyncAccount, seen)).rejects.toThrow(
-      KeyringRollbackError,
-    );
-
-    // Another device logging in with the new password reads it too.
-    const again = await SyncAccount.logIn(new SyncApi(server.url), a.email, "a newer keyring password", { name: "third", platform: "test" });
-    expect((await Keyring.load(again.api, again)).pins.get("friend")).toMatchObject(friend);
-
-    // Data made with a key this account never held still does not open.
-    await a.api.putKeyring(2, b64u(encrypt(randomBytes(32), te.encode("{}"), `keyring|${a.userId}|3`)));
+    // The lost device's box key, with the server, makes a newer keyring:
+    // only the current keys open one.
+    const forged = { invites: {}, pins: {}, vaults: { planted: { ownerId: "thief", ownerSignPublic: b64u(randomBytes(32)) } } };
+    await a.api.putKeyring(version, b64u(encrypt(oldKey, te.encode(canonicalJson(forged)), `keyring|${a.userId}|${version + 1}`)));
     await expect(Keyring.load(a.api, a)).rejects.toThrow(DecryptError);
+    // Nor does a save merge it in.
+    const current = await keyOf(a.keys.boxPrivate);
+    await a.api.putKeyring(version + 1, b64u(encrypt(current, te.encode(canonicalJson({ invites: {}, pins: {}, vaults: {} })), `keyring|${a.userId}|${version + 2}`)));
+    const loaded = await Keyring.load(a.api, a);
+    await a.api.putKeyring(version + 2, b64u(encrypt(oldKey, te.encode(canonicalJson(forged)), `keyring|${a.userId}|${version + 3}`)));
+    loaded.pin("other", someKeys(), "invite");
+    await expect(loaded.save()).rejects.toThrow(DecryptError);
+    expect(loaded.pinFor("planted")).toBeUndefined();
+  });
+
+  it("replaceKeys re-encrypts the keyring atomically", async () => {
+    const a = await newUser(server, "keyring");
+    let writeMeanwhile = 0;
+    let keyPosts = 0;
+    const f: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/keys")) {
+        keyPosts++;
+        // Another device writes the keyring after it was read for the
+        // replacement, before the replacement reaches the server.
+        if (writeMeanwhile > 0) {
+          writeMeanwhile--;
+          const other = await Keyring.load(b.api, b);
+          other.pin(`late-${keyPosts}`, someKeys(), "chain");
+          await other.save();
+        }
+      }
+      return fetch(input, init);
+    };
+    const replacing = await session(a, f);
+    const b = await session(a);
+
+    const ring = await Keyring.load(a.api, a);
+    const friend = someKeys();
+    ring.pin("friend", friend, "invite");
+    ring.advancePin("friend", someKeys());
+    ring.vaults.set("v1", owner("friend"));
+    ring.invites.set("i1", invite("v1"));
+    await ring.save();
+    const sodium = (await import("libsodium-wrappers-sumo")).default;
+    const raw = async (account: SyncAccount) => {
+      const key = sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), account.keys.boxPrivate);
+      const blob = await account.api.getKeyring();
+      return { version: blob.version, plain: JSON.parse(td.decode(decrypt(key, fromB64u(blob.data!), `keyring|${account.userId}|${blob.version}`))) };
+    };
+    // A field this client does not know survives too.
+    const before = await raw(a);
+    before.plain.future = { kept: true };
+    const key = sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), a.keys.boxPrivate);
+    await a.api.putKeyring(before.version, b64u(encrypt(key, te.encode(canonicalJson(before.plain)), `keyring|${a.userId}|${before.version + 1}`)));
+    const seen = new MemoryKeyringVersionStore();
+
+    // Twice the keyring moves on between read and replace: the replacement
+    // reads it again each time and carries the newest.
+    writeMeanwhile = 2;
+    await replacing.replaceKeys("sharing test password", "a new keyring password", seen);
+    expect(keyPosts).toBe(3);
+    const after = await raw(replacing);
+    expect(after.version).toBe(before.version + 4);
+    expect(await seen.get()).toBe(after.version);
+    expect(after.plain).toEqual({ ...before.plain, pins: { ...before.plain.pins, ...after.plain.pins } });
+    expect(Object.keys(after.plain.pins).sort()).toEqual(["friend", "late-1", "late-2"]);
+    expect(after.plain.future).toEqual({ kept: true });
+
+    // The new keys open it at once, here and on a device logging in again.
+    for (const account of [
+      replacing,
+      await SyncAccount.logIn(new SyncApi(server.url), a.email, "a new keyring password", { name: "again", platform: "test" }),
+    ]) {
+      const loaded = await Keyring.load(account.api, account);
+      expect(loaded.pins.get("friend")).toEqual(ring.pins.get("friend"));
+      expect(loaded.pinFor("v1")).toEqual(ring.pinFor("v1"));
+      expect(loaded.invites.get("i1")).toEqual(ring.invites.get("i1"));
+    }
+    // The old keys no longer do.
+    const withOldKeys = { userId: replacing.userId, api: replacing.api, keys: replacing.previousKeys[0]! } as SyncAccount;
+    await expect(Keyring.load(replacing.api, withOldKeys)).rejects.toThrow(DecryptError);
+  });
+
+  it("replaceKeys gives up when the keyring keeps moving, and changes nothing", async () => {
+    const a = await newUser(server, "keyring");
+    const b = await session(a);
+    const f: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/keys")) {
+        const other = await Keyring.load(b.api, b);
+        other.pin(`late-${randomBytes(4).join("")}`, someKeys(), "chain");
+        await other.save();
+      }
+      return fetch(input, init);
+    };
+    const replacing = await session(a, f);
+    await (await Keyring.load(a.api, a)).save();
+    const keys = replacing.keys;
+    const error = await replacing.replaceKeys("sharing test password", "a new keyring password").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SyncApiError);
+    expect((error as SyncApiError).code).toBe("stale");
+    expect(replacing.keys).toBe(keys);
+    expect(replacing.previousKeys).toEqual([]);
+    expect((await a.api.me()).signPublic).toBe(b64u(keys.signPublic));
+    // With no keyring stored, none is sent.
+    const fresh = await newUser(server, "keyring");
+    await fresh.replaceKeys("sharing test password", "a new keyring password");
+    expect((await fresh.api.getKeyring()).version).toBe(0);
   });
 
   it("safety code is stable and short", () => {

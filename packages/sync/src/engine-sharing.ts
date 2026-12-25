@@ -108,20 +108,22 @@ export async function loadEngineKeys(
 /** An owner device's duties on each sync: make the new epoch the vault waits
  * for (after a transfer to this account, a removal whose rotation did not
  * happen, or a member's `rekey`), then add the members who accepted invites.
- * `changed` says the keys must be loaded again; `notices` are members' key
- * changes the keyring's pins followed. Needs a freshly loaded keyring. */
+ * `changed` says the keys must be loaded again. Members' key changes the
+ * keyring's pins followed are added to `notices` (kept by the caller even
+ * when this throws) and returned as `notices` too. Needs a freshly loaded
+ * keyring. */
 export async function ownerDuties(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
+  notices: KeyNotice[],
 ): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[]; notices: KeyNotice[] }> {
   // While the chain names this owner's previous key, the current key signs
   // nothing there: the vault's rekey comes first.
   if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys || keys.awaitingRekey) {
-    return { changed: false, warnings: [], keyChanges: [], notices: [] };
+    return { changed: false, warnings: [], keyChanges: [], notices };
   }
-  const notices: KeyNotice[] = [];
   let current = keys;
   if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current, notices);
   const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);

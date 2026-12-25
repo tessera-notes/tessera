@@ -746,7 +746,7 @@ describe("SyncEngine with roles", () => {
     // While the member waits, the owner makes a new epoch (sealed to the
     // members only) and writes with it from a device that activates no one.
     const { ring, keys } = await ownerKeys(owner, vaultId);
-    const rotated = await rotateEpoch(owner.account.api, owner.account, ring, keys);
+    const rotated = await rotateEpoch(owner.account.api, owner.account, ring, keys, []);
     expect(rotated.currentEpoch).toBe(2);
     const phone = await device(server, user, "Owner phone");
     engines.push(phone);
@@ -778,7 +778,7 @@ describe("SyncEngine with roles", () => {
     const log: string[] = [];
     const { member } = await invitee(owner, vaultId, "editor", logging(log));
     const { ring, keys } = await ownerKeys(owner, vaultId);
-    await rotateEpoch(owner.account.api, owner.account, ring, keys);
+    await rotateEpoch(owner.account.api, owner.account, ring, keys, []);
     const phone = await device(server, user, "Owner phone");
     engines.push(phone);
     await joinRemote(phone, vaultId);
@@ -961,7 +961,7 @@ describe("SyncEngine with roles", () => {
     expect(await owner.adapter.read("mine.md")).toBe("the member's note\n");
 
     const { ring, keys } = await ownerKeys(owner, vaultId);
-    await removeMember(owner.account.api, owner.account, ring, keys, member.account.userId);
+    await removeMember(owner.account.api, owner.account, ring, keys, member.account.userId, []);
     await owner.vault.create("after.md", "written after the removal\n");
     await owner.engine!.syncNow();
     const stateBefore = JSON.stringify(await member.state.load(vaultId));
@@ -1061,7 +1061,7 @@ describe("SyncEngine with roles", () => {
     expect(pinBefore?.ownerId).toBe(owner.account.userId);
 
     const { ring, keys } = await ownerKeys(owner, vaultId);
-    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId);
+    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId, []);
     // The old owner is an editor now and waits for the new owner's key.
     await owner.vault.create("old-owner.md", "written while waiting\n");
     await owner.engine!.syncNow();
@@ -1098,7 +1098,7 @@ describe("SyncEngine with roles", () => {
     const { member } = await invitee(owner, vaultId, "editor");
     await owner.engine!.syncNow();
     const { ring, keys } = await ownerKeys(owner, vaultId);
-    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId);
+    await transferOwnership(owner.account.api, owner.account, ring, keys, member.account.userId, []);
     await owner.vault.create("one.md", "one\n");
     await owner.vault.create("two.md", "two\n");
     await owner.engine!.syncNow();
@@ -1269,7 +1269,7 @@ describe("SyncEngine with roles", () => {
     // Another owner device rotates after this one loaded its keys.
     rotateFirst = async () => {
       const { ring, keys } = await ownerKeys(phone, vaultId);
-      await rotateEpoch(phone.account.api, phone.account, ring, keys);
+      await rotateEpoch(phone.account.api, phone.account, ring, keys, []);
     };
     await owner.vault.create("after.md", "written after the rotation\n");
     await owner.engine!.syncNow();

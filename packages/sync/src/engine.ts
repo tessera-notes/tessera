@@ -14,7 +14,15 @@ import {
   ownerDuties,
   RemovedError,
 } from "./engine-sharing";
-import { KeyChangedError, Keyring, MemoryKeyringVersionStore, safetyCode, type KeyringVersionStore, type PublicKeys } from "./keyring";
+import {
+  KeyChangedError,
+  Keyring,
+  MemoryKeyringVersionStore,
+  safetyCode,
+  type KeyNotice,
+  type KeyringVersionStore,
+  type PublicKeys,
+} from "./keyring";
 import {
   conflictCopyPath,
   isMergeable,
@@ -230,6 +238,9 @@ export class SyncEngine {
   /** Keys given to the constructor, not yet checked against the state. */
   private keysUnchecked: boolean;
   private warnings: string[] = [];
+  /** Members' key changes this device's keyring pins followed, oldest
+   * first: each change once. */
+  readonly keyNotices: KeyNotice[] = [];
   private shownWarnings = new Set<string>();
   private removed = false;
   private readonly now: () => number;
@@ -701,7 +712,7 @@ export class SyncEngine {
     let changed = false;
     try {
       let keyChanges;
-      ({ warnings, changed, keyChanges } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys));
+      ({ warnings, changed, keyChanges } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys, this.keyNotices));
       for (const k of keyChanges) this.keyChanged(k.userId, k, k.email);
     } catch (e) {
       if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401)) throw e;

@@ -15,6 +15,7 @@ import {
   fromB64u,
   sha256,
   sodiumReady,
+  type UserKeys,
 } from "./crypto";
 import type { Role } from "./records";
 import type { OwnerPin } from "./vault-keys";
@@ -206,18 +207,22 @@ function fromRecord<A, B>(record: Record<string, A>, f: (a: A) => B): Map<string
   return new Map(Object.entries(record).map(([k, v]) => [k, f(v)]));
 }
 
+function encodePin(p: Pin): Encoded["pins"][string] {
+  return {
+    at: p.at,
+    boxPublic: b64u(p.boxPublic),
+    ...(p.previous?.length && {
+      previous: p.previous.map((k) => ({ boxPublic: b64u(k.boxPublic), signPublic: b64u(k.signPublic) })),
+    }),
+    signPublic: b64u(p.signPublic),
+    via: p.via,
+  };
+}
+
 function encode(c: Contents, x: Extras = noExtras()): Encoded {
   return {
     ...x.top,
-    pins: mapValues(c.pins, x.pins, (p) => ({
-      at: p.at,
-      boxPublic: b64u(p.boxPublic),
-      ...(p.previous?.length && {
-        previous: p.previous.map((k) => ({ boxPublic: b64u(k.boxPublic), signPublic: b64u(k.signPublic) })),
-      }),
-      signPublic: b64u(p.signPublic),
-      via: p.via,
-    })),
+    pins: mapValues(c.pins, x.pins, encodePin),
     vaults: mapValues(c.vaults, x.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
     invites: mapValues(c.invites, x.invites, (i) => ({
       ...(i.accepted && {
@@ -268,22 +273,24 @@ function decode(e: Encoded): Contents {
   };
 }
 
-/** Fetch and decrypt the stored keyring with the first of `keys` that opens
- * it (`stale` says it was not the first); version 0 is an empty one. A
- * version below `floor` or the newest one in `seen` is refused. A device with
- * no history (a new one, or without a store) cannot detect such a rollback. */
+/** Fetch and decrypt the stored keyring; version 0 is an empty one. A version
+ * below `floor` or the newest one in `seen` is refused. A device with no
+ * history (a new one, or without a store) cannot detect such a rollback.
+ * Only the current keys' key opens it: a key replacement stores it
+ * re-encrypted (`reencryptKeyring`), and a previous key, which a lost device
+ * still holds, must never vouch for its contents. */
 async function read(
   api: SyncApi,
   account: SyncAccount,
-  keys: Uint8Array[],
+  key: Uint8Array,
   seen: KeyringVersionStore | undefined,
   floor = 0,
-): Promise<{ version: number; stored: Encoded; stale: boolean }> {
+): Promise<{ version: number; stored: Encoded }> {
   // Asked before fetching: a save running meanwhile must not look like a rollback.
   const newest = Math.max(floor, (await seen?.get()) ?? 0);
   const { version, data } = await api.getKeyring();
   if (version < newest) throw new KeyringRollbackError(version, newest);
-  if (version === 0) return { version, stored: { pins: {}, vaults: {}, invites: {} }, stale: false };
+  if (version === 0) return { version, stored: { pins: {}, vaults: {}, invites: {} } };
   let sealed: Uint8Array;
   try {
     if (data === null) throw new Error("no data");
@@ -292,24 +299,33 @@ async function read(
     throw new DecryptError("The keyring is malformed");
   }
   // Only this account can make data that decrypts, so its shape is trusted.
-  const ad = `keyring|${account.userId}|${version}`;
-  let plain: Uint8Array | undefined;
-  let used = 0;
-  for (; used < keys.length && !plain; used++) {
-    try {
-      plain = decrypt(keys[used]!, sealed, ad);
-    } catch (e) {
-      if (!(e instanceof DecryptError)) throw e;
-    }
-  }
-  if (!plain) throw new DecryptError();
+  const plain = decrypt(key, sealed, `keyring|${account.userId}|${version}`);
   const stored = JSON.parse(new TextDecoder().decode(plain)) as Encoded;
   await seen?.set(version);
-  return { version, stored, stale: used > 1 };
+  return { version, stored };
 }
 
 /** The keyring key of a box private key. */
 const keyringKey = (boxPrivate: Uint8Array) => sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), boxPrivate);
+
+/** The stored keyring re-encrypted for `newKeys` as its next version, for a
+ * key replacement to store along with the new keys; null when there is none
+ * (version 0). It is read with the account's current keys, never behind
+ * `seen`, and its contents, fields this client does not know included, are
+ * kept as they are. */
+export async function reencryptKeyring(
+  api: SyncApi,
+  account: SyncAccount,
+  newKeys: Pick<UserKeys, "boxPrivate">,
+  seen?: KeyringVersionStore,
+): Promise<{ version: number; data: string } | null> {
+  await sodiumReady();
+  const { version, stored } = await read(api, account, keyringKey(account.keys.boxPrivate), seen);
+  if (version === 0) return null;
+  const next = version + 1;
+  const plain = te.encode(canonicalJson(stored));
+  return { version: next, data: b64u(encrypt(keyringKey(newKeys.boxPrivate), plain, `keyring|${account.userId}|${next}`)) };
+}
 
 const sameEntry = (a: unknown, b: unknown) =>
   a === undefined || b === undefined ? a === b : canonicalJson(a) === canonicalJson(b);
@@ -356,9 +372,7 @@ export class Keyring {
   private constructor(
     private readonly api: SyncApi,
     private readonly account: SyncAccount,
-    /** The current key, which writes, then those of the previous keys,
-     * newest first, which only read. */
-    private readonly keys: Uint8Array[],
+    private readonly key: Uint8Array,
     private readonly seen: KeyringVersionStore | undefined,
     private version: number,
     /** What the server held at `version`: the base of the next merge. */
@@ -371,19 +385,13 @@ export class Keyring {
   }
 
   /** `seen` remembers the newest version on this device, so that the server
-   * cannot later hand out an older keyring (`KeyringRollbackError`). The
-   * keyring is encrypted with a key derived from the account's box key; one
-   * still under a previous key (written before the keys were replaced) is
-   * read with it and saved again under the current key before returning. */
+   * cannot later hand out an older keyring (`KeyringRollbackError`). */
   static async load(api: SyncApi, account: SyncAccount, seen?: KeyringVersionStore): Promise<Keyring> {
     await sodiumReady();
-    const keys = [account.keys, ...[...(account.previousKeys ?? [])].reverse()].map((k) => keyringKey(k.boxPrivate));
-    const { version, stored, stale } = await read(api, account, keys, seen);
+    const key = keyringKey(account.keys.boxPrivate);
+    const { version, stored } = await read(api, account, key, seen);
     const c = decode(stored);
-    const ring = new Keyring(api, account, keys, seen, version, stored, c.pins, c.vaults, c.invites);
-    // Nothing changed here, so a merge on the way finds no disagreement.
-    if (stale) await ring.save();
-    return ring;
+    return new Keyring(api, account, key, seen, version, stored, c.pins, c.vaults, c.invites);
   }
 
   /** The version this keyring was read or last written as. */
@@ -427,6 +435,21 @@ export class Keyring {
     return { userId, old: publicOnly(pinned), new: publicOnly(keys), at };
   }
 
+  /** Undo `advancePin` for a save that failed, so that the next check finds
+   * the change, and its notice, again: the pin goes back to `before` only if
+   * it still holds the `advanced` keys and the stored keyring, as last read,
+   * still holds `before`. Otherwise the change is kept: it is stored, or
+   * merged with another device's, and moving it back would write an old key
+   * over a newer one. */
+  revertPin(userId: string, before: Pin, advanced: PublicKeys): void {
+    const now = this.pins.get(userId);
+    if (!now || !sameKeys(now, advanced)) return;
+    const stored = Object.hasOwn(this.base.pins, userId) ? this.base.pins[userId] : undefined;
+    const known = stored && Object.fromEntries(Object.entries(stored).filter(([k]) => KNOWN.pins.includes(k)));
+    if (!known || canonicalJson(known) !== canonicalJson(encodePin(before))) return;
+    this.pins.set(userId, before);
+  }
+
   /** Record a vault this account owns, so that no invite can name another
    * owner for it. `signPublic` is the owner key its verified chain names:
    * one of this account's previous keys while the vault waits for its
@@ -459,12 +482,12 @@ export class Keyring {
       this.noteRemovedInvites();
       const next = this.version + 1;
       const written = encode(this, this.extras);
-      const data = b64u(encrypt(this.keys[0]!, te.encode(canonicalJson(written)), `keyring|${this.account.userId}|${next}`));
+      const data = b64u(encrypt(this.key, te.encode(canonicalJson(written)), `keyring|${this.account.userId}|${next}`));
       try {
         await this.api.putKeyring(this.version, data);
       } catch (e) {
         if (!(e instanceof SyncApiError && e.code === "stale") || attempt === SAVE_ATTEMPTS) throw e;
-        this.merge(await read(this.api, this.account, this.keys, this.seen, this.version));
+        this.merge(await read(this.api, this.account, this.key, this.seen, this.version));
         continue;
       }
       this.version = next;

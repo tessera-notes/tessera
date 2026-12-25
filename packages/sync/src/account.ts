@@ -17,6 +17,7 @@ import {
   wrapNextKey,
   type UserKeys,
 } from "./crypto";
+import { reencryptKeyring, type KeyringVersionStore } from "./keyring";
 import type { DeviceInput } from "./protocol";
 
 /** Device-local secret storage (system keystore on each platform). */
@@ -27,6 +28,10 @@ export interface SecretStore {
 }
 
 export const ACCOUNT_SECRET = "tessera-sync-account";
+
+/** How many times a key replacement reads the keyring again when another
+ * device wrote it meanwhile. */
+const KEYRING_ATTEMPTS = 3;
 
 export type AccountState = "active" | "signed-out";
 
@@ -264,10 +269,17 @@ export class SyncAccount {
   /** Replace the account keys after a lost device: the committed next key
    * becomes the sign key, with a new box pair, a new next key and new
    * recovery words, all under a new password; the current keys join the
-   * previous keys. Every other device of the account is signed out. The
-   * caller saves the account afterwards, and gets the old keys to finish
-   * the vaults with. */
-  async replaceKeys(currentPassword: string, newPassword: string): Promise<{ recoveryWords: string[]; old: UserKeys }> {
+   * previous keys. The keyring is re-encrypted for the new keys and stored
+   * with them in the same step (read never behind `keyringSeen`); a keyring
+   * written meanwhile by another device is read again, at most
+   * `KEYRING_ATTEMPTS` times in all. Every other device of the account is
+   * signed out. The caller saves the account afterwards, and gets the old
+   * keys to finish the vaults with. */
+  async replaceKeys(
+    currentPassword: string,
+    newPassword: string,
+    keyringSeen?: KeyringVersionStore,
+  ): Promise<{ recoveryWords: string[]; old: UserKeys }> {
     // The server can only compare derived keys, which a new salt changes.
     if (currentPassword === newPassword) throw new Error("The new password must differ from the current one");
     const { masterKey, authKey } = await this.derive(currentPassword);
@@ -289,15 +301,22 @@ export class SyncAccount {
     if (tooBig(request.encPreviousKeys) || tooBig(request.encPreviousKeysRecovery)) {
       throw new Error("This account has replaced its keys too many times");
     }
-    try {
-      await this.api.replaceKeys({ authKey: b64u(authKey), ...request });
-    } catch (e) {
-      // Refused for certain: nothing changed.
-      if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) throw e;
-      // The answer may have been lost after the server took the new keys:
-      // this session survives a replacement, so ask which keys it holds.
-      const me = await this.api.me().catch(() => null);
-      if (me?.signPublic !== b64u(keys.signPublic) || me.nextSignHash !== request.nextSignHash) throw e;
+    for (let attempt = 1; ; attempt++) {
+      const keyring = await reencryptKeyring(this.api, this, keys, keyringSeen);
+      try {
+        await this.api.replaceKeys({ authKey: b64u(authKey), ...request, ...(keyring && { keyring }) });
+      } catch (e) {
+        // Another device wrote the keyring since it was read: nothing changed.
+        if (e instanceof SyncApiError && e.code === "stale" && attempt < KEYRING_ATTEMPTS) continue;
+        // Refused for certain: nothing changed.
+        if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) throw e;
+        // The answer may have been lost after the server took the new keys:
+        // this session survives a replacement, so ask which keys it holds.
+        const me = await this.api.me().catch(() => null);
+        if (me?.signPublic !== b64u(keys.signPublic) || me.nextSignHash !== request.nextSignHash) throw e;
+      }
+      if (keyring) await keyringSeen?.set(keyring.version);
+      break;
     }
     this.keys = keys;
     this.previousKeys = previous;

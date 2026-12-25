@@ -218,7 +218,7 @@ async function runSeed(seed: number) {
     trace(`${d.name} removes ${u.name}`);
     await again(async () => {
       const { ring, keys } = await ownerKeys(d);
-      await removeMember(d.account.api, d.account, ring, keys, u.devices[0]!.account.userId);
+      await removeMember(d.account.api, d.account, ring, keys, u.devices[0]!.account.userId, []);
     });
   };
   const invite = async (d: SimDevice, u: SimUser, role: "editor" | "reader") => {
@@ -289,7 +289,7 @@ async function runSeed(seed: number) {
           choices.push(async () => {
             trace(`${d.name} revokes ${u.name}'s invite`);
             const { ring, keys } = await ownerKeys(d);
-            await revokeInvite(d.account.api, d.account, ring, keys, parseInviteLink(u.link!).inviteId);
+            await revokeInvite(d.account.api, d.account, ring, keys, parseInviteLink(u.link!).inviteId, []);
             u.link = null;
           });
         }

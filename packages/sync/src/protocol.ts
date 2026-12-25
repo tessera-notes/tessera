@@ -82,6 +82,9 @@ export interface ReplaceKeysRequest {
   encNextKeyRecovery: string;
   encPreviousKeys: string;
   encPreviousKeysRecovery: string;
+  /** The keyring re-encrypted for the new keys, as the next version of the
+   * stored one; required when there is one. */
+  keyring?: { version: number; data: string };
 }
 
 export interface Me {

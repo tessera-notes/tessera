@@ -25,7 +25,7 @@ import {
   sign,
   sodiumReady,
 } from "./crypto";
-import { inHistory, KeyChangedError, type AcceptedKeys, type KeyNotice, type Keyring, type PublicKeys } from "./keyring";
+import { inHistory, KeyChangedError, type AcceptedKeys, type KeyNotice, type Keyring, type Pin, type PublicKeys } from "./keyring";
 import type { InviteAcceptance, InviteRole, InviteSummary, VaultSummary } from "./protocol";
 import {
   EPOCH_DOMAIN,
@@ -819,15 +819,19 @@ function rekeyedFrom(keys: VaultKeys, userId: string, m: VaultMember): PublicKey
  * history pass as waiting (that vault's owner has not recorded the change
  * yet), and the pin stays. A member whose chain reached its current keys
  * from the pinned ones through verified `rekey` records moves the pin
- * forward, with a notice. Any other difference throws `KeyChangedError`
- * before anything changes. Members not pinned yet are pinned from the chain,
- * and the keyring saved when anything changed. Returns the notices. */
+ * forward. Any other difference throws `KeyChangedError` before anything
+ * changes. Members not pinned yet are pinned from the chain, and the keyring
+ * saved when anything changed. A notice for each pin moved forward is added
+ * to `notices` once the keyring holding it is saved, before the check after
+ * the save (which may still throw); a failed save moves the pins back, so
+ * the next check finds the change and its notice again. */
 async function checkPins(
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
+  notices: KeyNotice[],
   members: Map<string, VaultMember> = keys.members,
-): Promise<KeyNotice[]> {
+): Promise<void> {
   const others = [...members].filter(([userId]) => userId !== account.userId);
   const accepted = (userId: string, m: VaultMember) => {
     const p = keyring.pins.get(userId);
@@ -843,18 +847,24 @@ async function checkPins(
     // Keys the chain held after the pinned ones, oldest first.
     advances.push([userId, m, earlier.slice(0, from).reverse()]);
   }
-  const notices: KeyNotice[] = [];
+  const moved: { before: Pin; notice: KeyNotice }[] = [];
   for (const [userId, m, between] of advances) {
+    const before = keyring.pins.get(userId)!;
     const notice = keyring.advancePin(userId, publicKeys(m), between);
-    if (notice) notices.push(notice);
+    if (notice) moved.push({ before, notice });
   }
   let pinned = advances.length > 0;
   for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") pinned = true;
-  if (!pinned) return notices;
-  await keyring.save();
+  if (!pinned) return;
+  try {
+    await keyring.save();
+  } catch (e) {
+    for (const { before, notice } of moved) keyring.revertPin(notice.userId, before, notice.new);
+    throw e;
+  }
+  notices.push(...moved.map((x) => x.notice));
   // The merge keeps a pin another device made meanwhile: check again.
   for (const [userId, m] of others) if (!accepted(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
-  return notices;
 }
 
 /** Reload the keys with the keyring's pin, as owner, never behind `floor`:
@@ -893,13 +903,13 @@ const ROTATION_ATTEMPTS = 3;
  * there, at most `ROTATION_ATTEMPTS` times in all. Returns the reloaded keys,
  * fit for writing. Allowed while `needsRotation`, which it clears. A pin
  * moved forward by a member's verified `rekey` adds its notice to
- * `notices`. */
+ * `notices`, which the caller keeps even when this throws. */
 export async function rotateEpoch(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
-  notices: KeyNotice[] = [],
+  notices: KeyNotice[],
 ): Promise<VaultKeys> {
   await sodiumReady();
   requireOwner(account, keys, false);
@@ -910,7 +920,7 @@ export async function rotateEpoch(
   for (let attempt = 1; attempt <= ROTATION_ATTEMPTS; attempt++) {
     const epoch = newestEpoch(current) + 1;
     const recipients = current.members;
-    notices.push(...(await checkPins(account, keyring, current)));
+    await checkPins(account, keyring, current, notices);
     const key = randomBytes(32);
     const sealed = [...recipients]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -979,7 +989,7 @@ export async function removeMember(
   keyring: Keyring,
   keys: VaultKeys,
   userId: string,
-  notices: KeyNotice[] = [],
+  notices: KeyNotice[],
 ): Promise<VaultKeys> {
   await sodiumReady();
   // A vault already waiting for a rotation may still lose members: the
@@ -987,7 +997,7 @@ export async function removeMember(
   requireOwner(account, keys, false);
   const member = otherMember(account, keys, userId);
   // Refuse before the record if the rotation could not seal to everyone left.
-  notices.push(...(await checkPins(account, keyring, keys, new Map([...keys.members].filter(([id]) => id !== userId)))));
+  await checkPins(account, keyring, keys, notices, new Map([...keys.members].filter(([id]) => id !== userId)));
   const record = await appendChange(api, account, keys, "remove", userId, member, member.role);
   // If anything below fails, the removal stands without its rotation. The
   // removed member still holds the newest key, so every load reports
@@ -1019,7 +1029,7 @@ export async function revokeInvite(
   keyring: Keyring,
   keys: VaultKeys,
   inviteId: string,
-  notices: KeyNotice[] = [],
+  notices: KeyNotice[],
 ): Promise<VaultKeys> {
   await sodiumReady();
   const vaultId = keys.vaultId;
@@ -1028,7 +1038,7 @@ export async function revokeInvite(
   requireOwner(account, keys, !stored?.revoking);
   if (stored && stored.vaultId !== vaultId) throw new Error("That invite is for another vault.");
   const fresh = await reloadOwnerKeys(api, account, vaultId, keyring.pinFor(vaultId), keys);
-  notices.push(...(await checkPins(account, keyring, fresh)));
+  await checkPins(account, keyring, fresh, notices);
   // Marked and stored first, so that no owner device activates it meanwhile
   // and the entry stays to retry from until the new epoch exists. Saved even
   // when already marked: an earlier save of the mark may have failed.
@@ -1080,13 +1090,13 @@ export async function transferOwnership(
   keyring: Keyring,
   keys: VaultKeys,
   toUserId: string,
-  notices: KeyNotice[] = [],
+  notices: KeyNotice[],
 ): Promise<void> {
   await sodiumReady();
   requireOwner(account, keys, true);
   const member = otherMember(account, keys, toUserId);
   if (member.role !== "editor") throw new Error("Only an editor can become the vault's owner.");
-  notices.push(...(await checkPins(account, keyring, keys, new Map([[toUserId, member]]))));
+  await checkPins(account, keyring, keys, notices, new Map([[toUserId, member]]));
   // Only this account's devices could activate or revoke them afterwards,
   // and as a former owner they no longer may: the invites would be stranded.
   if ([...keyring.invites.values()].some((i) => i.vaultId === keys.vaultId)) {

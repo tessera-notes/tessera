@@ -32,6 +32,7 @@ import {
   type DeletedEntry,
   type DeviceInfo,
   type InviteRole,
+  type KeyNotice,
   type Keyring,
   type MemberInfo,
   type RejectedChange,
@@ -161,6 +162,9 @@ export class SyncController {
   vaultKeys = $state.raw<VaultKeys | null>(null);
   /** Keyring disagreements and changed keys, newest first. */
   sharingWarnings = $state.raw<SharingWarning[]>([]);
+  /** Members' key changes the keyring's pins followed in sharing calls made
+   * here, oldest first. */
+  keyNotices = $state.raw<KeyNotice[]>([]);
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -719,12 +723,27 @@ export class SyncController {
     await this.sharing(({ account, keys }) => changeRole(account.api, account, keys, userId, role));
   }
 
+  /** Run `fn` with a list for the key-change notices it raises, kept in
+   * `keyNotices` even when it throws. */
+  private async noting<T>(fn: (notices: KeyNotice[]) => Promise<T>): Promise<T> {
+    const notices: KeyNotice[] = [];
+    try {
+      return await fn(notices);
+    } finally {
+      if (notices.length > 0) this.keyNotices = [...this.keyNotices, ...notices];
+    }
+  }
+
   async removeMember(userId: string): Promise<void> {
-    await this.sharing(({ account, keyring, keys }) => removeMember(account.api, account, keyring, keys, userId));
+    await this.sharing(({ account, keyring, keys }) =>
+      this.noting((notices) => removeMember(account.api, account, keyring, keys, userId, notices)),
+    );
   }
 
   async makeOwner(userId: string): Promise<void> {
-    await this.sharing(({ account, keyring, keys }) => transferOwnership(account.api, account, keyring, keys, userId));
+    await this.sharing(({ account, keyring, keys }) =>
+      this.noting((notices) => transferOwnership(account.api, account, keyring, keys, userId, notices)),
+    );
   }
 
   /** Revoke an invite. If it does not finish, the keyring keeps it marked
@@ -733,7 +752,7 @@ export class SyncController {
     this.unfinishedRevocations.add(inviteId);
     const done = await this.sharing(async ({ account, keyring, keys }) => {
       try {
-        await revokeInvite(account.api, account, keyring, keys, inviteId);
+        await this.noting((notices) => revokeInvite(account.api, account, keyring, keys, inviteId, notices));
       } catch (e) {
         // Retrying cannot help until the keys are sorted out with that
         // person. Dropped before the sync that follows, so that sync neither
@@ -775,7 +794,7 @@ export class SyncController {
           continue;
         }
         try {
-          await revokeInvite(account.api, account, keyring, engine.keys ?? keys, id);
+          await this.noting((notices) => revokeInvite(account.api, account, keyring, engine.keys ?? keys, id, notices));
           this.unfinishedRevocations.delete(id);
         } catch (e) {
           if (e instanceof KeyChangedError) {
