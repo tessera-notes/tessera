@@ -1563,7 +1563,10 @@ export class SyncEngine {
           this.lastEdit.delete(op.path);
           this.log(op.deleted ? "delete" : "upload", op.path);
           this.status.pending = Math.max(0, this.status.pending - 1);
-        } else if (r.error === "stale") {
+        } else if (r.error === "stale" || (r.error === "stale_epoch" && this.canReload())) {
+          // `stale_epoch`: another owner device made a new key after these
+          // keys loaded. The next round reloads them and writes under it.
+          if (r.error === "stale_epoch") this.keysFresh = false;
           stale.push(op.path);
         } else {
           this.fileErrors.set(op.path, `The server refused this file (${r.error})`);

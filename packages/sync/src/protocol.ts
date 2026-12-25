@@ -202,7 +202,7 @@ export interface CommitResult {
   seq?: number;
   version?: number;
   currentVersion?: number;
-  error?: "stale" | "forbidden" | "missing_blob" | "bad_epoch";
+  error?: "stale" | "forbidden" | "missing_blob" | "bad_epoch" | "stale_epoch";
 }
 
 export interface RemoteChange {

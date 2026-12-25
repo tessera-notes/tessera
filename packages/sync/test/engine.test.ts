@@ -1230,6 +1230,34 @@ describe("SyncEngine with roles", () => {
     expect(await vaultStatus(member, vaultId)).toBe("active");
   });
 
+  it("a commit refused for an older epoch reloads the keys and uploads under the newest", async () => {
+    let rotateFirst: (() => Promise<void>) | null = null;
+    const f: typeof fetch = async (input, init) => {
+      if ((init?.method ?? "GET") === "POST" && /\/commit$/.test(new URL(String(input)).pathname) && rotateFirst) {
+        const r = rotateFirst;
+        rotateFirst = null;
+        await r();
+      }
+      return fetch(input, init);
+    };
+    const { owner, vaultId, user } = await sharedVault({ "hello.md": "hi\n" }, f);
+    await owner.engine!.syncNow();
+    const phone = await device(server, user, "Owner phone");
+    engines.push(phone);
+    // Another owner device rotates after this one loaded its keys.
+    rotateFirst = async () => {
+      const { ring, keys } = await ownerKeys(phone, vaultId);
+      await rotateEpoch(phone.account.api, phone.account, ring, keys);
+    };
+    await owner.vault.create("after.md", "written after the rotation\n");
+    await owner.engine!.syncNow();
+    expect(rotateFirst).toBeNull();
+    expect(owner.engine!.status.errors).toEqual([]);
+    const after = (await owner.account.api.changes(vaultId, 0)).changes.filter((c) => c.version === 1).slice(-1);
+    expect(after.map((c) => c.epoch)).toEqual([2]);
+    expect(owner.engine!.status.pending).toBe(0);
+  });
+
   it("a failed re-enable download never uploads the local copy over the newer version", async () => {
     const user = await newUser(server);
     const a = await device(server, user, "Laptop", { "W/n.md": "line one\nline two\n", "other.md": "other\n" });
