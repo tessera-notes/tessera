@@ -85,6 +85,8 @@ export async function createRemoteVault(
   account: SyncAccount,
   name: string,
 ): Promise<{ vaultId: string; keys: VaultKeys }> {
+  // The server requires the account's commitment in the `create` record.
+  await account.refreshNextKey();
   const vaultId = randomId();
   const epochKey = randomBytes(32);
   const sealed = seal(epochKey, account.keys.boxPublic);

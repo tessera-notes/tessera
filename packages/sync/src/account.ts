@@ -52,7 +52,7 @@ interface Saved {
 
 const DEFAULT_DEVICE: DeviceInput = { name: "Tessera", platform: "unknown" };
 
-/** Every enc* blob the server stores is at most this many characters. */
+/** Every enc* blob the server stores is at most this many bytes, decoded. */
 const MAX_BLOB = 4096;
 
 const saveKeys = (k: UserKeys): SavedKeys => ({
@@ -234,6 +234,14 @@ export class SyncAccount {
     this.nextSignHash = await ensureNextKey(this.api, masterKey, authKey);
   }
 
+  /** Adopt the account's registered next-key hash when this session has
+   * none (saved before next keys, while another device registered one).
+   * A known hash is kept: it only changes through this session. */
+  async refreshNextKey(): Promise<void> {
+    if (this.nextSignHash) return;
+    this.nextSignHash = (await this.api.me()).nextSignHash || null;
+  }
+
   /** Rewraps the private keys, the next key and the previous keys under the
    * new password. */
   async changePassword(oldPassword: string, newPassword: string): Promise<void> {
@@ -277,10 +285,20 @@ export class SyncAccount {
     const old = this.keys;
     const previous = [...earlier, old];
     const { request, recoveryWords, keys } = await replacementAccount(newPassword, committed, previous);
-    if (request.encPreviousKeys.length > MAX_BLOB || request.encPreviousKeysRecovery.length > MAX_BLOB) {
+    const tooBig = (blob: string) => fromB64u(blob).length > MAX_BLOB;
+    if (tooBig(request.encPreviousKeys) || tooBig(request.encPreviousKeysRecovery)) {
       throw new Error("This account has replaced its keys too many times");
     }
-    await this.api.replaceKeys({ authKey: b64u(authKey), ...request });
+    try {
+      await this.api.replaceKeys({ authKey: b64u(authKey), ...request });
+    } catch (e) {
+      // Refused for certain: nothing changed.
+      if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) throw e;
+      // The answer may have been lost after the server took the new keys:
+      // this session survives a replacement, so ask which keys it holds.
+      const me = await this.api.me().catch(() => null);
+      if (me?.signPublic !== b64u(keys.signPublic) || me.nextSignHash !== request.nextSignHash) throw e;
+    }
     this.keys = keys;
     this.previousKeys = previous;
     this.nextSignHash = request.nextSignHash;

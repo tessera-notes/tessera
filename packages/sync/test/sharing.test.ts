@@ -35,7 +35,8 @@ import {
   transferOwnership,
   verifyListedVaults,
 } from "../src/sharing";
-import { canWrite, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
+import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
+import { MemorySecretStore } from "./helpers/memory-secrets";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
 import { MemorySyncState } from "../src/state";
 import { startServer, type TestServer } from "./helpers/server";
@@ -878,6 +879,35 @@ describe("own vaults and interrupted activations", () => {
     const add = (await owner.account.api.keys(vaultId)).membership.find((m) => m.version === 2)!.record;
     expect(add).toMatchObject({ op: "add", userId: member.account.userId, nextSignHash: member.account.nextSignHash });
     expect((await memberKeys(member, await Keyring.load(member.account.api, member.account), vaultId)).role).toBe("editor");
+  });
+
+  it("a session saved before next keys still sends the account's commitment", async () => {
+    /** The same session, as a client from before next keys saved it. */
+    const oldSession = async (d: Device) => {
+      const secrets = new MemorySecretStore();
+      await d.account.save(secrets);
+      const saved = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+      delete saved.nextSignHash;
+      delete saved.previousKeys;
+      secrets.values.set("tessera-sync-account", JSON.stringify(saved));
+      const restored = (await SyncAccount.restore(new SyncApi(server.url), secrets))!;
+      expect(restored.nextSignHash).toBeNull();
+      return restored;
+    };
+    const owner = await memberDevice("Owner laptop");
+    const old = await oldSession(owner);
+    const { vaultId, keys } = await createRemoteVault(old.api, old, "Old session");
+    const genesis = (await old.api.keys(vaultId)).membership.find((m) => m.version === 1)!.record;
+    expect(genesis.nextSignHash).toBe(owner.account.nextSignHash);
+
+    const keyring = await Keyring.load(owner.account.api, owner.account);
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Old session", "editor");
+    const member = await memberDevice();
+    const oldMember = await oldSession(member);
+    await acceptInvite(oldMember.api, oldMember, await Keyring.load(oldMember.api, oldMember), link);
+    const [listed] = await owner.account.api.listInvites(vaultId);
+    expect(listed!.accepted!.nextSignHash).toBe(member.account.nextSignHash);
+    expect((await activatePending(owner.account.api, owner.account, keyring, keys)).activated).toBe(1);
   });
 
   it("a server that swaps the invitee's next-key commitment is caught", async () => {
