@@ -46,8 +46,9 @@ const timing = { debounceMs: 20, pollMs: 1000 };
 
 /** Users out of the vault at the end of a seed, whose keys were checked. */
 let removedChecked = 0;
-/** Replaced keys whose "thief" was checked at the end of a seed. */
-let thievesChecked = 0;
+/** Envelopes and changes checked against a "thief"'s keys at the end of a
+ * seed. */
+let thiefChecks = 0;
 
 /** Where a user stands, as the owner's chain and invite list say. */
 type Standing = Role | "pending" | "out";
@@ -57,9 +58,10 @@ const writes = (s: Standing) => s === "owner" || s === "editor";
  * replaced. */
 interface Thief {
   keys: UserKeys;
-  /** Epochs that existed just before: every later one is made after the
-   * loss (the owner's own rotation in `finishKeyChange` among them). */
-  epochs: number;
+  /** The chain's head version just before. */
+  version: number;
+  /** The user's envelopes as served just before: what the thief holds. */
+  served: string[];
 }
 
 interface SimUser {
@@ -97,6 +99,9 @@ interface SimDevice extends Device {
    * to upload (reader, pending or out), or created as a writer and not
    * uploaded when a demotion was seen; followed through renames. */
   ownNew: Set<string>;
+  /** Local copies renamed here while this device's engine was halted at a
+   * removal, followed through renames: a known limit (see the rename). */
+  haltRenamed: Set<string>;
 }
 
 interface Token {
@@ -165,6 +170,7 @@ async function runSeed(seed: number) {
         localOnly: new Set<string>(),
         created: new Set<string>(),
         ownNew: new Set<string>(),
+        haltRenamed: new Set<string>(),
       } as SimDevice;
       const gate: typeof fetch = async (input, init) => {
         if (!d.online) throw new TypeError("offline");
@@ -280,13 +286,20 @@ async function runSeed(seed: number) {
     const d = u.devices[0]!;
     const link = u.link!;
     u.link = null;
+    const ring = await ringOf(d);
     try {
-      await acceptInvite(d.account.api, d.account, await ringOf(d), link);
+      await acceptInvite(d.account.api, d.account, ring, link);
     } catch (e) {
       // The owner replaced its keys while this user could not follow it
-      // through the chain: the invite names keys the keyring has not seen,
-      // and nothing is accepted.
-      if (!(e instanceof KeyChangedError && e.userId === first.account.userId && owner.thieves.length > 0)) throw e;
+      // through the chain: the keyring pins keys the lost device held, the
+      // invite names the new ones, and nothing is accepted.
+      if (!(e instanceof KeyChangedError && e.userId === first.account.userId)) throw e;
+      const stale = [ring.vaults.get(vaultId)?.ownerSignPublic, ring.pins.get(e.userId)?.signPublic].filter(
+        // The owner's keys now, from a device still signed in.
+        (k): k is Uint8Array => !!k && !equalBytes(k, owner.devices.find((x) => !x.relogin)!.account.keys.signPublic),
+      );
+      const thief = (k: Uint8Array) => owner.thieves.some((t) => equalBytes(t.keys.signPublic, k));
+      expect(stale.length > 0 && stale.every(thief), `seed ${seed}: ${u.name} refused an owner key no lost device held`).toBe(true);
       trace(`${d.name} refuses the invite: the owner's keys changed`);
       return;
     }
@@ -334,10 +347,18 @@ async function runSeed(seed: number) {
     const u = d.user;
     const password = `${u.email} password ${++u.replaced}`;
     trace(`${d.name} replaces ${u.name}'s keys`);
-    const epochs = (await observer().keys(vaultId)).epochs.length;
+    const version = Math.max(...(await observer().keys(vaultId)).membership.map((m) => m.version));
+    // Out of the vault (404): nothing served.
+    const served = await session(u)
+      .keys(vaultId)
+      .then((k) => k.envelopes.map((e) => e.sealed))
+      .catch((e: unknown) => {
+        if (e instanceof SyncApiError && e.status === 404) return [];
+        throw e;
+      });
     const { old } = await d.account.replaceKeys(u.password, password, d.seen);
     u.password = password;
-    u.thieves.push({ keys: old, epochs });
+    u.thieves.push({ keys: old, version, served });
     const others = u.devices.filter((x) => x !== d);
     for (const x of others) {
       x.relogin = true;
@@ -440,13 +461,14 @@ async function runSeed(seed: number) {
         const to = `${pick(["", "notes/", "moved/"])}renamed${seed}-${counter++}.md`;
         trace(`${d.name} rename ${f.path} -> ${to}`);
         if (!d.vault.getAbstractFileByPath(to)) {
-          for (const set of [d.created, d.ownNew]) if (set.delete(f.path)) set.add(to);
+          for (const set of [d.created, d.ownNew, d.haltRenamed]) if (set.delete(f.path)) set.add(to);
           if (isLocalOnly(d, f.path)) {
             d.localOnly.add(to);
-            // An engine stopped at a removal does not follow the rename: a
-            // new engine finds a new file there, which stays only here for a
-            // reader.
-            if (d.engine!.status.state === "removed") d.ownNew.add(to);
+            // Known limit (parked for milestone 3, like renames made outside
+            // Tessera): an engine halted at a removal does not follow the
+            // rename, so after a rejoin the new engine finds a new file there,
+            // which a writer uploads and a reader keeps only here.
+            if (d.engine!.status.state === "removed") d.haltRenamed.add(to);
           }
           await d.vault.rename(f, to);
         }
@@ -489,7 +511,10 @@ async function runSeed(seed: number) {
       const pinned = a && pins.get(a.userId);
       if (!a || !pinned || (b64u(pinned.boxPublic) === a.boxPublic && b64u(pinned.signPublic) === a.signPublic)) continue;
       const u = members.find((m) => m.devices[0]!.account.userId === a.userId)!;
-      expect(u.thieves.length, `seed ${seed}: ${u.name} accepted with keys never replaced`).toBeGreaterThan(0);
+      const pinsThief = u.thieves.some(
+        (t) => equalBytes(t.keys.boxPublic, pinned.boxPublic) && equalBytes(t.keys.signPublic, pinned.signPublic),
+      );
+      expect(pinsThief, `seed ${seed}: the owner pins keys of ${u.name} no lost device held`).toBe(true);
       trace(`${first.name} withdraws ${u.name}'s invite: their keys changed`);
       const { ring, keys } = await ownerKeys(first);
       await revokeInvite(first.account.api, first.account, ring, keys, inv.id, []);
@@ -531,8 +556,14 @@ async function runSeed(seed: number) {
         const localOnly = new Set(st.localOnly ?? []);
         // Local copies stay on their device, and so do a reader's own new
         // files that never reached the server. Every other file must match.
-        const ownOnly = (p: string) => u.standing === "reader" && !tracked.has(p) && d.ownNew.has(p);
+        const ownOnly = (p: string) => u.standing === "reader" && !tracked.has(p) && (d.ownNew.has(p) || d.haltRenamed.has(p));
         const shared = Object.fromEntries(Object.entries(snaps.get(d)!).filter(([p]) => !localOnly.has(p) && !ownOnly(p)));
+        // No local copy reaches the shared files, apart from the known limit
+        // of one renamed while the engine was halted at a removal.
+        if (d !== first) {
+          const uploaded = Object.keys(snaps.get(d)!).filter((p) => isLocalOnly(d, p) && !d.haltRenamed.has(p) && p in reference);
+          expect(uploaded, `seed ${seed}: ${d.name}'s local copies are shared`).toEqual([]);
+        }
         expect(shared, `seed ${seed}: ${d.name} (${u.standing}) differs`).toEqual(reference);
         expect(d.engine!.rejected, `seed ${seed}: ${d.name} rejected changes`).toEqual([]);
         expect(after.get(d)!, `seed ${seed}: ${d.name} state`).toMatchObject({ state: "idle", errors: [] });
@@ -562,7 +593,9 @@ async function runSeed(seed: number) {
     const newestKey = ownerView.epochs.get(newest)!;
     const storedRows = storedEnvelopes(vaultId);
     const stored = storedRows.map((r) => r.sealed);
-    const allChanges = (await observer().changes(vaultId, 0)).changes;
+    const page = await observer().changes(vaultId, 0);
+    const allChanges = page.changes;
+    expect(Math.max(0, ...allChanges.map((c) => c.seq)), `seed ${seed}: the changes do not reach the head`).toBe(page.headSeq);
     const changes = allChanges.filter((c) => c.epoch === newest);
     for (const u of members) {
       if (u.standing !== "out") continue;
@@ -580,25 +613,49 @@ async function runSeed(seed: number) {
       for (const x of u.devices) expect(after.get(x)!.state, `seed ${seed}: ${x.name} state`).toBe("removed");
     }
 
-    // Replaced keys: once the chain no longer names a thief's keys for the
-    // user, no epoch made after the loss is open to them (sealed to the old
-    // box key, for the user or anyone else), and no change by the user
-    // verifies with them; each verifies with the keys the chain names.
+    // Replaced keys. `rekeyedAt` is the first version after the loss at
+    // which the user's chain entry stops naming the thief's keys (a rekey,
+    // an add with other keys, or a removal); none names them again. No
+    // epoch from then on is open to them (sealed to the old box key, for the
+    // user or anyone else), and every change by the user from then on
+    // verifies with the keys the chain names, not with them.
     const epochOf = new Map(ownerView.epochSigners);
+    const head = ownerView.membershipVersion;
     const blobs = new Map<string, Uint8Array>();
     for (const u of users) {
       const userId = u.devices[0]!.account.userId;
+      u.thieves.forEach((t, i) => {
+        // Positive control: the thief (holding every key replaced so far)
+        // opens what the user was served before the loss.
+        const held = u.thieves.slice(0, i + 1).map((x) => x.keys);
+        if (t.served.length > 0) {
+          expect(t.served.some((x) => openWith(x, held) !== null), `seed ${seed}: ${u.name}'s thief opens nothing served`).toBe(true);
+        }
+      });
       for (const t of u.thieves) {
-        thievesChecked++;
+        const entry = (v: number) => ownerView.membersAt.get(v)?.get(userId);
         const named = (v: number) => {
-          const m = ownerView.membersAt.get(v)?.get(userId);
+          const m = entry(v);
           return !!m && (equalBytes(m.boxPublic, t.keys.boxPublic) || equalBytes(m.signPublic, t.keys.signPublic));
         };
-        let lastNamed = 0;
-        for (const v of ownerView.membersAt.keys()) if (named(v)) lastNamed = Math.max(lastNamed, v);
-        const madeAfter = (epoch: number) => epoch > t.epochs && epochOf.get(epoch)! > lastNamed;
+        // Still named at the head: never rekeyed, which the final rounds
+        // must have done.
+        expect(named(head), `seed ${seed}: ${u.name}'s old keys still named`).toBe(false);
+        // Without a change (the user stayed out, or only pending), every
+        // version after the loss counts.
+        let rekeyedAt = t.version + 1;
+        for (let v = t.version + 1; v <= head; v++) {
+          if ((entry(v) && !named(v)) || (!entry(v) && named(v - 1))) {
+            rekeyedAt = v;
+            break;
+          }
+        }
+        for (let v = rekeyedAt; v <= head; v++) {
+          expect(named(v), `seed ${seed}: the chain names ${u.name}'s old keys again at ${v}`).toBe(false);
+        }
         for (const r of storedRows) {
-          if (!madeAfter(r.epoch)) continue;
+          if (epochOf.get(r.epoch)! < rekeyedAt) continue;
+          thiefChecks++;
           expect(openWith(r.sealed, [t.keys]), `seed ${seed}: ${u.name}'s old keys open epoch ${r.epoch} (for ${r.userId})`).toBeNull();
           if (r.userId === userId) {
             // Sealed to keys the chain names for the user from the epoch on
@@ -612,7 +669,8 @@ async function runSeed(seed: number) {
           }
         }
         for (const c of allChanges) {
-          if (c.userId !== userId || c.membershipVersion <= lastNamed) continue;
+          if (c.userId !== userId || c.membershipVersion < rekeyedAt) continue;
+          thiefChecks++;
           let content: Uint8Array | null = null;
           if (c.contentBlobId) {
             content = blobs.get(c.contentBlobId) ?? (await observer().getBlob(vaultId, c.contentBlobId));
@@ -646,7 +704,7 @@ describe("sharing simulation", () => {
   it("checked at least one removed user across the seeds", () => {
     expect(removedChecked).toBeGreaterThan(0);
   });
-  it("checked at least one lost device across the seeds", () => {
-    expect(thievesChecked).toBeGreaterThan(0);
+  it("checked envelopes and changes against lost devices' keys across the seeds", () => {
+    expect(thiefChecks).toBeGreaterThan(0);
   });
 });
