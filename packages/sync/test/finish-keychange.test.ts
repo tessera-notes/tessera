@@ -4,10 +4,11 @@ import { SyncApi, SyncApiError } from "../src/api";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
 import { finishKeyChange } from "../src/finish-keychange";
 import { selfRekey } from "../src/keychange";
-import { Keyring } from "../src/keyring";
+import { Keyring, type KeyNotice } from "../src/keyring";
 import { acceptInvite, activatePending, createInvite, rotateEpoch } from "../src/sharing";
 import { canWrite, createRemoteVault, decryptVaultName, loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, device, fast, newUser, type Device } from "./helpers/devices";
+import { headRecord, memberOf, rekeyRecord } from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -113,7 +114,7 @@ describe("finishKeyChange", () => {
     expect(await phoneTheirs.adapter.read("while-waiting.md")).toBe("written while waiting\n");
 
     // One call finishes the vaults the user owns and asks for the other.
-    const result = await finishKeyChange(phone.account.api, phone.account);
+    const result = await finishKeyChange(phone.account.api, phone.account, []);
     expect(result).toEqual({ pending: 1, warnings: [], notices: [] });
     const ring = await Keyring.load(phone.account.api, phone.account);
     for (const id of [mine, archive]) {
@@ -137,7 +138,7 @@ describe("finishKeyChange", () => {
     // Nothing is left: a second call changes no vault.
     const after = await heads(phone, [mine, archive, theirs]);
     expect(after.map((v, i) => v - before[i]!)).toEqual([1, 1, 1]);
-    expect(await finishKeyChange(phone.account.api, phone.account)).toEqual({ pending: 0, warnings: [], notices: [] });
+    expect(await finishKeyChange(phone.account.api, phone.account, [])).toEqual({ pending: 0, warnings: [], notices: [] });
     expect(await heads(phone, [mine, archive, theirs])).toEqual(after);
 
     // The phone reads and writes both vaults with the new keys.
@@ -153,6 +154,72 @@ describe("finishKeyChange", () => {
     expect(await other.adapter.read("edit.md")).toBe("an edit\n");
     await connect(reader, mine);
     expect(await reader.adapter.read("from-phone.md")).toBe("written after the change\n");
+  });
+
+  it("keeps the notices collected before a later vault stops it", async () => {
+    // The user owns two vaults; a member of the first replaced keys, and
+    // that vault recorded it without this account's keyring following yet.
+    const user = await newUser(server);
+    const laptop = await newDevice(user, "Laptop");
+    const first = await ownVault(laptop, "First", { "a.md": "a\n" });
+    await laptop.engine!.stop();
+    const second = (await createRemoteVault(laptop.account.api, laptop.account, "Second")).vaultId;
+    const laptopRing = await Keyring.load(laptop.account.api, laptop.account);
+    laptopRing.pinOwnVault(second, laptop.account);
+    await laptopRing.save();
+    const member = await newDevice(await newUser(server), "Member laptop");
+    await join(laptop, first, member, "editor");
+    const old = memberOf(member.account);
+    await member.account.replaceKeys("engine test password", "the member's new password");
+    const entry = rekeyRecord(await headRecord(laptop.account.api, first), old, memberOf(member.account), "editor", member.account.keys, laptop.account.keys);
+    await laptop.account.api.appendMembership(first, entry);
+    await laptop.account.replaceKeys(user.password, NEW_PASSWORD);
+
+    // The first vault is listed first; once its new epoch is posted, the
+    // second one can no longer be reached.
+    let cut = false;
+    const api = new SyncApi(laptop.account.api.baseUrl, async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (cut && url.includes(`/vaults/${second}`)) throw new TypeError("network down");
+      const res = await fetch(input, init);
+      if (method === "POST" && url.endsWith(`/vaults/${first}/epochs`) && res.ok) cut = true;
+      if (method === "GET" && /\/vaults$/.test(url)) {
+        const listed = (await res.json()) as { id: string }[];
+        listed.sort((a, b) => (a.id === first ? -1 : b.id === first ? 1 : 0));
+        return new Response(JSON.stringify(listed), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return res;
+    });
+    api.token = laptop.account.api.token;
+    const notices: KeyNotice[] = [];
+    await expect(finishKeyChange(api, laptop.account, notices)).rejects.toMatchObject({ code: "network" });
+    expect(cut).toBe(true);
+    const now = { boxPublic: member.account.keys.boxPublic, signPublic: member.account.keys.signPublic };
+    expect(notices).toEqual([{ userId: member.account.userId, old: { boxPublic: old.boxPublic, signPublic: old.signPublic }, new: now, at: expect.any(Number) }]);
+    expect((await Keyring.load(laptop.account.api, laptop.account)).pins.get(member.account.userId)).toMatchObject(now);
+  });
+
+  it("warns about each listed vault it skips", async () => {
+    const owner = await newDevice(await newUser(server), "Owner laptop");
+    const vaultId = await ownVault(owner, "Shared", { "a.md": "a\n" });
+    await owner.engine!.stop();
+    const user = await newUser(server);
+    const laptop = await newDevice(user, "Laptop");
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    const link = await createInvite(owner.account.api, owner.account, ring, await keysOf(owner, vaultId), "Shared", "editor");
+    await acceptInvite(laptop.account.api, laptop.account, await Keyring.load(laptop.account.api, laptop.account), link);
+    await laptop.account.replaceKeys(user.password, NEW_PASSWORD);
+    // Pending: not added yet.
+    const pending = await finishKeyChange(laptop.account.api, laptop.account, []);
+    expect(pending.pending).toBe(0);
+    expect(pending.warnings).toHaveLength(1);
+    // No pin for it on this account any more.
+    const mine = await Keyring.load(laptop.account.api, laptop.account);
+    mine.vaults.delete(vaultId);
+    await mine.save();
+    const unpinned = await finishKeyChange(laptop.account.api, laptop.account, []);
+    expect(unpinned.warnings).toHaveLength(1);
   });
 
   it("cleans up the invite marks a partial own rekey left", async () => {
@@ -182,7 +249,7 @@ describe("finishKeyChange", () => {
     expect(left.pinFor(vaultId)).toEqual(oldPin);
     expect(canWrite(await keysOf(laptop, vaultId))).toBe(true);
 
-    expect(await finishKeyChange(api, laptop.account)).toEqual({ pending: 0, warnings: [], notices: [] });
+    expect(await finishKeyChange(api, laptop.account, [])).toEqual({ pending: 0, warnings: [], notices: [] });
     const stored = await Keyring.load(api, laptop.account);
     expect([...stored.invites.values()]).toEqual([]);
     expect(stored.pinFor(vaultId)).toEqual({ ownerId: laptop.account.userId, ownerSignPublic: laptop.account.keys.signPublic });

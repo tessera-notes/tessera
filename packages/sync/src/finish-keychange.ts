@@ -17,9 +17,11 @@ export interface FinishResult {
   /** Vaults owned by others that still name this account's previous keys:
    * they wait for an owner device to accept the request. */
   pending: number;
-  /** One per vault that could not be finished, naming it when possible. */
+  /** One per vault that could not be finished or was skipped, naming it
+   * when possible. */
   warnings: string[];
-  /** Members' key changes the keyring's pins followed meanwhile. */
+  /** The caller's `notices`, with the members' key changes the keyring's
+   * pins followed meanwhile added. */
   notices: KeyNotice[];
 }
 
@@ -76,12 +78,19 @@ async function dropLeftMarks(
  * Safe to run again at any time: each step is found from the verified chain
  * and the keyring. Without `keyring` one is loaded here; a given one must be
  * loaded after the replacement (an older instance refuses to save). A vault
- * that fails is reported as a warning and the others go on; being offline
- * or signed out throws. */
-export async function finishKeyChange(api: SyncApi, account: SyncAccount, keyring?: Keyring): Promise<FinishResult> {
+ * that fails, or is skipped (no pin vouches for it here, or this account is
+ * not added to it yet), is reported as a warning and the others go on; being
+ * offline or signed out throws. Notices of members' pins moved forward are
+ * added to `notices` as they happen, so the caller keeps them even when this
+ * throws partway (the pins are saved by then). */
+export async function finishKeyChange(
+  api: SyncApi,
+  account: SyncAccount,
+  notices: KeyNotice[],
+  keyring?: Keyring,
+): Promise<FinishResult> {
   await sodiumReady();
   const ring = keyring ?? (await Keyring.load(api, account));
-  const notices: KeyNotice[] = [];
   const warnings: string[] = [];
   let pending = 0;
   for (const listed of await verifyListedVaults(api, account, ring)) {
@@ -92,10 +101,20 @@ export async function finishKeyChange(api: SyncApi, account: SyncAccount, keyrin
       // else changed, say), unless it is a vault no pin vouches for yet.
       if (!keys) {
         const pin = ring.pinFor(summary.id);
-        if (!pin && summary.role !== "owner") continue;
+        if (!pin && summary.role !== "owner") {
+          warnings.push(
+            "A vault could not be checked on this device, since no owner key is pinned for it here. Sync it on a device that knows it.",
+          );
+          continue;
+        }
         keys = await loadVaultKeys(api, account, summary.id, pin);
       }
-      if (keys.role === "pending") continue;
+      if (keys.role === "pending") {
+        warnings.push(
+          `${nameOf(keys, summary.encName)} was skipped: its owner has not added you yet. Sync it once they have, and it asks for your new keys.`,
+        );
+        continue;
+      }
       if (keys.role === "owner" && keys.ownerId === account.userId) {
         let current = keys;
         const me = current.members.get(account.userId)!;

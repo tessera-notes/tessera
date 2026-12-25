@@ -207,6 +207,15 @@ const heldForKey = (n: number) => `Waiting for the owner's new key; ${n} ${n ===
 
 const STILL_STALE = "Another device kept changing this file while it uploaded, so it is not uploaded yet. The next sync tries again.";
 
+/** A waiting member asks its owner again at least this often (the server
+ * keeps the latest request; one may have been lost or deleted). */
+const REQUEST_AGAIN_MS = 10 * 60_000;
+
+/** What a key-change request is made from: the verified head and epochs,
+ * and this account's keys. */
+const requestBasis = (k: VaultKeys, account: SyncAccount) =>
+  `${k.membershipVersion}:${k.headHash}:${Math.max(0, ...k.epochSigners.keys())}:${b64u(account.keys.signPublic)}`;
+
 /** Push rounds in one cycle: commits refused as stale pull and try again. */
 const PUSH_ROUNDS = 6;
 
@@ -289,6 +298,9 @@ export class SyncEngine {
   /** Why this cycle's step towards the account's new keys failed (the own
    * rekey or the key-change request), shown until one succeeds. */
   private keyChangeError: string | null = null;
+  /** The last key-change request this engine posted: the keys it was made
+   * from and when. Not posted again until they change or it is due. */
+  private requested: { keys: string; at: number } | null = null;
   /** Names for conflict copies, looked up at most once per cycle. */
   private copyNames: { devices?: Map<string, string>; members?: Map<string, string> } = {};
   private unsubscribe: (() => void) | null = null;
@@ -382,6 +394,11 @@ export class SyncEngine {
       (_vault, seq, event) => {
         this.notices++;
         if (event === "invite-accepted" || event === "key-change") {
+          // Only an owner device acts on these: every member hears them too,
+          // its own key-change request included, and a cycle there would
+          // only post the request again.
+          const k = this.vaultKeys;
+          if (!k || k.role !== "owner" || k.ownerId !== this.account.userId) return;
           // The head did not move: a cycle is wanted all the same.
           this.ownerEvent = true;
           if (!this.running) void this.enqueue(false);
@@ -740,13 +757,22 @@ export class SyncEngine {
   private async followKeyChange(): Promise<void> {
     this.keyChangeError = null;
     const keys = this.vaultKeys;
-    if (!keys?.awaitingRekey || !this.ring || keys.role === "pending") return;
+    if (!keys?.awaitingRekey || !this.ring || keys.role === "pending") {
+      this.requested = null;
+      return;
+    }
     try {
       if (keys.role === "owner" && keys.ownerId === this.account.userId) {
         await selfRekey(this.api, this.account, this.ring, keys, this.keyNotices);
         await this.reloadKeys();
       } else {
+        // Once per change of the keys, and again when due: a quiet vault
+        // does not post on every poll.
+        const basis = requestBasis(keys, this.account);
+        const r = this.requested;
+        if (r && r.keys === basis && this.now() - r.at < REQUEST_AGAIN_MS) return;
         await requestKeyChange(this.api, this.account, keys);
+        this.requested = { keys: basis, at: this.now() };
       }
     } catch (e) {
       // Offline, signed out, removed, keys gone back or changed by someone
