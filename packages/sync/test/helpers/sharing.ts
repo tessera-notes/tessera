@@ -32,12 +32,15 @@ export interface MemberKeys {
   userId: string;
   boxPublic: Uint8Array;
   signPublic: Uint8Array;
+  /** The member's next-key commitment, carried by `create` and `add`. */
+  nextSignHash?: string;
 }
 
 export const memberOf = (a: SyncAccount): MemberKeys => ({
   userId: a.userId,
   boxPublic: a.keys.boxPublic,
   signPublic: a.keys.signPublic,
+  ...(a.nextSignHash && { nextSignHash: a.nextSignHash }),
 });
 
 let users = 0;
@@ -75,6 +78,7 @@ export function nextRecord(
     role,
     boxPublic: b64u(member.boxPublic),
     signPublic: b64u(member.signPublic),
+    ...((op === "create" || op === "add") && member.nextSignHash && { nextSignHash: member.nextSignHash }),
   };
   return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
 }
@@ -106,6 +110,7 @@ export async function accept(invitee: SyncAccount, inviteId: string, epochKeys: 
   await invitee.api.acceptInvite(inviteId, {
     boxPublic: b64u(invitee.keys.boxPublic),
     signPublic: b64u(invitee.keys.signPublic),
+    ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
     mac: b64u(randomBytes(32)),
     envelopes: [...epochKeys].map(([epoch, key]) => ({ epoch, sealed: b64u(seal(key, invitee.keys.boxPublic)) })),
   });
@@ -204,6 +209,7 @@ export async function createLegacyVault(owner: SyncAccount, name: string): Promi
     role: "owner",
     boxPublic: b64u(owner.keys.boxPublic),
     signPublic: b64u(owner.keys.signPublic),
+    ...(owner.nextSignHash && { nextSignHash: owner.nextSignHash }),
   };
   const epoch: EpochRecord = { vaultId, epoch: 1, members: [owner.userId], envelopeHashes: { [owner.userId]: envelopeHash(sealed) } };
   await owner.api.createVault({

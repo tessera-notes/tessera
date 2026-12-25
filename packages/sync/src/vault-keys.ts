@@ -97,6 +97,7 @@ export async function createRemoteVault(
     role: "owner",
     boxPublic: b64u(account.keys.boxPublic),
     signPublic: b64u(account.keys.signPublic),
+    ...(account.nextSignHash && { nextSignHash: account.nextSignHash }),
   };
   const epoch: EpochRecord = {
     vaultId,

@@ -6,9 +6,15 @@ import {
   b64u,
   deriveAccountKeys,
   fromB64u,
+  hashNextKey,
   newAccount,
+  newNextKey,
+  replacementAccount,
   rewrapForPassword,
   unlockPrivateKeys,
+  unwrapNextKey,
+  unwrapPreviousKeys,
+  wrapNextKey,
   type UserKeys,
 } from "./crypto";
 import type { DeviceInput } from "./protocol";
@@ -24,16 +30,65 @@ export const ACCOUNT_SECRET = "tessera-sync-account";
 
 export type AccountState = "active" | "signed-out";
 
+interface SavedKeys {
+  boxPublic: string;
+  boxPrivate: string;
+  signPublic: string;
+  signPrivate: string;
+}
+
 interface Saved {
   serverUrl: string;
   token: string;
   userId: string;
   deviceId: string;
   email: string;
-  keys: { boxPublic: string; boxPrivate: string; signPublic: string; signPrivate: string };
+  keys: SavedKeys;
+  /** Absent in sessions saved before next keys. */
+  nextSignHash?: string | null;
+  /** Oldest first; absent in sessions saved before next keys. */
+  previousKeys?: SavedKeys[];
 }
 
 const DEFAULT_DEVICE: DeviceInput = { name: "Tessera", platform: "unknown" };
+
+/** Every enc* blob the server stores is at most this many characters. */
+const MAX_BLOB = 4096;
+
+const saveKeys = (k: UserKeys): SavedKeys => ({
+  boxPublic: b64u(k.boxPublic),
+  boxPrivate: b64u(k.boxPrivate),
+  signPublic: b64u(k.signPublic),
+  signPrivate: b64u(k.signPrivate),
+});
+
+const loadKeys = (k: SavedKeys): UserKeys => ({
+  boxPublic: fromB64u(k.boxPublic),
+  boxPrivate: fromB64u(k.boxPrivate),
+  signPublic: fromB64u(k.signPublic),
+  signPrivate: fromB64u(k.signPrivate),
+});
+
+/** The account's registered next-key hash; when it has none, register a
+ * new next key first. Another device registering one meanwhile (409) is
+ * fine: its hash is read back. The next key is never kept. */
+async function ensureNextKey(api: SyncApi, masterKey: Uint8Array, authKey: Uint8Array): Promise<string> {
+  const me = await api.me();
+  if (me.nextSignHash) return me.nextSignHash;
+  const next = await newNextKey();
+  try {
+    await api.setNextKey({
+      authKey: b64u(authKey),
+      nextSignHash: hashNextKey(next.signPublic),
+      encNextKey: b64u(wrapNextKey(next.signPrivate, masterKey)),
+    });
+  } catch (e) {
+    if (!(e instanceof SyncApiError && e.status === 409)) throw e;
+  }
+  const after = (await api.me()).nextSignHash;
+  if (!after) throw new Error("The server did not keep the next key");
+  return after;
+}
 
 export class SyncAccount {
   state: AccountState = "active";
@@ -43,7 +98,14 @@ export class SyncAccount {
     readonly userId: string,
     readonly deviceId: string,
     readonly email: string,
-    readonly keys: UserKeys,
+    /** Replaced by `replaceKeys`. */
+    public keys: UserKeys,
+    /** The hash of the committed next key, or null when the account has
+     * none yet (a session saved before next keys, until `commitNextKey`). */
+    public nextSignHash: string | null,
+    /** Keys this account replaced, oldest first: they only open envelopes
+     * sealed to them (and sign the two things the protocol allows). */
+    public previousKeys: UserKeys[],
   ) {}
 
   /** Create an account. The recovery words are shown once to the user. */
@@ -55,18 +117,14 @@ export class SyncAccount {
     device: DeviceInput = DEFAULT_DEVICE,
   ): Promise<{ account: SyncAccount; recoveryWords: string[] }> {
     const { signup, recoveryWords, keys } = await newAccount(password);
-    // The next key is not registered yet: the server would then require it in
-    // membership records and invites, which this client does not send yet.
     const res = await api.signup({
       ...signup,
-      nextSignHash: undefined,
-      encNextKey: undefined,
-      encNextKeyRecovery: undefined,
       email: email.trim(),
       ...(setupCode ? { setupCode: setupCode.trim() } : {}),
       device,
     });
-    return { account: new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys), recoveryWords };
+    const account = new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, signup.nextSignHash, []);
+    return { account, recoveryWords };
   }
 
   static async logIn(
@@ -81,7 +139,10 @@ export class SyncAccount {
     // Public keys are derived from the decrypted private keys; the server's
     // copies in the response are never trusted.
     const keys = unlockPrivateKeys(fromB64u(res.encPrivateMaster), masterKey);
-    return new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys);
+    const previous = res.encPreviousKeys ? unwrapPreviousKeys(fromB64u(res.encPreviousKeys), masterKey) : [];
+    // An account from before next keys gets one now, with the password.
+    const nextSignHash = await ensureNextKey(api, masterKey, authKey);
+    return new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, nextSignHash, previous);
   }
 
   /** Load a saved session for this server, or null when there is none. */
@@ -96,14 +157,15 @@ export class SyncAccount {
     }
     if (saved.serverUrl !== api.baseUrl) return null;
     api.token = saved.token;
-    const k = saved.keys;
-    const keys: UserKeys = {
-      boxPublic: fromB64u(k.boxPublic),
-      boxPrivate: fromB64u(k.boxPrivate),
-      signPublic: fromB64u(k.signPublic),
-      signPrivate: fromB64u(k.signPrivate),
-    };
-    return new SyncAccount(api, saved.userId, saved.deviceId, saved.email, keys);
+    return new SyncAccount(
+      api,
+      saved.userId,
+      saved.deviceId,
+      saved.email,
+      loadKeys(saved.keys),
+      saved.nextSignHash ?? null,
+      (saved.previousKeys ?? []).map(loadKeys),
+    );
   }
 
   /** The server address saved with the session, without restoring it. */
@@ -124,12 +186,9 @@ export class SyncAccount {
       userId: this.userId,
       deviceId: this.deviceId,
       email: this.email,
-      keys: {
-        boxPublic: b64u(this.keys.boxPublic),
-        boxPrivate: b64u(this.keys.boxPrivate),
-        signPublic: b64u(this.keys.signPublic),
-        signPrivate: b64u(this.keys.signPrivate),
-      },
+      keys: saveKeys(this.keys),
+      nextSignHash: this.nextSignHash,
+      previousKeys: this.previousKeys.map(saveKeys),
     };
     await secrets.set(ACCOUNT_SECRET, JSON.stringify(saved));
   }
@@ -155,16 +214,70 @@ export class SyncAccount {
     if (e instanceof SyncApiError && e.status === 401) this.state = "signed-out";
   }
 
-  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+  /** The keys the password derives, checked by the server. */
+  private async derive(password: string): Promise<{ masterKey: Uint8Array; authKey: Uint8Array }> {
     const pre = await this.api.prelogin(this.email);
-    const { authKey } = await deriveAccountKeys(oldPassword, fromB64u(pre.kdfSalt), pre.kdf);
-    const next = await rewrapForPassword(this.keys, newPassword);
+    return deriveAccountKeys(password, fromB64u(pre.kdfSalt), pre.kdf);
+  }
+
+  /** Register a next key for an account that has none yet (a session from
+   * before next keys); with one, only read its hash. */
+  async commitNextKey(password: string): Promise<void> {
+    const { masterKey, authKey } = await this.derive(password);
+    this.nextSignHash = await ensureNextKey(this.api, masterKey, authKey);
+  }
+
+  /** Rewraps the private keys, the next key and the previous keys under the
+   * new password. */
+  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+    const { masterKey, authKey } = await this.derive(oldPassword);
+    const secrets = await this.api.secrets(authKey);
+    const next = secrets.encNextKey ? unwrapNextKey(fromB64u(secrets.encNextKey), masterKey) : undefined;
+    const previous = secrets.encPreviousKeys ? unwrapPreviousKeys(fromB64u(secrets.encPreviousKeys), masterKey) : [];
+    const wrapped = await rewrapForPassword(this.keys, newPassword, { next, previous });
     await this.api.changePassword({
       authKey: b64u(authKey),
-      newKdfSalt: next.kdfSalt,
-      newAuthKey: next.authKey,
-      newEncPrivateMaster: next.encPrivateMaster,
+      newKdfSalt: wrapped.kdfSalt,
+      newAuthKey: wrapped.authKey,
+      newEncPrivateMaster: wrapped.encPrivateMaster,
+      ...(wrapped.encNextKey && { newEncNextKey: wrapped.encNextKey }),
+      ...(wrapped.encPreviousKeys && { newEncPreviousKeys: wrapped.encPreviousKeys }),
     });
+    this.previousKeys = previous;
+  }
+
+  /** Replace the account keys after a lost device: the committed next key
+   * becomes the sign key, with a new box pair, a new next key and new
+   * recovery words, all under a new password; the current keys join the
+   * previous keys. Every other device of the account is signed out. The
+   * caller saves the account afterwards, and gets the old keys to finish
+   * the vaults with. */
+  async replaceKeys(currentPassword: string, newPassword: string): Promise<{ recoveryWords: string[]; old: UserKeys }> {
+    // The server can only compare derived keys, which a new salt changes.
+    if (currentPassword === newPassword) throw new Error("The new password must differ from the current one");
+    const { masterKey, authKey } = await this.derive(currentPassword);
+    let secrets = await this.api.secrets(authKey);
+    if (!secrets.encNextKey) {
+      // Never committed (a session from before next keys): commit one now.
+      this.nextSignHash = await ensureNextKey(this.api, masterKey, authKey);
+      secrets = await this.api.secrets(authKey);
+    }
+    const committed = unwrapNextKey(fromB64u(secrets.encNextKey), masterKey);
+    if (this.nextSignHash && hashNextKey(committed.signPublic) !== this.nextSignHash) {
+      throw new Error("The server returned another next key than the committed one");
+    }
+    const earlier = secrets.encPreviousKeys ? unwrapPreviousKeys(fromB64u(secrets.encPreviousKeys), masterKey) : [];
+    const old = this.keys;
+    const previous = [...earlier, old];
+    const { request, recoveryWords, keys } = await replacementAccount(newPassword, committed, previous);
+    if (request.encPreviousKeys.length > MAX_BLOB || request.encPreviousKeysRecovery.length > MAX_BLOB) {
+      throw new Error("This account has replaced its keys too many times");
+    }
+    await this.api.replaceKeys({ authKey: b64u(authKey), ...request });
+    this.keys = keys;
+    this.previousKeys = previous;
+    this.nextSignHash = request.nextSignHash;
+    return { recoveryWords, old };
   }
 
   /** End this device's session and remove its keys from the device. */

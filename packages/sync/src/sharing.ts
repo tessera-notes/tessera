@@ -91,9 +91,22 @@ const derive = (secret: Uint8Array, label: string) => sodium.crypto_generichash(
 
 const inviteAd = (vaultId: string, inviteId: string) => `${vaultId}|invite|${inviteId}`;
 
-/** The MAC an invitee sends with its keys, binding them to the invite. */
-function inviteMac(secret: Uint8Array, inviteId: string, userId: string, keys: PublicKeys): Uint8Array {
-  const input = canonicalJson({ inviteId, userId, boxPublic: b64u(keys.boxPublic), signPublic: b64u(keys.signPublic) });
+/** The MAC an invitee sends with its keys and next-key commitment (null
+ * when the account has none), binding them to the invite. */
+function inviteMac(
+  secret: Uint8Array,
+  inviteId: string,
+  userId: string,
+  keys: PublicKeys,
+  nextSignHash: string | null,
+): Uint8Array {
+  const input = canonicalJson({
+    inviteId,
+    userId,
+    boxPublic: b64u(keys.boxPublic),
+    nextSignHash,
+    signPublic: b64u(keys.signPublic),
+  });
   return sodium.crypto_generichash(32, te.encode(input), derive(secret, INVITE_MAC_LABEL));
 }
 
@@ -394,7 +407,8 @@ export async function acceptInvite(
       api.acceptInvite(inviteId, {
         boxPublic: b64u(mine.boxPublic),
         signPublic: b64u(mine.signPublic),
-        mac: b64u(inviteMac(secret, inviteId, account.userId, mine)),
+        ...(account.nextSignHash && { nextSignHash: account.nextSignHash }),
+        mac: b64u(inviteMac(secret, inviteId, account.userId, mine, account.nextSignHash)),
         envelopes: [...payload.epochs].map(([epoch, k]) => ({ epoch, sealed: b64u(seal(k, account.keys.boxPublic)) })),
       }),
     );
@@ -434,12 +448,18 @@ function acceptedKeys(a: InviteAcceptance | undefined): AcceptedKeys | null {
   if (!a || typeof a.userId !== "string" || a.userId === "") return null;
   const boxPublic = key32(a.boxPublic);
   const signPublic = key32(a.signPublic);
-  return boxPublic && signPublic ? { userId: a.userId, boxPublic, signPublic } : null;
+  if (!boxPublic || !signPublic) return null;
+  // Empty or absent when the invitee's account had none.
+  const next = a.nextSignHash;
+  if (next === undefined || next === null || next === "") return { userId: a.userId, boxPublic, signPublic };
+  if (!key32(next)) return null;
+  return { userId: a.userId, boxPublic, signPublic, nextSignHash: next };
 }
 
 function macMatches(secret: Uint8Array, inviteId: string, invitee: AcceptedKeys, mac: unknown): boolean {
   const got = key32(mac);
-  return !!got && sodium.memcmp(got, inviteMac(secret, inviteId, invitee.userId, invitee));
+  const want = inviteMac(secret, inviteId, invitee.userId, invitee, invitee.nextSignHash ?? null);
+  return !!got && sodium.memcmp(got, want);
 }
 
 const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
@@ -532,6 +552,7 @@ export async function activatePending(
         role,
         boxPublic: b64u(invitee.boxPublic),
         signPublic: b64u(invitee.signPublic),
+        ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
       };
       const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
       try {

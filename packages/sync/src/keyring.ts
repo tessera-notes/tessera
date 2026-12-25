@@ -36,6 +36,8 @@ export interface Pin extends PublicKeys {
  * it appends their `add` record so that any owner device can finish. */
 export interface AcceptedKeys extends PublicKeys {
   userId: string;
+  /** The invitee's next-key commitment (b64u), when the account had one. */
+  nextSignHash?: string;
 }
 
 export interface InviteSecret {
@@ -109,7 +111,7 @@ interface Encoded {
   invites: Record<
     string,
     {
-      accepted?: { boxPublic: string; signPublic: string; userId: string };
+      accepted?: { boxPublic: string; nextSignHash?: string; signPublic: string; userId: string };
       expiresAt: number;
       revoking?: true;
       role: InviteSecret["role"];
@@ -177,7 +179,12 @@ function encode(c: Contents, x: Extras = noExtras()): Encoded {
     vaults: mapValues(c.vaults, x.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
     invites: mapValues(c.invites, x.invites, (i) => ({
       ...(i.accepted && {
-        accepted: { boxPublic: b64u(i.accepted.boxPublic), signPublic: b64u(i.accepted.signPublic), userId: i.accepted.userId },
+        accepted: {
+          boxPublic: b64u(i.accepted.boxPublic),
+          ...(i.accepted.nextSignHash && { nextSignHash: i.accepted.nextSignHash }),
+          signPublic: b64u(i.accepted.signPublic),
+          userId: i.accepted.userId,
+        },
       }),
       expiresAt: i.expiresAt,
       ...(i.revoking && { revoking: true as const }),
@@ -199,7 +206,12 @@ function decode(e: Encoded): Contents {
       ...(i.revoking === true && { revoking: true as const }),
       secret: fromB64u(i.secret),
       ...(i.accepted && {
-        accepted: { userId: i.accepted.userId, boxPublic: fromB64u(i.accepted.boxPublic), signPublic: fromB64u(i.accepted.signPublic) },
+        accepted: {
+          userId: i.accepted.userId,
+          boxPublic: fromB64u(i.accepted.boxPublic),
+          signPublic: fromB64u(i.accepted.signPublic),
+          ...(typeof i.accepted.nextSignHash === "string" && { nextSignHash: i.accepted.nextSignHash }),
+        },
       }),
     })),
   };

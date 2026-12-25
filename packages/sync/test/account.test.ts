@@ -1,7 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
-import { b64u, randomBytes } from "../src/crypto";
+import {
+  b64u,
+  deriveAccountKeys,
+  fromB64u,
+  hashNextKey,
+  newAccount,
+  openSealed,
+  randomBytes,
+  seal,
+  wrapPreviousKeys,
+} from "../src/crypto";
 import { MemorySecretStore } from "./helpers/memory-secrets";
 import { startServer, type TestServer } from "./helpers/server";
 
@@ -98,4 +108,207 @@ describe("SyncAccount", () => {
     expect(secrets.values.size).toBe(0);
     expect(account.state).toBe("signed-out");
   });
+
+  it("signUp registers a next key", async () => {
+    const secrets = new MemorySecretStore();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw next", undefined, laptop);
+    expect(account.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await account.api.me()).nextSignHash).toBe(account.nextSignHash);
+    expect(account.previousKeys).toEqual([]);
+    await account.save(secrets);
+    const restored = await SyncAccount.restore(new SyncApi(server.url), secrets);
+    expect(restored!.nextSignHash).toBe(account.nextSignHash);
+    expect(restored!.previousKeys).toEqual([]);
+  });
+
+  it("restores sessions saved before next keys", async () => {
+    const secrets = new MemorySecretStore();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw old save", undefined, laptop);
+    await account.save(secrets);
+    const saved = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+    delete saved.nextSignHash;
+    delete saved.previousKeys;
+    secrets.values.set("tessera-sync-account", JSON.stringify(saved));
+    const restored = await SyncAccount.restore(new SyncApi(server.url), secrets);
+    expect(restored!.nextSignHash).toBeNull();
+    expect(restored!.previousKeys).toEqual([]);
+  });
+
+  it("logIn bootstraps a next key once", async () => {
+    const e = email();
+    await signUpWithoutNextKey(e, "pw bootstrap");
+    // Two devices at once: one registers, the other gets 409 and reads it.
+    const [a, b] = await Promise.all([
+      SyncAccount.logIn(new SyncApi(server.url), e, "pw bootstrap", laptop),
+      SyncAccount.logIn(new SyncApi(server.url), e, "pw bootstrap", phone),
+    ]);
+    expect(a.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(b.nextSignHash).toBe(a.nextSignHash);
+    expect((await a.api.me()).nextSignHash).toBe(a.nextSignHash);
+    const c = await SyncAccount.logIn(new SyncApi(server.url), e, "pw bootstrap", phone);
+    expect(c.nextSignHash).toBe(a.nextSignHash);
+  });
+
+  it("commitNextKey commits for a restored session", async () => {
+    const e = email();
+    await signUpWithoutNextKey(e, "pw commit");
+    const api = new SyncApi(server.url);
+    const res = await api.login(e, await authKeyFor(e, "pw commit"), laptop);
+    const secrets = new MemorySecretStore();
+    // A session saved before this milestone: no next key fields.
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw other", undefined, laptop);
+    await account.save(secrets);
+    const saved = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+    delete saved.nextSignHash;
+    delete saved.previousKeys;
+    Object.assign(saved, { token: res.token, userId: res.userId, deviceId: res.deviceId, email: e });
+    secrets.values.set("tessera-sync-account", JSON.stringify(saved));
+    const restored = (await SyncAccount.restore(new SyncApi(server.url), secrets))!;
+    expect(restored.nextSignHash).toBeNull();
+
+    await expect(restored.commitNextKey("wrong password")).rejects.toThrow();
+    expect(restored.nextSignHash).toBeNull();
+    await restored.commitNextKey("pw commit");
+    expect(restored.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await api.me()).nextSignHash).toBe(restored.nextSignHash);
+    // Already set: the registered one is kept.
+    const hash = restored.nextSignHash;
+    await restored.commitNextKey("pw commit");
+    expect(restored.nextSignHash).toBe(hash);
+  });
+
+  it("replaceKeys refuses the same password", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw same", undefined, laptop);
+    const before = account.nextSignHash;
+    await expect(account.replaceKeys("pw same", "pw same")).rejects.toThrow("The new password must differ from the current one");
+    expect(account.nextSignHash).toBe(before);
+    expect((await account.api.me()).nextSignHash).toBe(before);
+  });
+
+  it("replaceKeys makes the committed next key current", async () => {
+    const secrets = new MemorySecretStore();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw replace", undefined, laptop);
+    const oldHash = account.nextSignHash!;
+    const oldKeys = { ...account.keys };
+
+    const { recoveryWords, old } = await account.replaceKeys("pw replace", "pw replaced");
+    expect(recoveryWords).toHaveLength(24);
+    expect(hex(old.signPrivate)).toBe(hex(oldKeys.signPrivate));
+    expect(hex(old.boxPrivate)).toBe(hex(oldKeys.boxPrivate));
+    expect(hashNextKey(account.keys.signPublic)).toBe(oldHash);
+    expect(hex(account.keys.boxPublic)).not.toBe(hex(oldKeys.boxPublic));
+    expect(account.nextSignHash).not.toBe(oldHash);
+    expect(account.previousKeys.map((k) => hex(k.signPrivate))).toEqual([hex(oldKeys.signPrivate)]);
+    expect(account.previousKeys.map((k) => hex(k.boxPrivate))).toEqual([hex(oldKeys.boxPrivate)]);
+    const me = await account.api.me();
+    expect(me.nextSignHash).toBe(account.nextSignHash);
+    expect(me.signPublic).toBe(b64u(account.keys.signPublic));
+    expect(me.boxPublic).toBe(b64u(account.keys.boxPublic));
+
+    // Previous keys are saved; the next key never is.
+    await account.save(secrets);
+    const stored = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+    expect(Object.keys(stored).sort()).toEqual(
+      ["deviceId", "email", "keys", "nextSignHash", "previousKeys", "serverUrl", "token", "userId"],
+    );
+    const restored = (await SyncAccount.restore(new SyncApi(server.url), secrets))!;
+    expect(restored.nextSignHash).toBe(account.nextSignHash);
+    expect(restored.previousKeys.map((k) => hex(k.signPublic))).toEqual([hex(oldKeys.signPublic)]);
+    expect(hex(restored.keys.signPrivate)).toBe(hex(account.keys.signPrivate));
+
+    // A second replacement: previous keys grow, oldest first.
+    const secondHash = account.nextSignHash!;
+    await account.replaceKeys("pw replaced", "pw replaced again");
+    expect(hashNextKey(account.keys.signPublic)).toBe(secondHash);
+    expect(account.previousKeys.map((k) => hex(k.signPublic))).toEqual([hex(oldKeys.signPublic), hex(restored.keys.signPublic)]);
+  });
+
+  it("other devices are signed out by replaceKeys", async () => {
+    const e = email();
+    const { account: a } = await SyncAccount.signUp(new SyncApi(server.url), e, "pw devices", undefined, laptop);
+    const b = await SyncAccount.logIn(new SyncApi(server.url), e, "pw devices", phone);
+    await a.replaceKeys("pw devices", "pw devices new");
+    expect(await b.checkSession()).toBe(false);
+    expect(b.state).toBe("signed-out");
+    expect(await a.checkSession()).toBe(true);
+  });
+
+  it("logIn after replaceKeys gets previous keys", async () => {
+    const e = email();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "pw login", undefined, laptop);
+    await account.replaceKeys("pw login", "pw login new");
+    await expect(SyncAccount.logIn(new SyncApi(server.url), e, "pw login", phone)).rejects.toThrow();
+    const other = await SyncAccount.logIn(new SyncApi(server.url), e, "pw login new", phone);
+    expect(hex(other.keys.signPrivate)).toBe(hex(account.keys.signPrivate));
+    expect(other.nextSignHash).toBe(account.nextSignHash);
+    expect(other.previousKeys.map((k) => hex(k.boxPrivate))).toEqual(account.previousKeys.map((k) => hex(k.boxPrivate)));
+    expect(other.previousKeys.map((k) => hex(k.signPublic))).toEqual(account.previousKeys.map((k) => hex(k.signPublic)));
+  });
+
+  it("changePassword keeps the next key and previous keys usable", async () => {
+    const e = email();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "pw change 1", undefined, laptop);
+    const { old } = await account.replaceKeys("pw change 1", "pw change 2");
+    const epochKey = randomBytes(32);
+    const sealed = seal(epochKey, old.boxPublic);
+    const committed = account.nextSignHash;
+
+    await account.changePassword("pw change 2", "pw change 3");
+    const other = await SyncAccount.logIn(new SyncApi(server.url), e, "pw change 3", phone);
+    expect(other.previousKeys).toHaveLength(1);
+    expect(hex(openSealed(sealed, other.previousKeys[0]!))).toBe(hex(epochKey));
+
+    // The next key still unwraps with the new password.
+    await account.replaceKeys("pw change 3", "pw change 4");
+    expect(hashNextKey(account.keys.signPublic)).toBe(committed);
+    expect(account.previousKeys).toHaveLength(2);
+    expect(hex(openSealed(sealed, account.previousKeys[0]!))).toBe(hex(epochKey));
+  });
+
+  it("replaceKeys refuses past the size of the previous keys", async () => {
+    const e = email();
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "pw many", undefined, laptop);
+    const pre = await account.api.prelogin(e);
+    const { masterKey } = await deriveAccountKeys("pw many", fromB64u(pre.kdfSalt), pre.kdf);
+    // 31 previous keys plus the current ones no longer fit in 4096 characters.
+    const many = b64u(wrapPreviousKeys(Array.from({ length: 31 }, () => account.keys), masterKey));
+    const log: string[] = [];
+    const f: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      log.push(path);
+      const res = await fetch(input, init);
+      if (!path.endsWith("/auth/secrets") || !res.ok) return res;
+      const body = (await res.json()) as Record<string, string>;
+      body.encPreviousKeys = many;
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const api = new SyncApi(server.url, f);
+    api.token = account.api.token;
+    const secrets = new MemorySecretStore();
+    await account.save(secrets);
+    const restored = (await SyncAccount.restore(api, secrets))!;
+    await expect(restored.replaceKeys("pw many", "pw many new")).rejects.toThrow(
+      "This account has replaced its keys too many times",
+    );
+    expect(log.some((p) => p.endsWith("/auth/keys"))).toBe(false);
+    expect((await account.api.me()).nextSignHash).toBe(account.nextSignHash);
+  });
 });
+
+/** Sign up the way clients before next keys did. */
+async function signUpWithoutNextKey(e: string, password: string): Promise<void> {
+  const { signup } = await newAccount(password);
+  await new SyncApi(server.url).signup({
+    ...signup,
+    nextSignHash: undefined,
+    encNextKey: undefined,
+    encNextKeyRecovery: undefined,
+    email: e,
+    device: laptop,
+  });
+}
+
+async function authKeyFor(e: string, password: string): Promise<Uint8Array> {
+  const pre = await new SyncApi(server.url).prelogin(e);
+  return (await deriveAccountKeys(password, fromB64u(pre.kdfSalt), pre.kdf)).authKey;
+}

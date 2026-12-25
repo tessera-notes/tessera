@@ -262,6 +262,58 @@ export async function rewrapForPassword(
   };
 }
 
+/** A fresh next key, held in memory only. */
+export async function newNextKey(): Promise<NextKey> {
+  await sodiumReady();
+  const pair = sodium.crypto_sign_keypair();
+  return { signPublic: pair.publicKey, signPrivate: pair.privateKey };
+}
+
+/** Every key-related field of a `POST /auth/keys` request except the
+ * current password's `authKey`, already encoded. */
+export interface ReplacementKeys {
+  newKdfSalt: string;
+  newAuthKey: string;
+  boxPublic: string;
+  signPublic: string;
+  encPrivateMaster: string;
+  encPrivateRecovery: string;
+  recoveryAuth: string;
+  nextSignHash: string;
+  encNextKey: string;
+  encNextKeyRecovery: string;
+  encPreviousKeys: string;
+  encPreviousKeysRecovery: string;
+}
+
+/** Wrap `keys` with a fresh next key and recovery key under `password`. */
+async function wrapAccount(keys: UserKeys, password: string, previous: UserKeys[]) {
+  const next = await newNextKey();
+  const recoveryKey = randomBytes(32);
+  const recoveryWrap = recoveryWrapKey(recoveryKey);
+  const wrapped = await rewrapForPassword(keys, password, { next, previous });
+  return {
+    next,
+    recoveryWords: recoveryWordsFromKey(recoveryKey),
+    fields: {
+      kdfSalt: wrapped.kdfSalt,
+      authKey: wrapped.authKey,
+      boxPublic: b64u(keys.boxPublic),
+      signPublic: b64u(keys.signPublic),
+      encPrivateMaster: wrapped.encPrivateMaster,
+      encPrivateRecovery: b64u(encrypt(recoveryWrap, packPrivate(keys), PRIVATE_KEYS_AD)),
+      recoveryAuth: b64u(subkey(recoveryKey, "tessera-recovery-auth-v1")),
+      nextSignHash: hashNextKey(next.signPublic),
+      encNextKey: wrapped.encNextKey!,
+      encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, recoveryWrap)),
+    },
+    previous: {
+      encPreviousKeys: wrapped.encPreviousKeys ?? "",
+      encPreviousKeysRecovery: previous.length > 0 ? b64u(wrapPreviousKeys(previous, recoveryWrap)) : "",
+    },
+  };
+}
+
 /** Generate everything a new account needs (design 6.1). */
 export async function newAccount(
   password: string,
@@ -275,24 +327,31 @@ export async function newAccount(
     signPublic: signPair.publicKey,
     signPrivate: signPair.privateKey,
   };
-  const nextPair = sodium.crypto_sign_keypair();
-  const next: NextKey = { signPublic: nextPair.publicKey, signPrivate: nextPair.privateKey };
-  const recoveryKey = randomBytes(32);
-  const wrapped = await rewrapForPassword(keys, password, { next });
-  const signup: SignupKeys = {
-    kdfSalt: wrapped.kdfSalt,
-    kdf: { ...KDF },
-    authKey: wrapped.authKey,
-    boxPublic: b64u(keys.boxPublic),
-    signPublic: b64u(keys.signPublic),
-    encPrivateMaster: wrapped.encPrivateMaster,
-    encPrivateRecovery: b64u(encrypt(recoveryWrapKey(recoveryKey), packPrivate(keys), PRIVATE_KEYS_AD)),
-    recoveryAuth: b64u(subkey(recoveryKey, "tessera-recovery-auth-v1")),
-    nextSignHash: hashNextKey(next.signPublic),
-    encNextKey: wrapped.encNextKey!,
-    encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, recoveryWrapKey(recoveryKey))),
+  const { next, recoveryWords, fields } = await wrapAccount(keys, password, []);
+  return { signup: { ...fields, kdf: { ...KDF } }, recoveryWords, keys, next };
+}
+
+/** The keys of a key replacement: a new box pair, `sign` (the committed
+ * next key) as the sign pair, a fresh next key and a fresh recovery key,
+ * with `previous` (oldest first, never empty) wrapped under the new
+ * password and the new recovery key. */
+export async function replacementAccount(
+  password: string,
+  sign: NextKey,
+  previous: UserKeys[],
+): Promise<{ request: ReplacementKeys; recoveryWords: string[]; keys: UserKeys; next: NextKey }> {
+  if (previous.length === 0) throw new Error("A key replacement keeps the old keys");
+  await sodiumReady();
+  const box = sodium.crypto_box_keypair();
+  const keys: UserKeys = {
+    boxPublic: box.publicKey,
+    boxPrivate: box.privateKey,
+    signPublic: sign.signPublic,
+    signPrivate: sign.signPrivate,
   };
-  return { signup, recoveryWords: recoveryWordsFromKey(recoveryKey), keys, next };
+  const { next, recoveryWords, fields, previous: wrapped } = await wrapAccount(keys, password, previous);
+  const { kdfSalt, authKey, ...rest } = fields;
+  return { request: { ...rest, ...wrapped, newKdfSalt: kdfSalt, newAuthKey: authKey }, recoveryWords, keys, next };
 }
 
 /** 32 bytes plus an 8-bit checksum (first byte of SHA-256) as 24 words. */
