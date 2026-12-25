@@ -1,7 +1,19 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError, type SocketState } from "../src/api";
-import { deriveAccountKeys, fromB64u, newAccount } from "../src/crypto";
+import {
+  b64u,
+  deriveAccountKeys,
+  fromB64u,
+  hashNextKey,
+  newAccount,
+  randomBytes,
+  randomId,
+  recoveryWrapKey,
+  unwrapNextKey,
+  unwrapPreviousKeys,
+  wrapPreviousKeys,
+} from "../src/crypto";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -44,6 +56,66 @@ describe("SyncApi", () => {
     expect(err).toBeInstanceOf(SyncApiError);
     expect((err as SyncApiError).status).toBe(401);
     expect((err as SyncApiError).code).toBe("session_revoked");
+  });
+
+  it("api: secrets, setNextKey and replaceKeys against the server", async () => {
+    const email = "keys@example.com";
+    const first = await newAccount("the first password");
+    const api = new SyncApi(server.url);
+    // Signed up without a next key, as an account from before it existed.
+    const { nextSignHash, encNextKey, encNextKeyRecovery, ...old } = first.signup;
+    expect(encNextKeyRecovery).toBeTruthy();
+    await api.signup({ ...old, email, device: { name: "Laptop", platform: "linux" } });
+    const { masterKey, authKey } = await deriveAccountKeys("the first password", fromB64u(old.kdfSalt));
+
+    expect(await api.secrets(authKey)).toEqual({ encNextKey: "", encPreviousKeys: "" });
+    expect((await api.me()).nextSignHash).toBe("");
+    const body = { authKey: b64u(authKey), nextSignHash, encNextKey };
+    await api.setNextKey(body);
+    expect((await api.me()).nextSignHash).toBe(nextSignHash);
+    await expect(api.setNextKey(body)).rejects.toMatchObject({ status: 409, code: "already_set" });
+    const stored = await api.secrets(authKey);
+    expect(stored).toEqual({ encNextKey, encPreviousKeys: "" });
+    const next = unwrapNextKey(fromB64u(stored.encNextKey), masterKey);
+    await expect(api.secrets(new Uint8Array(32))).rejects.toMatchObject({ code: "bad_credentials" });
+
+    const second = await newAccount("the second password");
+    const { masterKey: newMaster } = await deriveAccountKeys("the second password", fromB64u(second.signup.kdfSalt));
+    const s = second.signup;
+    const recoveryKey = randomBytes(32);
+    await api.replaceKeys({
+      authKey: b64u(authKey),
+      newKdfSalt: s.kdfSalt,
+      newAuthKey: s.authKey,
+      boxPublic: s.boxPublic,
+      signPublic: b64u(next.signPublic),
+      encPrivateMaster: s.encPrivateMaster,
+      encPrivateRecovery: s.encPrivateRecovery,
+      recoveryAuth: s.recoveryAuth,
+      nextSignHash: s.nextSignHash,
+      encNextKey: s.encNextKey,
+      encNextKeyRecovery: s.encNextKeyRecovery,
+      encPreviousKeys: b64u(wrapPreviousKeys([first.keys], newMaster)),
+      encPreviousKeysRecovery: b64u(wrapPreviousKeys([first.keys], recoveryWrapKey(recoveryKey))),
+    });
+    expect((await api.me()).nextSignHash).toBe(hashNextKey(second.next.signPublic));
+    const login = await new SyncApi(server.url).login(email, fromB64u(s.authKey), { name: "Phone", platform: "android" });
+    expect(unwrapPreviousKeys(fromB64u(login.encPreviousKeys), newMaster).map((k) => b64u(k.boxPublic))).toEqual([
+      first.signup.boxPublic,
+    ]);
+  });
+
+  it("api: key-change requests are posted, listed and deleted", async () => {
+    const owner = new SyncApi(server.url);
+    const o = await newAccount("owner password");
+    await owner.signup({ ...o.signup, email: "kc-owner@example.com", device: { name: "o", platform: "test" } });
+    await expect(owner.keyChanges(randomId())).rejects.toMatchObject({ status: 404 });
+    await expect(owner.deleteKeyChange(randomId(), randomId())).rejects.toMatchObject({ status: 404 });
+    const vaultId = randomId();
+    const record = { vaultId, userId: "u", kind: "commit-next" as const, oldSignPublic: o.signup.signPublic, nextSignHash: o.signup.nextSignHash, at: 1 };
+    await expect(owner.postKeyChange(vaultId, { kind: "commit-next", record, signature: b64u(new Uint8Array(64)) })).rejects.toMatchObject({
+      status: 404,
+    });
   });
 
   it("reports a network failure as code network", async () => {

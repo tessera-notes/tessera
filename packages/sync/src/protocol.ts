@@ -1,7 +1,7 @@
 // Wire types for the sync server API (/api/v1).
 
 import type { KdfParams } from "./crypto";
-import type { EpochRecord, GrantRecord, MembershipRecord, Role } from "./records";
+import type { EpochRecord, GrantRecord, KeyChangeRecord, MembershipRecord, Role } from "./records";
 
 export interface DeviceInput {
   name: string;
@@ -18,6 +18,10 @@ export interface SignupRequest {
   encPrivateMaster: string;
   encPrivateRecovery: string;
   recoveryAuth: string;
+  /** These three are all present or all absent. */
+  nextSignHash?: string;
+  encNextKey?: string;
+  encNextKeyRecovery?: string;
   setupCode?: string;
   device: DeviceInput;
 }
@@ -36,6 +40,8 @@ export interface LoginResponse extends SessionResponse {
   encPrivateMaster: string;
   boxPublic: string;
   signPublic: string;
+  /** Empty when the account has none. */
+  encPreviousKeys: string;
 }
 
 export interface PasswordRequest {
@@ -43,6 +49,39 @@ export interface PasswordRequest {
   newKdfSalt: string;
   newAuthKey: string;
   newEncPrivateMaster: string;
+  /** Required when the account has the blob, refused when it has none. */
+  newEncNextKey?: string;
+  newEncPreviousKeys?: string;
+}
+
+/** `POST /auth/secrets`: each field is empty when the account has none. */
+export interface SecretsResponse {
+  encNextKey: string;
+  encPreviousKeys: string;
+}
+
+/** `POST /auth/next-key`: a first next key for an account without one. */
+export interface NextKeyRequest {
+  authKey: string;
+  nextSignHash: string;
+  encNextKey: string;
+}
+
+/** `POST /auth/keys`: every key and the password in one step. */
+export interface ReplaceKeysRequest {
+  authKey: string;
+  newKdfSalt: string;
+  newAuthKey: string;
+  boxPublic: string;
+  signPublic: string;
+  encPrivateMaster: string;
+  encPrivateRecovery: string;
+  recoveryAuth: string;
+  nextSignHash: string;
+  encNextKey: string;
+  encNextKeyRecovery: string;
+  encPreviousKeys: string;
+  encPreviousKeysRecovery: string;
 }
 
 export interface Me {
@@ -51,6 +90,8 @@ export interface Me {
   isAdmin: boolean;
   boxPublic: string;
   signPublic: string;
+  /** Empty when the account has none. */
+  nextSignHash: string;
 }
 
 export interface DeviceInfo {
@@ -145,6 +186,8 @@ export interface InviteAcceptance {
   email: string;
   boxPublic: string;
   signPublic: string;
+  /** Empty when the invitee's account had none. */
+  nextSignHash: string;
   mac: string;
 }
 
@@ -169,8 +212,21 @@ export interface InviteInfo {
 export interface AcceptInviteRequest {
   boxPublic: string;
   signPublic: string;
+  /** The caller's registered one; left out when the account has none. */
+  nextSignHash?: string;
   mac: string;
   envelopes: EpochEnvelope[];
+}
+
+/** `POST /vaults/{id}/key-changes`: `kind` equals `record.kind`. */
+export interface PostKeyChangeRequest extends SignedRecord<KeyChangeRecord> {
+  kind: KeyChangeRecord["kind"];
+}
+
+/** One entry of `GET /vaults/{id}/key-changes`. Not verified. */
+export interface KeyChangeRequest extends PostKeyChangeRequest {
+  userId: string;
+  created: number;
 }
 
 /** `GET` and `PUT /me/keyring`: version 0 with null data when empty. */

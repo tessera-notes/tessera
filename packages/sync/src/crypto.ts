@@ -37,9 +37,21 @@ export interface SignupKeys {
   encPrivateMaster: string;
   encPrivateRecovery: string;
   recoveryAuth: string;
+  nextSignHash: string;
+  encNextKey: string;
+  encNextKeyRecovery: string;
+}
+
+/** The sign pair that becomes current at the next key replacement. It is
+ * unwrapped in memory only and never written to device storage. */
+export interface NextKey {
+  signPublic: Uint8Array;
+  signPrivate: Uint8Array;
 }
 
 const PRIVATE_KEYS_AD = "tessera-private-keys-v1";
+const NEXT_KEY_AD = "tessera-next-key-v1";
+const PREVIOUS_KEYS_AD = "tessera-previous-keys-v1";
 const enc = new TextEncoder();
 
 export function b64u(bytes: Uint8Array): string {
@@ -192,28 +204,68 @@ export function unlockPrivateKeys(encPrivateMaster: Uint8Array, masterKey: Uint8
   return unpackPrivate(decrypt(masterKey, encPrivateMaster, PRIVATE_KEYS_AD));
 }
 
-export function unlockWithRecovery(encPrivateRecovery: Uint8Array, recoveryKey: Uint8Array): UserKeys {
-  return unpackPrivate(decrypt(subkey(recoveryKey, "tessera-recovery-wrap-v1"), encPrivateRecovery, PRIVATE_KEYS_AD));
+/** The key that wraps the recovery copies of the account's private keys. */
+export function recoveryWrapKey(recoveryKey: Uint8Array): Uint8Array {
+  return subkey(recoveryKey, "tessera-recovery-wrap-v1");
 }
 
-/** Encrypt the private keys under a new password (password change). */
+export function unlockWithRecovery(encPrivateRecovery: Uint8Array, recoveryKey: Uint8Array): UserKeys {
+  return unpackPrivate(decrypt(recoveryWrapKey(recoveryKey), encPrivateRecovery, PRIVATE_KEYS_AD));
+}
+
+/** What vault chains commit to: b64u SHA-256 of the next sign public key. */
+export function hashNextKey(signPublic: Uint8Array): string {
+  return b64u(sha256(signPublic));
+}
+
+/** AEAD over the 64-byte Ed25519 secret key. */
+export function wrapNextKey(signPrivate: Uint8Array, masterKey: Uint8Array): Uint8Array {
+  return encrypt(masterKey, signPrivate, NEXT_KEY_AD);
+}
+
+export function unwrapNextKey(data: Uint8Array, masterKey: Uint8Array): NextKey {
+  const signPrivate = decrypt(masterKey, data, NEXT_KEY_AD);
+  if (signPrivate.length !== 64) throw new DecryptError("Next key has the wrong size");
+  return { signPublic: sodium.crypto_sign_ed25519_sk_to_pk(signPrivate), signPrivate };
+}
+
+/** AEAD over 96-byte entries (boxPrivate, signPrivate), oldest first. An
+ * empty list is never encrypted: the field is left empty instead. */
+export function wrapPreviousKeys(list: UserKeys[], key: Uint8Array): Uint8Array {
+  if (list.length === 0) throw new Error("There are no previous keys to wrap");
+  const blob = new Uint8Array(96 * list.length);
+  list.forEach((keys, i) => blob.set(packPrivate(keys), 96 * i));
+  return encrypt(key, blob, PREVIOUS_KEYS_AD);
+}
+
+export function unwrapPreviousKeys(data: Uint8Array, key: Uint8Array): UserKeys[] {
+  const blob = decrypt(key, data, PREVIOUS_KEYS_AD);
+  if (blob.length === 0 || blob.length % 96 !== 0) throw new DecryptError("Previous keys have the wrong size");
+  return Array.from({ length: blob.length / 96 }, (_, i) => unpackPrivate(blob.subarray(96 * i, 96 * (i + 1))));
+}
+
+/** Encrypt the private keys under a new password (password change), with
+ * the next key and the previous keys when the account has them. */
 export async function rewrapForPassword(
   keys: UserKeys,
   password: string,
-): Promise<{ kdfSalt: string; authKey: string; encPrivateMaster: string }> {
+  extra: { next?: NextKey; previous?: UserKeys[] } = {},
+): Promise<{ kdfSalt: string; authKey: string; encPrivateMaster: string; encNextKey?: string; encPreviousKeys?: string }> {
   const salt = randomBytes(16);
   const { masterKey, authKey } = await deriveAccountKeys(password, salt);
   return {
     kdfSalt: b64u(salt),
     authKey: b64u(authKey),
     encPrivateMaster: b64u(encrypt(masterKey, packPrivate(keys), PRIVATE_KEYS_AD)),
+    ...(extra.next ? { encNextKey: b64u(wrapNextKey(extra.next.signPrivate, masterKey)) } : {}),
+    ...(extra.previous?.length ? { encPreviousKeys: b64u(wrapPreviousKeys(extra.previous, masterKey)) } : {}),
   };
 }
 
 /** Generate everything a new account needs (design 6.1). */
 export async function newAccount(
   password: string,
-): Promise<{ signup: SignupKeys; recoveryWords: string[]; keys: UserKeys }> {
+): Promise<{ signup: SignupKeys; recoveryWords: string[]; keys: UserKeys; next: NextKey }> {
   await sodiumReady();
   const box = sodium.crypto_box_keypair();
   const signPair = sodium.crypto_sign_keypair();
@@ -223,8 +275,10 @@ export async function newAccount(
     signPublic: signPair.publicKey,
     signPrivate: signPair.privateKey,
   };
+  const nextPair = sodium.crypto_sign_keypair();
+  const next: NextKey = { signPublic: nextPair.publicKey, signPrivate: nextPair.privateKey };
   const recoveryKey = randomBytes(32);
-  const wrapped = await rewrapForPassword(keys, password);
+  const wrapped = await rewrapForPassword(keys, password, { next });
   const signup: SignupKeys = {
     kdfSalt: wrapped.kdfSalt,
     kdf: { ...KDF },
@@ -232,12 +286,13 @@ export async function newAccount(
     boxPublic: b64u(keys.boxPublic),
     signPublic: b64u(keys.signPublic),
     encPrivateMaster: wrapped.encPrivateMaster,
-    encPrivateRecovery: b64u(
-      encrypt(subkey(recoveryKey, "tessera-recovery-wrap-v1"), packPrivate(keys), PRIVATE_KEYS_AD),
-    ),
+    encPrivateRecovery: b64u(encrypt(recoveryWrapKey(recoveryKey), packPrivate(keys), PRIVATE_KEYS_AD)),
     recoveryAuth: b64u(subkey(recoveryKey, "tessera-recovery-auth-v1")),
+    nextSignHash: hashNextKey(next.signPublic),
+    encNextKey: wrapped.encNextKey!,
+    encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, recoveryWrapKey(recoveryKey))),
   };
-  return { signup, recoveryWords: recoveryWordsFromKey(recoveryKey), keys };
+  return { signup, recoveryWords: recoveryWordsFromKey(recoveryKey), keys, next };
 }
 
 /** 32 bytes plus an 8-bit checksum (first byte of SHA-256) as 24 words. */

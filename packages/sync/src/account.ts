@@ -55,8 +55,13 @@ export class SyncAccount {
     device: DeviceInput = DEFAULT_DEVICE,
   ): Promise<{ account: SyncAccount; recoveryWords: string[] }> {
     const { signup, recoveryWords, keys } = await newAccount(password);
+    // The next key is not registered yet: the server would then require it in
+    // membership records and invites, which this client does not send yet.
     const res = await api.signup({
       ...signup,
+      nextSignHash: undefined,
+      encNextKey: undefined,
+      encNextKeyRecovery: undefined,
       email: email.trim(),
       ...(setupCode ? { setupCode: setupCode.trim() } : {}),
       device,
