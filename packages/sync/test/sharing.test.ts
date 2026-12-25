@@ -18,7 +18,7 @@ import {
 } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
 import { KeyChangedError, Keyring } from "../src/keyring";
-import type { InviteSummary } from "../src/protocol";
+import type { InviteSummary, VaultSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
 import {
   acceptInvite,
@@ -32,6 +32,7 @@ import {
   revokeInvite,
   rotateEpoch,
   transferOwnership,
+  verifyListedVaults,
 } from "../src/sharing";
 import { canWrite, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
@@ -754,6 +755,37 @@ describe("own vaults and interrupted activations", () => {
     expect((await victim.account.api.getKeyring()).version).toBeLessThanOrEqual(before + 2);
     // The own vault still loads with its pin.
     expect((await loadVaultKeys(victim.account.api, victim.account, pinned, after.pinFor(pinned))).role).toBe("owner");
+  });
+
+  it("listing pins own vaults that verify without a pin", async () => {
+    const { owner, user, vaultId } = await ownerVault();
+    const phone = await newDevice(user, "Owner phone");
+    const ring = await Keyring.load(phone.account.api, phone.account);
+    expect(ring.pinFor(vaultId)).toBeUndefined();
+    // Someone else's vault, listed by the server as this account's own.
+    const stranger = await ownerVault("Not yours");
+    const lying = hostile(phone.account.api, {
+      edit: (method, path, body) =>
+        method === "GET" && path === "/vaults"
+          ? [...(body as VaultSummary[]), { id: stranger.vaultId, encName: "", role: "owner", status: "active", headSeq: 0 }]
+          : undefined,
+    });
+
+    const listed = await verifyListedVaults(lying, phone.account, ring);
+    expect(listed.map((v) => [v.summary.id, v.keys?.role ?? null])).toEqual([
+      [vaultId, "owner"],
+      [stranger.vaultId, null],
+    ]);
+    expect(ring.pinFor(vaultId)).toEqual(self(owner.account));
+    expect(ring.pinFor(stranger.vaultId)).toBeUndefined();
+    const saved = await Keyring.load(owner.account.api, owner.account);
+    expect(saved.pinFor(vaultId)).toEqual(self(owner.account));
+    expect(saved.vaults.size).toBe(1);
+
+    // Listed again: nothing new to pin, so nothing is written.
+    const version = (await phone.account.api.getKeyring()).version;
+    await verifyListedVaults(phone.account.api, phone.account, ring);
+    expect((await phone.account.api.getKeyring()).version).toBe(version);
   });
 
   it("connecting with a keyring pins the vault's owner", async () => {

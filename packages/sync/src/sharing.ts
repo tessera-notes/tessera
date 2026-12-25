@@ -26,7 +26,7 @@ import {
   sodiumReady,
 } from "./crypto";
 import { KeyChangedError, type AcceptedKeys, type Keyring, type PublicKeys } from "./keyring";
-import type { InviteAcceptance, InviteRole, InviteSummary } from "./protocol";
+import type { InviteAcceptance, InviteRole, InviteSummary, VaultSummary } from "./protocol";
 import {
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
@@ -665,6 +665,41 @@ export async function activatePending(
   return { activated, warnings, keyChanges };
 }
 
+
+// ----- listing vaults -----
+
+export interface ListedVault {
+  summary: VaultSummary;
+  /** Null when the vault did not verify. */
+  keys: VaultKeys | null;
+}
+
+/** Load the keys of every vault the server lists for this account, each with
+ * the keyring's pin. A vault with no pin loads only if it is listed as owned,
+ * and then only if the chain proves this account owns it: such a vault is
+ * pinned as its own (`pinOwnVault`), so that no invite can later name
+ * another owner for it, and the keyring saved if anything was pinned. A
+ * vault that fails to load for any reason has `keys` null. */
+export async function verifyListedVaults(api: SyncApi, account: SyncAccount, keyring: Keyring): Promise<ListedVault[]> {
+  const out: ListedVault[] = [];
+  let pinned = false;
+  for (const summary of await api.vaults()) {
+    let keys: VaultKeys | null = null;
+    const pin = keyring.pinFor(summary.id);
+    try {
+      if (pin || summary.role === "owner") keys = await loadVaultKeys(api, account, summary.id, pin);
+    } catch {
+      // Shown as a vault that could not be verified.
+    }
+    if (keys && !pin && keys.ownerId === account.userId) {
+      keyring.pinOwnVault(summary.id, account);
+      pinned = true;
+    }
+    out.push({ summary, keys });
+  }
+  if (pinned) await keyring.save();
+  return out;
+}
 
 // ----- changing membership -----
 

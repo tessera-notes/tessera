@@ -13,7 +13,6 @@ import {
   fileVersions,
   InviteError,
   KeyChangedError,
-  loadVaultKeys,
   normalizeServerUrl,
   numberedPath,
   readVersion,
@@ -26,6 +25,7 @@ import {
   SyncEngine,
   transferOwnership,
   TrustError,
+  verifyListedVaults,
   type Activity,
   type ConflictCopy,
   type DeletedEntry,
@@ -247,6 +247,7 @@ export class SyncController {
       if (this.account && this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
       }
+      this.pinOwnVaults();
     } catch (e) {
       this.error = describeError(e);
     } finally {
@@ -380,7 +381,20 @@ export class SyncController {
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
       }
+      this.pinOwnVaults();
     });
+  }
+
+  /** In the background, once signed in: pin this account's own vaults that
+   * verify without a pin (made before keyrings recorded them), so that no
+   * invite can later name another owner for them. A failure waits for the
+   * next sign-in or listing. */
+  private pinOwnVaults(): void {
+    const account = this.account;
+    if (!account) return;
+    void this.loadKeyring()
+      .then((keyring) => verifyListedVaults(account.api, account, keyring))
+      .catch(() => {});
   }
 
   private async persistAccount() {
@@ -405,19 +419,15 @@ export class SyncController {
     if (!account) return [];
     return (
       (await this.run(async () => {
-        const list = await account.api.vaults();
         const keyring = await this.loadKeyring();
         const out: RemoteVault[] = [];
-        for (const v of list) {
-          let name: string;
+        // Own vaults that verify without a pin are pinned on the way.
+        for (const { summary: v, keys } of await verifyListedVaults(account.api, account, keyring)) {
+          let name = "(vault that could not be verified)";
           try {
-            // Only an owner pin anchors a vault this account does not own:
-            // without one, only its own vaults may load.
-            const pin = keyring.pinFor(v.id);
-            if (!pin && v.role !== "owner") throw new TrustError("No owner pinned for this vault");
-            name = decryptVaultName(await loadVaultKeys(account.api, account, v.id, pin), v.encName);
+            if (keys) name = decryptVaultName(keys, v.encName);
           } catch {
-            name = "(vault that could not be verified)";
+            // Shown as not verified.
           }
           out.push({ id: v.id, name, role: v.role });
         }
