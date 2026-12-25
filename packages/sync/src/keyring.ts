@@ -73,6 +73,8 @@ export class KeyChangedError extends Error {
   constructor(
     readonly userId: string,
     readonly keys?: PublicKeys,
+    /** The vault whose owner pin disagrees as well, for an invite's owner. */
+    readonly vaultId?: string,
   ) {
     super("This user's keys differ from the ones pinned earlier");
     this.name = "KeyChangedError";

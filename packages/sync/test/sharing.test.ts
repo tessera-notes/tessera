@@ -558,8 +558,9 @@ describe("invites", () => {
     ring.pin(owner.account.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "chain");
     const refused = previewInvite(member.account.api, member.account, ring, link);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
-    // It carries the invite's owner keys, for their safety code.
-    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
+    // It carries the invite's owner keys, for their safety code, and its
+    // vault, so that a confirmed change can move the vault's pin too.
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner), vaultId });
     // The link still works for an untouched keyring.
     const fresh = await Keyring.load(member.account.api, member.account);
     expect((await acceptInvite(member.account.api, member.account, fresh, link)).vaultId).toBe(vaultId);
@@ -576,7 +577,7 @@ describe("invites", () => {
 
     const refused = acceptInvite(member.account.api, member.account, ring, link);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
-    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner), vaultId });
     expect(ring.pinFor(vaultId)).toBeUndefined();
 
     // A device that already trusts another owner for this vault refuses too.
@@ -584,7 +585,11 @@ describe("invites", () => {
     const otherRing = await Keyring.load(other.account.api, other.account);
     const elsewhere = { ownerId: "someone-else", ownerSignPublic: randomBytes(32) };
     otherRing.vaults.set(vaultId, elsewhere);
-    await expect(acceptInvite(other.account.api, other.account, otherRing, link)).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(acceptInvite(other.account.api, other.account, otherRing, link)).rejects.toMatchObject({
+      name: "KeyChangedError",
+      userId: owner.account.userId,
+      vaultId,
+    });
     expect(otherRing.pinFor(vaultId)).toEqual(elsewhere);
     expect(otherRing.pins.size).toBe(0);
     expect((await owner.account.api.listInvites(vaultId)).map((i) => i.status)).toEqual(["open"]);

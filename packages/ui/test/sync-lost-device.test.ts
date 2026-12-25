@@ -1,0 +1,203 @@
+// The sync controller against a real test server: replacing keys after a
+// lost device, and confirming someone's changed keys by safety code.
+
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+
+// IndexedDB is not there in tests: the device's stores live in memory.
+vi.mock("../src/sync/idb-sync-state", async () => {
+  const { MemorySyncState, MemoryKeyringVersionStore } = await import("@tessera-notes/sync");
+  const connections = new Map<string, unknown>();
+  const seenVersions = new Map<string, InstanceType<typeof MemoryKeyringVersionStore>>();
+  const seenNotices = new Set<string>();
+  return {
+    loadConnection: async (p: string) => connections.get(p) ?? null,
+    saveConnection: async (p: string, c: unknown) => void (c === null ? connections.delete(p) : connections.set(p, c)),
+    IdbSyncState: class extends MemorySyncState {
+      async forget() {}
+    },
+    IdbKeyringVersionStore: class {
+      private readonly store: InstanceType<typeof MemoryKeyringVersionStore>;
+      constructor(userId: string) {
+        if (!seenVersions.has(userId)) seenVersions.set(userId, new MemoryKeyringVersionStore());
+        this.store = seenVersions.get(userId)!;
+      }
+      get() {
+        return this.store.get();
+      }
+      set(v: number) {
+        return this.store.set(v);
+      }
+    },
+    markKeyNoticeSeen: async (key: string) => {
+      if (seenNotices.has(key)) return false;
+      seenNotices.add(key);
+      return true;
+    },
+  };
+});
+
+import { MemoryAdapter, Vault } from "@tessera-notes/core";
+import {
+  acceptInvite,
+  b64u,
+  connectNewVault,
+  DEFAULT_SYNC_OPTIONS,
+  Keyring,
+  loadVaultKeys,
+  MemorySyncState,
+  randomBytes,
+  safetyCode,
+  SyncAccount,
+  SyncApi,
+  type SecretStore,
+} from "@tessera-notes/sync";
+import type { TesseraApp } from "../src/app.svelte";
+import { SyncController } from "../src/sync/sync-controller.svelte";
+import { startServer, type TestServer } from "../../sync/test/helpers/server";
+
+class MemorySecrets implements SecretStore {
+  private readonly values = new Map<string, string>();
+  async get(name: string) {
+    return this.values.get(name) ?? null;
+  }
+  async set(name: string, value: string) {
+    this.values.set(name, value);
+  }
+  async delete(name: string) {
+    this.values.delete(name);
+  }
+}
+
+let server: TestServer;
+const controllers: SyncController[] = [];
+
+beforeAll(async () => {
+  server = await startServer();
+  await SyncAccount.signUp(new SyncApi(server.url), "admin@example.com", "admin password", server.setupCode, { name: "x", platform: "test" });
+}, 120_000);
+afterEach(() => {
+  for (const c of controllers.splice(0)) c.dispose();
+});
+afterAll(async () => {
+  await server?.stop();
+});
+
+let apps = 0;
+const device = { name: "Check", platform: "test" };
+const nextEmail = (who: string) => `${who}${++apps}-${Date.now()}@example.com`;
+
+/** A vault open in the app on a device with a keystore. */
+async function appFor(name: string) {
+  const vault = new Vault(new MemoryAdapter({ "Note.md": `from ${name}\n` }));
+  await vault.load();
+  const secrets = new MemorySecrets();
+  const notices: string[] = [];
+  const app = {
+    vault,
+    vaultPath: `/${name}-${++apps}`,
+    name,
+    platform: { isMobile: false, os: "linux", deviceName: name, secrets },
+    notice: (text: string) => void notices.push(text),
+    config: { configDir: ".obsidian", changedOnDisk: async () => {} },
+  } as unknown as TesseraApp;
+  const sync = new SyncController(app);
+  controllers.push(sync);
+  await sync.init();
+  return { app, sync, secrets, notices };
+}
+
+/** Signed up, with this folder connected to a new remote vault. */
+async function ownerApp(name: string, password: string) {
+  const a = await appFor(name);
+  const email = nextEmail(name);
+  await a.sync.signUp(server.url, email, password, "");
+  a.sync.confirmRecoverySaved();
+  await a.sync.connectNew("Team notes");
+  expect(a.sync.error).toBeNull();
+  return { ...a, email };
+}
+
+describe("SyncController with a server", () => {
+  test("lostDevice replaces keys and finishes", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    // The lost device, which also made a vault this folder does not sync.
+    const lost = await SyncAccount.logIn(new SyncApi(server.url), a.email, "first password long", { name: "Lost phone", platform: "test" });
+    const elsewhere = new Vault(new MemoryAdapter({ "Other.md": "other\n" }));
+    await elsewhere.load();
+    const made = await connectNewVault({
+      vault: elsewhere,
+      api: lost.api,
+      account: lost,
+      keyring: await Keyring.load(lost.api, lost),
+      state: new MemorySyncState(),
+      deviceName: "Lost phone",
+      options: DEFAULT_SYNC_OPTIONS,
+      name: "Elsewhere",
+    });
+    await made.engine.stop();
+    const before = b64u(a.sync.account!.keys.signPublic);
+
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.error).toBeNull();
+    expect(a.sync.recoveryWords).toHaveLength(24);
+    const account = a.sync.account!;
+    expect(b64u(account.keys.signPublic)).not.toBe(before);
+    // Saved for the next start.
+    const restored = await SyncAccount.restore(new SyncApi(server.url), a.secrets);
+    expect(b64u(restored!.keys.signPublic)).toBe(b64u(account.keys.signPublic));
+    // The lost device is signed out.
+    await expect(lost.api.vaults()).rejects.toMatchObject({ status: 401 });
+    // Every vault moved to the new keys, the unconnected one too.
+    const ring = await Keyring.load(account.api, account);
+    const vaults = await account.api.vaults();
+    expect(vaults).toHaveLength(2);
+    for (const v of vaults) {
+      const keys = await loadVaultKeys(account.api, account, v.id, ring.pinFor(v.id));
+      expect(keys.awaitingRekey).toBeFalsy();
+      expect(b64u(keys.members.get(account.userId)!.signPublic)).toBe(b64u(account.keys.signPublic));
+    }
+    // This folder keeps syncing.
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("idle");
+    expect(a.sync.vaultKeys?.awaitingRekey).toBeFalsy();
+    // The new password logs in.
+    await SyncAccount.logIn(new SyncApi(server.url), a.email, "second password long", device);
+  });
+
+  test("confirming replaces the pin and the next activation succeeds", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "owner password long");
+    const { account: b } = await SyncAccount.signUp(new SyncApi(server.url), nextEmail("member"), "member password long", undefined, device);
+    // Another of the owner's devices pinned other keys for B earlier.
+    const outside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "owner password long", device);
+    const earlier = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    const ring = await Keyring.load(outside.api, outside);
+    ring.replacePin(b.userId, earlier, "safety-code");
+    await ring.save();
+
+    const link = await a.sync.createInviteLink("editor");
+    expect(link).toMatch(/^tessera:\/\/invite\?/);
+    await acceptInvite(b.api, b, await Keyring.load(b.api, b), link!);
+    await a.sync.syncNow();
+    await vi.waitFor(() => expect(a.sync.sharingWarnings.some((w) => w.confirm)).toBe(true), { timeout: 10_000 });
+    const warning = a.sync.sharingWarnings.find((w) => w.confirm)!;
+    expect(warning.message).toContain(b.email);
+    expect(warning.oldCode).toBe(safetyCode(earlier.boxPublic, earlier.signPublic));
+    expect(warning.newCode).toBe(safetyCode(b.keys.boxPublic, b.keys.signPublic));
+    expect(a.sync.vaultKeys!.members.has(b.userId)).toBe(false);
+
+    await a.sync.confirmKeys(warning);
+    expect(a.sync.error).toBeNull();
+    const pin = (await Keyring.load(outside.api, outside)).pins.get(b.userId)!;
+    expect(pin.via).toBe("safety-code");
+    expect(b64u(pin.signPublic)).toBe(b64u(b.keys.signPublic));
+    expect(a.sync.sharingWarnings).not.toContain(warning);
+    // The confirmation syncs again, and that sync adds B.
+    await vi.waitFor(
+      async () => {
+        if (a.sync.vaultKeys?.members.get(b.userId)?.role !== "editor") await a.sync.syncNow();
+        expect(a.sync.vaultKeys?.members.get(b.userId)?.role).toBe("editor");
+      },
+      { timeout: 15_000, interval: 500 },
+    );
+  });
+});

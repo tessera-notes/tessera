@@ -11,6 +11,8 @@ import {
   DEFAULT_SYNC_OPTIONS,
   deletedFiles,
   fileVersions,
+  finishKeyChange,
+  ForeignKeysError,
   InviteAlreadyJoinedError,
   InviteError,
   KeyChangedError,
@@ -24,6 +26,7 @@ import {
   SyncApi,
   SyncApiError,
   SyncEngine,
+  sodiumReady,
   transferOwnership,
   TrustError,
   verifyListedVaults,
@@ -35,6 +38,7 @@ import {
   type KeyNotice,
   type Keyring,
   type MemberInfo,
+  type PublicKeys,
   type RejectedChange,
   type Role,
   type SharingAlert,
@@ -45,11 +49,11 @@ import {
 } from "@tessera-notes/sync";
 import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
-import { IdbSyncState, loadConnection, saveConnection, type Connection } from "./idb-sync-state";
+import { IdbSyncState, loadConnection, markKeyNoticeSeen, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
 import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
-import { keyringSeen, loadKeyring, type KeyringSaveResult } from "./keyring-tools";
+import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
 
 /** `log-in`: this folder syncs, but no account is signed in on this device
  * (with no system keystore, a session is not kept between starts). */
@@ -91,13 +95,38 @@ export interface MembersView {
   invites: InviteRow[];
 }
 
+/** Someone's changed keys, for the user to trust once they compared the new
+ * safety code with that person. */
+export interface KeyConfirmation {
+  userId: string;
+  keys: PublicKeys;
+  /** Runs what the changed keys stopped again, once they are pinned. */
+  retry: () => Promise<unknown>;
+}
+
 /** A sharing problem to show in the panel: keyring disagreements and changed keys. */
 export interface SharingWarning {
   time: number;
   message: string;
   oldCode?: string | null;
   newCode?: string | null;
+  /** Set when the new keys are known: the user may confirm them. */
+  confirm?: KeyConfirmation;
 }
+
+/** A member's key change after losing a device, shown once per change on
+ * this device. */
+export interface KeyNoticeRow {
+  userId: string;
+  /** As the server reports it: not signed by anyone. */
+  email: string | null;
+  oldCode: string;
+  newCode: string;
+  /** When this device's pin followed the change, in ms. */
+  at: number;
+}
+
+const warningKey = (w: Omit<SharingWarning, "time" | "confirm">) => JSON.stringify([w.message, w.oldCode ?? null, w.newCode ?? null]);
 
 export interface VersionRow extends VersionEntry {
   /** Of the keys that signed this version; null when it does not verify. */
@@ -136,7 +165,7 @@ export function describeError(e: unknown): string {
   if (e instanceof TrustError) return `Sync stopped for safety: ${e.message}.`;
   if (e instanceof InviteError) return e.message;
   if (e instanceof KeyChangedError) {
-    return "Someone's keys differ from the ones pinned for them earlier, so nothing was changed. Compare safety codes with them.";
+    return "Someone's keys differ from the ones pinned for them earlier, so nothing was changed. Compare safety codes with them: the sync panel shows both.";
   }
   return e instanceof Error ? e.message : String(e);
 }
@@ -162,9 +191,19 @@ export class SyncController {
   vaultKeys = $state.raw<VaultKeys | null>(null);
   /** Keyring disagreements and changed keys, newest first. */
   sharingWarnings = $state.raw<SharingWarning[]>([]);
-  /** Members' key changes the keyring's pins followed in sharing calls made
-   * here, oldest first. */
-  keyNotices = $state.raw<KeyNotice[]>([]);
+  /** Members' key changes after a lost device, newest first: the ones this
+   * device's keyring pins followed (while syncing, in sharing calls and when
+   * finishing a key change here), each shown once on this device. */
+  keyNotices = $state.raw<KeyNoticeRow[]>([]);
+  /** The account has no next key yet (a session from before next keys):
+   * Sync settings asks for the password to protect it. */
+  nextKeyMissing = $state(false);
+  /** Someone else changed this account's keys in the vault: sync stopped.
+   * Kept until the user signs out or the app starts again. */
+  foreignKeys = $state<string | null>(null);
+  /** Shared vaults whose owner has not accepted this account's new keys yet,
+   * as the last key change found them. */
+  keyChangePending = $state(0);
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -183,6 +222,8 @@ export class SyncController {
   private shownWarnings = new Set<string>();
   /** Why the last sharing call failed. */
   private lastFailure: unknown = null;
+  /** Key notices already handled here, shown or seen before. */
+  private noticed = new Set<string>();
   private readonly initDone: Promise<void>;
   private finishInit!: () => void;
 
@@ -248,6 +289,8 @@ export class SyncController {
       this.serverUrl = this.connection?.serverUrl ?? saved ?? "";
       if (saved && this.secrets) {
         this.account = await SyncAccount.restore(new SyncApi(saved), this.secrets);
+        this.noteAccount();
+        this.adoptNextKey();
       }
       if (this.account && this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
@@ -280,7 +323,7 @@ export class SyncController {
   /** Show a sharing warning as a notice and in the panel, once per
    * distinct cause however often it is found again. */
   private warn(w: Omit<SharingWarning, "time">) {
-    const key = JSON.stringify([w.message, w.oldCode ?? null, w.newCode ?? null]);
+    const key = warningKey(w);
     if (this.shownWarnings.has(key)) return;
     this.shownWarnings.add(key);
     this.sharingWarnings = [{ ...w, time: Date.now() }, ...this.sharingWarnings].slice(0, 50);
@@ -303,25 +346,100 @@ export class SyncController {
   }
 
   /** A member's keys differ from the pinned ones (found by a sharing call
-   * here): name them and show both codes. */
-  private keyChanged(e: KeyChangedError, keys: VaultKeys | null, keyring: Keyring | null) {
+   * here): name them and show both codes. `retry` runs the call again once
+   * the user confirms the new keys. */
+  private keyChanged(e: KeyChangedError, keys: VaultKeys | null, keyring: Keyring | null, retry: () => Promise<unknown>) {
     const pinned = keyring?.pins.get(e.userId);
     const now = e.keys ?? keys?.members.get(e.userId);
     this.keyChangedWarning(
       e.userId,
       pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null,
       now ? safetyCode(now.boxPublic, now.signPublic) : null,
+      undefined,
+      now && { userId: e.userId, keys: { boxPublic: now.boxPublic, signPublic: now.signPublic }, retry },
     );
   }
 
-  private keyChangedWarning(userId: string, oldCode: string | null, newCode: string | null, email?: string) {
+  private keyChangedWarning(userId: string, oldCode: string | null, newCode: string | null, email?: string, confirm?: KeyConfirmation) {
     const known = email ?? this.emails.get(userId);
     const who = known ? `${known} (email as reported by the server)` : `the user ${userId}`;
     this.warn({
       message: `The keys of ${who} differ from the ones pinned for them, so nothing was changed for them. Compare safety codes with them.`,
       oldCode,
       newCode,
+      ...(confirm && { confirm }),
     });
+  }
+
+  /** The user compared the new safety code with the person: pin their new
+   * keys, drop the warning and run again what the change stopped. */
+  async confirmKeys(w: SharingWarning): Promise<void> {
+    const c = w.confirm;
+    if (!c) return;
+    const done = await this.run(async () => {
+      await pinConfirmedKeys(await this.loadKeyring(), c.userId, c.keys);
+      return true;
+    });
+    if (!done) return;
+    this.sharingWarnings = this.sharingWarnings.filter((x) => x !== w);
+    // A later change of theirs is shown again.
+    this.shownWarnings.delete(warningKey(w));
+    await c.retry();
+  }
+
+  // ----- key notices -----
+
+  /** Show members' key changes not shown on this device before: in the
+   * panel and as a notice. Emails are looked up in `vaultIds` (by default
+   * every vault of this account). Never throws. */
+  private async showNotices(list: readonly KeyNotice[], vaultIds?: string[]): Promise<void> {
+    if (list.length === 0) return;
+    await sodiumReady();
+    for (const n of [...list]) {
+      const key = keyNoticeKey(n);
+      if (this.noticed.has(key)) continue;
+      this.noticed.add(key);
+      let first = true;
+      try {
+        first = await markKeyNoticeSeen(key);
+      } catch {
+        // Not recorded: shown now, perhaps again later.
+      }
+      if (!first) continue;
+      const email = await this.emailOf(n.userId, vaultIds);
+      const row: KeyNoticeRow = {
+        userId: n.userId,
+        email,
+        oldCode: safetyCode(n.old.boxPublic, n.old.signPublic),
+        newCode: safetyCode(n.new.boxPublic, n.new.signPublic),
+        at: n.at,
+      };
+      this.keyNotices = [row, ...this.keyNotices].slice(0, 50);
+      this.app.notice(`${email ?? `The user ${n.userId}`} changed keys after losing a device. Compare safety codes with them: the sync panel shows both.`, 10_000);
+    }
+  }
+
+  /** The email the server reports for a user, or null. */
+  private async emailOf(userId: string, vaultIds?: string[]): Promise<string | null> {
+    const account = this.account;
+    if (this.emails.has(userId) || !account) return this.emails.get(userId) ?? null;
+    try {
+      for (const id of vaultIds ?? (await account.api.vaults()).map((v) => v.id)) {
+        for (const m of await account.api.members(id)) if (typeof m.email === "string") this.emails.set(m.userId, m.email);
+        if (this.emails.has(userId)) break;
+      }
+    } catch {
+      // Named by user id instead.
+    }
+    return this.emails.get(userId) ?? null;
+  }
+
+  /** Whether this device may remove the user from the vault this folder
+   * syncs: an owner device, and they are a member. */
+  mayRemove(userId: string): boolean {
+    const keys = this.vaultKeys;
+    const account = this.account;
+    return !!keys && !!account && keys.role === "owner" && keys.ownerId === account.userId && userId !== account.userId && keys.members.has(userId);
   }
 
   /** What the engine found while syncing: changed keys and keyring
@@ -338,7 +456,13 @@ export class SyncController {
         // Named by user id instead.
       }
     }
-    this.keyChangedWarning(a.userId, a.pinnedCode, a.newCode, a.email);
+    this.keyChangedWarning(
+      a.userId,
+      a.pinnedCode,
+      a.newCode,
+      a.email,
+      a.keys && { userId: a.userId, keys: a.keys, retry: () => this.syncNow() },
+    );
   }
 
   private async run<T>(fn: () => Promise<T>): Promise<T | undefined> {
@@ -347,6 +471,7 @@ export class SyncController {
     try {
       return await fn();
     } catch (e) {
+      if (e instanceof ForeignKeysError) this.foreignKeys = e.message;
       this.error = describeError(e);
       return undefined;
     } finally {
@@ -368,6 +493,7 @@ export class SyncController {
       this.accountState = "active";
       this.keyring = null;
       this.recoveryWords = recoveryWords;
+      this.noteAccount();
       await this.persistAccount();
     });
   }
@@ -382,6 +508,8 @@ export class SyncController {
       this.account = await SyncAccount.logIn(this.api(server), email, password, this.device);
       this.accountState = "active";
       this.keyring = null;
+      this.foreignKeys = null;
+      this.noteAccount();
       await this.persistAccount();
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
@@ -392,18 +520,121 @@ export class SyncController {
 
   /** In the background, once signed in: pin this account's own vaults that
    * verify without a pin (made before keyrings recorded them), so that no
-   * invite can later name another owner for them. A failure waits for the
-   * next sign-in or listing. */
+   * invite can later name another owner for them. An account whose keys
+   * were replaced (here or on another device) also moves every vault still
+   * on its earlier keys (`finishKeyChange`, which pins on the way). A
+   * failure waits for the next sign-in or listing. */
   private pinOwnVaults(): void {
     const account = this.account;
     if (!account) return;
     void this.loadKeyring()
-      .then((keyring) => verifyListedVaults(account.api, account, keyring))
+      .then(async (keyring) => {
+        if (account.previousKeys.length === 0) {
+          await verifyListedVaults(account.api, account, keyring);
+          return;
+        }
+        const notices: KeyNotice[] = [];
+        try {
+          await finishKeyChange(account.api, account, notices, keyring);
+        } finally {
+          await this.showNotices(notices);
+        }
+      })
       .catch(() => {});
   }
 
   private async persistAccount() {
     if (this.account && this.secrets) await this.account.save(this.secrets);
+  }
+
+  private noteAccount() {
+    this.nextKeyMissing = !!this.account && !this.account.nextSignHash;
+  }
+
+  /** In the background: a session saved without a next key takes the one
+   * another device registered meanwhile. */
+  private adoptNextKey(): void {
+    const account = this.account;
+    if (!account || account.nextSignHash) return;
+    void account
+      .refreshNextKey()
+      .then(async () => {
+        if (this.account !== account || !account.nextSignHash) return;
+        this.noteAccount();
+        await this.persistAccount();
+      })
+      .catch(() => {});
+  }
+
+  /** Register a next key for an account that has none, so that a lost
+   * device can later be cut off. */
+  async protectAccount(password: string): Promise<void> {
+    const account = this.account;
+    if (!account) return;
+    await this.run(async () => {
+      await account.commitNextKey(password);
+      if (this.account !== account) return;
+      this.noteAccount();
+      await this.persistAccount();
+    });
+  }
+
+  /** "I lost a device": replace this account's keys and password, which
+   * signs out every other device, then move every vault this account is in
+   * to the new keys. The new recovery words show until the user confirms
+   * they saved them. The engine stops meanwhile and starts again after. */
+  async lostDevice(current: string, next: string): Promise<void> {
+    const account = this.account;
+    if (!account) return;
+    await this.run(async () => {
+      if (next.length < 8) throw new Error("Use a new password of at least 8 characters.");
+      if (next === current) throw new Error("The new password must differ from the current one.");
+      const restart = this.engine !== null;
+      await this.stopEngine();
+      let failure: { e: unknown } | null = null;
+      try {
+        const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account));
+        this.recoveryWords = recoveryWords;
+        // Saved at once: the keys on this device must be the new ones.
+        await this.persistAccount();
+        this.noteAccount();
+        await this.finish(account);
+      } catch (e) {
+        failure = { e };
+      }
+      const c = this.connection;
+      if (restart && this.account === account && c && c.serverUrl === account.api.baseUrl) {
+        try {
+          await this.startEngine(c.vaultId);
+        } catch (e) {
+          // Reported unless something failed first.
+          failure ??= { e };
+        }
+      }
+      if (failure) throw failure.e;
+    });
+  }
+
+  /** Move every vault this account is in to its current keys again: after
+   * `lostDevice` stopped partway. Safe to run at any time. */
+  async finishKeys(): Promise<void> {
+    const account = this.account;
+    if (!account) return;
+    await this.run(() => this.finish(account));
+  }
+
+  private async finish(account: SyncAccount): Promise<void> {
+    // The replacement re-encrypted the keyring: never an instance from before.
+    this.keyring = null;
+    const keyring = await this.loadKeyring();
+    const notices: KeyNotice[] = [];
+    try {
+      const { pending, warnings } = await finishKeyChange(account.api, account, notices, keyring);
+      this.keyChangePending = pending;
+      for (const message of warnings) this.warn({ message });
+    } finally {
+      await this.showNotices(notices);
+    }
   }
 
   async logOut(): Promise<void> {
@@ -416,6 +647,8 @@ export class SyncController {
       this.account = null;
       this.keyring = null;
       this.recoveryWords = null;
+      this.foreignKeys = null;
+      this.noteAccount();
     });
   }
 
@@ -546,12 +779,17 @@ export class SyncController {
         void saveConnection(this.app.vaultPath, this.connection).catch(() => {});
       }
       this.noteAccess();
+      void this.showNotices(engine.keyNotices, [engine.vaultId]);
       if (engine.status.state === "idle" && this.unfinishedRevocations.size > 0) void this.retryRevocations();
     };
     this.offEngine.push(
       engine.on("status", refresh),
       engine.on("activity", refresh),
-      engine.on("error", refresh),
+      engine.on("error", (e) => {
+        // The alarm: shown until the user signs out or starts the app again.
+        if (this.engine === engine && e instanceof ForeignKeysError) this.foreignKeys = e.message;
+        refresh();
+      }),
       engine.on("options", (o) => {
         if (this.engine === engine) this.followOptions(engine, o as SyncOptions);
       }),
@@ -610,6 +848,7 @@ export class SyncController {
       this.account = account;
       this.accountState = "active";
       this.serverUrl = account.api.baseUrl;
+      this.noteAccount();
     }
     this.keyring = keyring;
     if (this.connection) {
@@ -654,7 +893,7 @@ export class SyncController {
         }
       } catch (e) {
         this.lastFailure = e;
-        if (e instanceof KeyChangedError) this.keyChanged(e, engine.keys, keyring);
+        if (e instanceof KeyChangedError) this.keyChanged(e, engine.keys, keyring, () => this.sharing(fn));
         throw e;
       }
     });
@@ -723,14 +962,14 @@ export class SyncController {
     await this.sharing(({ account, keys }) => changeRole(account.api, account, keys, userId, role));
   }
 
-  /** Run `fn` with a list for the key-change notices it raises, kept in
-   * `keyNotices` even when it throws. */
+  /** Run `fn` with a list for the key-change notices it raises, shown
+   * (`keyNotices`) even when it throws. */
   private async noting<T>(fn: (notices: KeyNotice[]) => Promise<T>): Promise<T> {
     const notices: KeyNotice[] = [];
     try {
       return await fn(notices);
     } finally {
-      if (notices.length > 0) this.keyNotices = [...this.keyNotices, ...notices];
+      await this.showNotices(notices, this.engine ? [this.engine.vaultId] : undefined);
     }
   }
 
@@ -798,7 +1037,7 @@ export class SyncController {
           this.unfinishedRevocations.delete(id);
         } catch (e) {
           if (e instanceof KeyChangedError) {
-            this.keyChanged(e, engine.keys, keyring);
+            this.keyChanged(e, engine.keys, keyring, () => this.revokeInvite(id));
             this.unfinishedRevocations.delete(id);
           }
           if (e instanceof InviteAlreadyJoinedError) {

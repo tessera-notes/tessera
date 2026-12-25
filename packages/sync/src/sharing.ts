@@ -342,10 +342,10 @@ export async function previewInvite(api: SyncApi, account: SyncAccount, keyring:
   const { payload } = await openInvite(api, account, link);
   const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
   const known = keyring.vaults.get(payload.vaultId);
-  if (known && !sameOwnerAs(payload)(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (known && !sameOwnerAs(payload)(known)) throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   const pinned = keyring.pins.get(payload.ownerId);
   if (pinned && !(equalBytes(pinned.boxPublic, ownerKeys.boxPublic) && equalBytes(pinned.signPublic, ownerKeys.signPublic))) {
-    throw new KeyChangedError(payload.ownerId, ownerKeys);
+    throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   }
   const listed = await api.vaults();
   if (Array.isArray(listed) && listed.some((v) => v?.id === payload.vaultId && v.status === "active")) {
@@ -387,13 +387,13 @@ export async function acceptInvite(
   const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
   const known = keyring.vaults.get(vaultId);
   const sameOwner = sameOwnerAs(payload);
-  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   const listed = await api.vaults();
   if (Array.isArray(listed) && listed.some((v) => v?.id === vaultId && v.status === "active")) {
     throw new InviteError("already_member", SERVER_REFUSALS.already_member);
   }
   const pinned = keyring.pin(payload.ownerId, ownerKeys, "invite");
-  if (pinned === "changed") throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (pinned === "changed") throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   keyring.vaults.set(vaultId, { ownerId: payload.ownerId, ownerSignPublic: payload.ownerSignPublic });
   const { vaultConflicts } = await keyring.save();
   if (vaultConflicts.includes(vaultId)) {
@@ -402,7 +402,7 @@ export async function acceptInvite(
     keyring.vaults.delete(vaultId);
     if (pinned === "new") keyring.pins.delete(payload.ownerId);
     await keyring.save().catch(() => {});
-    throw new KeyChangedError(payload.ownerId, ownerKeys);
+    throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   }
 
   const mine = { boxPublic: account.keys.boxPublic, signPublic: account.keys.signPublic };

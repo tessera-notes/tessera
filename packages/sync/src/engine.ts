@@ -82,6 +82,9 @@ export type SharingAlert =
       pinnedCode: string | null;
       /** Of the keys the chain or the invite shows now. */
       newCode: string | null;
+      /** Those keys, for the user to confirm once they compared the safety
+       * code with the person (`Keyring.replacePin`). */
+      keys?: PublicKeys;
     }
   | {
       /** A keyring save found disagreements with another of this
@@ -822,6 +825,7 @@ export class SyncEngine {
       ...(email !== undefined && { email }),
       pinnedCode: pinned ? safetyCode(pinned.boxPublic, pinned.signPublic) : null,
       newCode: now ? safetyCode(now.boxPublic, now.signPublic) : null,
+      ...(now && { keys: { boxPublic: now.boxPublic, signPublic: now.signPublic } }),
     });
   }
 

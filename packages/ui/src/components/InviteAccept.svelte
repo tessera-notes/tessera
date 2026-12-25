@@ -29,6 +29,9 @@
       <div class="modal-title" id="invite-accept-title">Join a shared vault</div>
       <div class="modal-content">
         {#if flow.error}<div class="sync-error" role="alert">{flow.error}</div>{/if}
+        {#if flow.step === "error" && flow.changed}
+          <button class="sync-confirm-keys" disabled={flow.busy} onclick={() => void flow.confirmChangedKeys()}>I checked the new safety code with them</button>
+        {/if}
 
         {#if flow.step === "signin"}
           <p>This invite is for the sync server below. Log in to it, or create an account there, to accept the invite.</p>

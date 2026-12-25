@@ -17,11 +17,12 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
   dbPromise ??= new Promise((resolve, reject) => {
-    const r = indexedDB.open("tessera-sync", 2);
+    const r = indexedDB.open("tessera-sync", 3);
     r.onupgradeneeded = () => {
-      // Version 2 adds "keyring-seen"; stores made before are kept.
+      // Version 2 adds "keyring-seen", version 3 "keyNoticesSeen"; stores
+      // made before are kept, with their data.
       const have = r.result.objectStoreNames;
-      for (const name of ["connections", "state", "keyring-seen"]) {
+      for (const name of ["connections", "state", "keyring-seen", "keyNoticesSeen"]) {
         if (!have.contains(name)) r.result.createObjectStore(name);
       }
     };
@@ -92,4 +93,24 @@ export class IdbKeyringVersionStore implements KeyringVersionStore {
       tx.onerror = () => reject(tx.error);
     });
   }
+}
+
+/** Record a member's key change as shown on this device (keyed by their
+ * user id and new sign key, see `keyNoticeKey`). Returns whether it was not
+ * shown before; read and written in one transaction, so that two windows
+ * never both show it. */
+export async function markKeyNoticeSeen(key: string): Promise<boolean> {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("keyNoticesSeen", "readwrite");
+    const store = tx.objectStore("keyNoticesSeen");
+    let first = false;
+    const r = store.get(key);
+    r.onsuccess = () => {
+      first = r.result === undefined;
+      if (first) store.put(Date.now(), key);
+    };
+    tx.oncomplete = () => resolve(first);
+    tx.onerror = () => reject(tx.error);
+  });
 }

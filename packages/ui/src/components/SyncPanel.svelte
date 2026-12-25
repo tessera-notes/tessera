@@ -1,8 +1,20 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
+  import type { KeyNoticeRow } from "../sync/sync-controller.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   const sync = $derived(app.sync);
+
+  const who = (n: KeyNoticeRow) => n.email ?? `The user ${n.userId}`;
+
+  async function remove(n: KeyNoticeRow) {
+    const ok = await app.confirm(
+      "Remove member",
+      `Remove ${n.email ?? "this member"} from this vault? Do this if the key change was not theirs. The vault gets a new key that only the remaining members receive, so they cannot read anything written from now on. The copies already on their devices stay there.`,
+      "Remove",
+    );
+    if (ok) await sync.removeMember(n.userId);
+  }
 
   const VERB: Record<string, string> = {
     upload: "Uploaded",
@@ -22,6 +34,9 @@
       <button class="clickable-icon" aria-label="Sync now" onclick={() => void sync.syncNow()}>Sync now</button>
       <button class="clickable-icon" aria-label="Close" onclick={() => (sync.panelOpen = false)}>×</button>
     </div>
+    {#if sync.foreignKeys}
+      <div class="sync-error sync-foreign-keys" role="alert">{sync.foreignKeys}</div>
+    {/if}
     {#if sync.uiState === "signed-out"}
       <p class="sync-panel-note">Signed out. Open Settings, Sync to log in again.</p>
     {:else if sync.uiState === "offline"}
@@ -32,6 +47,21 @@
     {#if sync.uiState !== "removed" && sync.access === "pending"}
       <p class="sync-panel-note sync-pending-note">Waiting for the owner to approve</p>
     {/if}
+    {#if sync.keyNotices.length}
+      <div class="sync-panel-section">Key changes</div>
+      {#each sync.keyNotices as n (`${n.userId}|${n.newCode}`)}
+        <div class="sync-panel-row sync-key-notice">
+          <span class="sync-activity-time">{time(n.at)}</span> {who(n)} changed keys after losing a device{n.email ? " (email as reported by the server)" : ""}.
+          <div>Old safety code: <span class="sync-safety-code">{n.oldCode}</span>. New safety code: <span class="sync-safety-code">{n.newCode}</span>.</div>
+          {#if sync.mayRemove(n.userId)}
+            <div class="sync-key-notice-actions">
+              <span class="sync-panel-note">Not them? Remove them from this vault.</span>
+              <button class="mod-warning" disabled={sync.busy} onclick={() => void remove(n)}>Remove</button>
+            </div>
+          {/if}
+        </div>
+      {/each}
+    {/if}
     {#if sync.sharingWarnings.length}
       <div class="sync-panel-section">Sharing</div>
       {#each sync.sharingWarnings as w}
@@ -39,6 +69,9 @@
           <span class="sync-activity-time">{time(w.time)}</span> {w.message}
           {#if w.oldCode !== undefined || w.newCode !== undefined}
             <div>Pinned safety code: {w.oldCode ?? "none"}. Safety code now: {w.newCode ?? "unknown"}.</div>
+          {/if}
+          {#if w.confirm}
+            <button class="sync-confirm-keys" disabled={sync.busy} onclick={() => void sync.confirmKeys(w)}>I checked the new safety code with them</button>
           {/if}
         </div>
       {/each}

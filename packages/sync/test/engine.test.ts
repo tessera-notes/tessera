@@ -605,6 +605,8 @@ describe("SyncEngine with roles", () => {
       email: member.account.email,
       pinnedCode: safetyCode(earlier.boxPublic, earlier.signPublic),
       newCode: safetyCode(member.account.keys.boxPublic, member.account.keys.signPublic),
+      // The keys themselves, for a change the user confirms by safety code.
+      keys: { boxPublic: member.account.keys.boxPublic, signPublic: member.account.keys.signPublic },
     };
     // Found by the first cycle (inside start), then once however many
     // cycles see it again.
@@ -641,6 +643,7 @@ describe("SyncEngine with roles", () => {
         userId: staying.userId,
         pinnedCode: safetyCode(earlier.boxPublic, earlier.signPublic),
         newCode: safetyCode(staying.keys.boxPublic, staying.keys.signPublic),
+        keys: { boxPublic: staying.keys.boxPublic, signPublic: staying.keys.signPublic },
       },
     ]);
     expect(seen).toEqual([]);

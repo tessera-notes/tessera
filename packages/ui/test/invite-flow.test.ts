@@ -8,6 +8,7 @@ const idb = vi.hoisted(() => ({ loadConnection: vi.fn() }));
 vi.mock("../src/sync/idb-sync-state", async (real) => ({ ...(await real<object>()), ...idb }));
 
 import { MemoryAdapter } from "@tessera-notes/core";
+import { KeyChangedError, safetyCode } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
 import type { Platform } from "../src/platform";
 import { InviteFlow } from "../src/sync/invite-flow.svelte";
@@ -100,5 +101,34 @@ describe("InviteFlow", () => {
     await f.join();
     await f.chooseFolder();
     expect(open).toHaveBeenLastCalledWith("/empty");
+  });
+
+  test("confirming the owner's new safety code replaces the pins and reads the invite again", async () => {
+    const old = new Uint8Array(32).fill(7);
+    const save = vi.fn(async () => ({ conflicts: [], vaultConflicts: [] }));
+    const ring = {
+      pins: new Map([["o", { boxPublic: old, signPublic: old, via: "invite", at: 1 }]]),
+      vaults: new Map([["v1", { ownerId: "o", ownerSignPublic: old }]]),
+      replacePin: vi.fn(),
+      save,
+    };
+    tools.loadKeyring.mockResolvedValue(ring);
+    sync.previewInvite.mockRejectedValueOnce(new KeyChangedError("o", { boxPublic: KEY, signPublic: KEY }, "v1")).mockResolvedValue(preview);
+    const f = flow();
+    await f.start(LINK);
+    expect(f.step).toBe("error");
+    expect(f.error).toContain(safetyCode(old, old));
+    expect(f.error).toContain(safetyCode(KEY, KEY));
+    expect(f.error).not.toMatch(/ask for a new invite/);
+    expect(f.changed).not.toBeNull();
+
+    await f.confirmChangedKeys();
+    expect(ring.replacePin).toHaveBeenCalledWith("o", { boxPublic: KEY, signPublic: KEY }, "safety-code");
+    expect(ring.vaults.get("v1")).toEqual({ ownerId: "o", ownerSignPublic: KEY });
+    expect(save).toHaveBeenCalled();
+    expect(sync.previewInvite).toHaveBeenCalledTimes(2);
+    expect(f.step).toBe("confirm");
+    expect(f.changed).toBeNull();
+    expect(f.error).toBeNull();
   });
 });
