@@ -7,7 +7,8 @@ import type { SyncAccount } from "./account";
 import { SyncApiError, type SyncApi } from "./api";
 import { equalBytes } from "./crypto";
 import type { KeyNotice, Keyring } from "./keyring";
-import { activatePending, rotateEpoch, type ChangedInvitee } from "./sharing";
+import { acceptKeyChanges, ownRekeyUnrotated, selfRekey } from "./keychange";
+import { activatePending, reloadOwnerKeys, rotateEpoch, type ChangedInvitee } from "./sharing";
 import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
 
 /** The server no longer knows this account as a member of the vault: it
@@ -76,7 +77,7 @@ function anchoredByHeadOwner(keys: VaultKeys): boolean {
  * nothing else), and gets its entry; a pinned owner who handed the vault on
  * is replaced by the head owner once the head owner's epoch anchors the
  * chain. Saved before the keys are used. */
-async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
+export async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
   if (!pin) {
     if (keys.role !== "owner" || keys.ownerId !== account.userId) return;
     keyring.pinOwnVault(keys.vaultId, account, keys.ownerSignPublic);
@@ -105,13 +106,16 @@ export async function loadEngineKeys(
   return { keys, head };
 }
 
-/** An owner device's duties on each sync: make the new epoch the vault waits
- * for (after a transfer to this account, a removal whose rotation did not
- * happen, or a member's `rekey`), then add the members who accepted invites.
- * `changed` says the keys must be loaded again. Members' key changes the
- * keyring's pins followed are added to `notices` (kept by the caller even
- * when this throws) and returned as `notices` too. Needs a freshly loaded
- * keyring. */
+/** An owner device's duties on each sync: record the members' key changes
+ * (`acceptKeyChanges`, before any rotation of its own, so that a member
+ * whose `rekey` no epoch follows yet is granted every key first), make the
+ * new epoch the vault waits for (after a transfer to this account, a
+ * removal whose rotation did not happen, or a `rekey`; for this owner's own
+ * `rekey` through `selfRekey`, which also revokes the vault's invites and
+ * moves the pin), then add the members who accepted invites. `changed` says
+ * the keys must be loaded again. Members' key changes the keyring's pins
+ * followed are added to `notices` (kept by the caller even when this
+ * throws) and returned as `notices` too. Needs a freshly loaded keyring. */
 export async function ownerDuties(
   api: SyncApi,
   account: SyncAccount,
@@ -120,12 +124,18 @@ export async function ownerDuties(
   notices: KeyNotice[],
 ): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[]; notices: KeyNotice[] }> {
   // While the chain names this owner's previous key, the current key signs
-  // nothing there: the vault's rekey comes first.
+  // nothing there: the vault's rekey comes first (`finishKeyChange`).
   if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys || keys.awaitingRekey) {
     return { changed: false, warnings: [], keyChanges: [], notices };
   }
   let current = keys;
-  if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current, notices);
+  const accepted = await acceptKeyChanges(api, account, keyring, current, notices);
+  if (accepted.changed) current = await reloadOwnerKeys(api, account, keys.vaultId, keyring.pinFor(keys.vaultId), current);
+  if (current.needsRotation) {
+    current = ownRekeyUnrotated(account, current)
+      ? await selfRekey(api, account, keyring, current, notices)
+      : await rotateEpoch(api, account, keyring, current, notices);
+  }
   const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);
-  return { changed: current !== keys || activated > 0, warnings, keyChanges, notices };
+  return { changed: current !== keys || activated > 0, warnings: [...accepted.warnings, ...warnings], keyChanges, notices };
 }

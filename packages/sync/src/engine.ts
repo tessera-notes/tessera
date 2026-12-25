@@ -34,7 +34,7 @@ import {
 import type { ChangeInput, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
-import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
+import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
@@ -169,7 +169,7 @@ function isNetwork(e: unknown): boolean {
 
 /** Errors that end the cycle instead of failing one file or change. */
 function isFatal(e: unknown): boolean {
-  return e instanceof SyncApiError || e instanceof RemovedError || e instanceof ChainRollbackError;
+  return e instanceof SyncApiError || e instanceof RemovedError || e instanceof ChainRollbackError || e instanceof ForeignKeysError;
 }
 
 /** Errors that end the cycle even where a server refusal fails one file:
@@ -179,7 +179,8 @@ function stopsCycle(e: unknown): boolean {
     isNetwork(e) ||
     (e instanceof SyncApiError && e.status === 401) ||
     e instanceof RemovedError ||
-    e instanceof ChainRollbackError
+    e instanceof ChainRollbackError ||
+    e instanceof ForeignKeysError
   );
 }
 
@@ -194,6 +195,10 @@ class KeyNotHeldError extends Error {
 }
 
 const WAITING_FOR_KEYS = "Waiting for the key to this vault's newest changes";
+
+/** The chain still names this account's previous keys (`awaitingRekey`): it
+ * reads with them and writes nothing until the owner records the new ones. */
+const AWAITING_NEW_KEYS = "Waiting for the owner to accept your new keys";
 
 /** Edits held on this device while an owner, editor or activated member
  * may not write yet (a new epoch is due, or the keys are not owner-issued). */
@@ -274,9 +279,12 @@ export class SyncEngine {
   private noticeSeq = 0;
   /** Push notices received so far. */
   private notices = 0;
-  /** A push notice said an invite was accepted: an owner device activates
-   * the new member in the next cycle. */
-  private inviteAccepted = false;
+  /** A push notice said an invite was accepted or a member asked for a key
+   * change: an owner device activates or records it in the next cycle. */
+  private ownerEvent = false;
+  /** The verified chain named this account with keys it does not hold: the
+   * engine stopped for good, showing the alarm. */
+  private foreignKeys = false;
   /** Names for conflict copies, looked up at most once per cycle. */
   private copyNames: { devices?: Map<string, string>; members?: Map<string, string> } = {};
   private unsubscribe: (() => void) | null = null;
@@ -369,9 +377,9 @@ export class SyncEngine {
       [this.vaultId],
       (_vault, seq, event) => {
         this.notices++;
-        if (event === "invite-accepted") {
+        if (event === "invite-accepted" || event === "key-change") {
           // The head did not move: a cycle is wanted all the same.
-          this.inviteAccepted = true;
+          this.ownerEvent = true;
           if (!this.running) void this.enqueue(false);
           return;
         }
@@ -581,7 +589,7 @@ export class SyncEngine {
   // ----- the cycle -----
 
   private async cycle(flush: boolean): Promise<void> {
-    if (this.removed) return;
+    if (this.removed || this.foreignKeys) return;
     if (this.account.state === "signed-out") {
       this.setStatus({ state: "signed-out" });
       return;
@@ -589,7 +597,7 @@ export class SyncEngine {
     this.running = true;
     let ok = false;
     this.copyNames = {};
-    this.inviteAccepted = false;
+    this.ownerEvent = false;
     this.setStatus({ state: "syncing" });
     try {
       await this.refreshKeys();
@@ -624,7 +632,12 @@ export class SyncEngine {
         ...[...this.fileErrors].map(([path, message]) => ({ path, message })),
         ...this.warnings.map((message) => ({ path: "", message })),
         ...(this.waitingForKeys ? [{ path: "", message: WAITING_FOR_KEYS }] : []),
-        ...(this.heldForKey > 0 ? [{ path: "", message: heldForKey(this.heldForKey) }] : []),
+        // Held edits wait for the owner's acceptance then, not for an epoch.
+        ...(this.k.awaitingRekey
+          ? [{ path: "", message: AWAITING_NEW_KEYS }]
+          : this.heldForKey > 0
+            ? [{ path: "", message: heldForKey(this.heldForKey) }]
+            : []),
       ];
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
@@ -635,6 +648,14 @@ export class SyncEngine {
         this.removed = true;
         this.halt();
         this.setStatus({ state: "removed", pending: 0, errors: [] });
+      } else if (e instanceof ForeignKeysError) {
+        // Someone else changed this account's keys in the vault: stop for
+        // good with the alarm, touching no file. Syncing again would only
+        // raise it again; signing in afresh starts a new engine.
+        this.foreignKeys = true;
+        this.halt();
+        this.emit("error", e);
+        this.setStatus({ state: "error", errors: [{ path: "", message: e.message }] });
       } else if (isNetwork(e)) {
         this.setStatus({ state: "offline" });
       } else if (e instanceof SyncApiError && e.status === 401) {
@@ -654,7 +675,7 @@ export class SyncEngine {
       await this.store.save(this.st);
       // Only after a successful cycle: a failing one (offline) retries on
       // the poll timer, never in a tight loop.
-      if (ok && (this.noticeSeq > this.st.cursor || this.inviteAccepted) && !this.stopped) void this.enqueue(false);
+      if (ok && (this.noticeSeq > this.st.cursor || this.ownerEvent) && !this.stopped) void this.enqueue(false);
     }
   }
 
@@ -702,9 +723,10 @@ export class SyncEngine {
     if (!this.vaultKeys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
   }
 
-  /** On an owner device with a keyring: make a missing epoch, add accepted
-   * invitees, and show what went wrong as warnings (once in the activity
-   * list). A failure here never stops the vault from syncing. */
+  /** On an owner device with a keyring: record members' key changes, make a
+   * missing epoch, add accepted invitees, and show what went wrong as
+   * warnings (once in the activity list). A failure here never stops the
+   * vault from syncing, except keys someone else changed. */
   private async ownerDuties(): Promise<void> {
     this.warnings = [];
     if (!this.ring || !this.vaultKeys) return;
@@ -715,7 +737,7 @@ export class SyncEngine {
       ({ warnings, changed, keyChanges } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys, this.keyNotices));
       for (const k of keyChanges) this.keyChanged(k.userId, k, k.email);
     } catch (e) {
-      if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401)) throw e;
+      if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401) || e instanceof ForeignKeysError) throw e;
       // A rotation refused for a member's changed keys.
       if (e instanceof KeyChangedError) this.keyChanged(e.userId, e.keys ?? this.vaultKeys.members.get(e.userId) ?? null);
       warnings = [e instanceof Error ? e.message : String(e)];
@@ -887,7 +909,7 @@ export class SyncEngine {
       try {
         await this.reloadKeys();
       } catch (e) {
-        if (!(e instanceof TrustError) || e instanceof ChainRollbackError) throw e;
+        if (!(e instanceof TrustError) || e instanceof ChainRollbackError || e instanceof ForeignKeysError) throw e;
         this.reject(ch, e.message);
         return null;
       }

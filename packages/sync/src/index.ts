@@ -9,5 +9,6 @@ export * from "./sharing";
 export * from "./state";
 export * from "./paths";
 export * from "./engine";
+export * from "./finish-keychange";
 export * from "./server-url";
 export * from "./history";

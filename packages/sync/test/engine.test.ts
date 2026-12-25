@@ -16,7 +16,8 @@ import {
   transferOwnership,
 } from "../src/sharing";
 import type { VaultSyncState } from "../src/state";
-import { loadVaultKeys, type VaultKeys } from "../src/vault-keys";
+import { requestKeyChange, selfRekey } from "../src/keychange";
+import { canWrite, ForeignKeysError, loadVaultKeys, type VaultKeys } from "../src/vault-keys";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, snapshot, syncAll, type Device } from "./helpers/devices";
 import { addMember, appendRecord, memberOf, newUser as newAccountUser, rotate } from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
@@ -1830,6 +1831,121 @@ describe("SyncEngine push notices", () => {
     await owner.engine.syncNow();
     const { member } = await invitee(owner, vaultId, "editor");
     expect(await until(async () => (await vaultStatus(member, vaultId)) === "active", 5000)).toBe(true);
+  });
+});
+
+describe("SyncEngine after a key replacement", () => {
+  const NEW_PASSWORD = "the member's new password";
+
+  /** An owner device syncing a vault with an active editor syncing too. */
+  async function withEditor(memberFetch?: typeof fetch) {
+    const { owner, vaultId } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor", memberFetch);
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(member, vaultId);
+    expect(engine.status.role).toBe("editor");
+    return { owner, vaultId, member, engine };
+  }
+
+  const memberKeys = async (member: Device, vaultId: string) =>
+    loadVaultKeys(member.account.api, member.account, vaultId, (await Keyring.load(member.account.api, member.account)).pinFor(vaultId));
+
+  it("shows waiting status until the owner accepts", async () => {
+    const log: string[] = [];
+    const { owner, member, engine } = await withEditor(logging(log));
+    await member.account.replaceKeys("engine test password", NEW_PASSWORD);
+    await owner.vault.create("while-waiting.md", "from the owner\n");
+    await owner.engine!.syncNow();
+    await member.vault.create("held.md", "held until accepted\n");
+    log.length = 0;
+    await engine.syncNow();
+    expect(engine.keys?.awaitingRekey).toBe(true);
+    expect(engine.status.state).toBe("error");
+    expect(engine.status.errors).toEqual([{ path: "", message: "Waiting for the owner to accept your new keys" }]);
+    expect(writesIn(log)).toEqual([]);
+    // Still reading with the previous keys.
+    expect(await member.adapter.read("while-waiting.md")).toBe("from the owner\n");
+
+    expect(await requestKeyChange(member.account.api, member.account, engine.keys!)).toBe("requested");
+    await engine.syncNow();
+    expect(engine.status.errors).toEqual([{ path: "", message: "Waiting for the owner to accept your new keys" }]);
+    await owner.engine!.syncNow();
+    await engine.syncNow();
+    expect(engine.keys?.awaitingRekey).toBe(false);
+    expect(engine.status.errors).toEqual([]);
+    expect(engine.status.state).toBe("idle");
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read("held.md")).toBe("held until accepted\n");
+  });
+
+  it("owner engine accepts a key change on the ws event", async () => {
+    const { owner, vaultId, member } = await withEditor();
+    await owner.engine!.stop();
+    owner.engine = new SyncEngine({
+      vault: owner.vault, api: owner.account.api, account: owner.account, state: owner.state, deviceName: owner.name,
+      options: ALL_ON, keyring: await Keyring.load(owner.account.api, owner.account), vaultId, debounceMs: 20, pollMs: 60_000,
+    });
+    await owner.engine.start();
+    expect(await until(() => (owner.engine as unknown as { socketOpen: boolean }).socketOpen, 5000)).toBe(true);
+    // Settle the cycle the socket's opening started.
+    await owner.engine.syncNow();
+    await member.account.replaceKeys("engine test password", NEW_PASSWORD);
+    expect(await requestKeyChange(member.account.api, member.account, await memberKeys(member, vaultId))).toBe("requested");
+    expect(await until(async () => !(await memberKeys(member, vaultId)).awaitingRekey, 5000)).toBe(true);
+    expect(canWrite(await memberKeys(member, vaultId))).toBe(true);
+  });
+
+  it("an owner engine finishes its own rekey whose rotation did not happen", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    await owner.engine!.stop();
+    const api = owner.account.api;
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    await createInvite(api, owner.account, ring, keys, "Team notes", "editor");
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    const failing = new SyncApi(api.baseUrl, async (input, init) =>
+      (init?.method ?? "GET") === "POST" && String(input).endsWith("/epochs")
+        ? new Response(JSON.stringify({ error: "internal" }), { status: 500, headers: { "Content-Type": "application/json" } })
+        : fetch(input, init),
+    );
+    failing.token = api.token;
+    const { ring: fresh, keys: waiting } = await ownerKeys(owner, vaultId);
+    await expect(selfRekey(failing, owner.account, fresh, waiting, [])).rejects.toThrow(SyncApiError);
+    expect((await ownerKeys(owner, vaultId)).keys).toMatchObject({ awaitingRekey: false, needsRotation: true });
+
+    // The engine's rotation is the rekey's own: the invites go, the pin follows.
+    const engine = await keyringEngine(owner, vaultId);
+    expect(engine.status.errors).toEqual([]);
+    expect(canWrite(engine.keys!)).toBe(true);
+    const stored = await Keyring.load(api, owner.account);
+    expect([...stored.invites.values()]).toEqual([]);
+    expect(stored.pinFor(vaultId)).toEqual({ ownerId: owner.account.userId, ownerSignPublic: owner.account.keys.signPublic });
+    expect(await api.listInvites(vaultId)).toEqual([]);
+  });
+
+  it("ForeignKeysError stops the engine once", async () => {
+    const { member, engine } = await withEditor();
+    const errors: unknown[] = [];
+    engine.on("error", (e) => errors.push(e));
+    await member.account.replaceKeys("engine test password", NEW_PASSWORD);
+    // The chain names keys this account does not hold: as if someone else
+    // had changed them.
+    member.account.previousKeys = [];
+    await engine.syncNow();
+    expect(engine.status.state).toBe("error");
+    expect(engine.status.errors).toEqual([{ path: "", message: new ForeignKeysError().message }]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ForeignKeysError);
+
+    // No retries: not on request, not on the poll.
+    let cycles = 0;
+    engine.on("status", (s) => {
+      if ((s as { state: string }).state === "syncing") cycles++;
+    });
+    await engine.syncNow();
+    await new Promise((r) => setTimeout(r, 4 * fast.pollMs));
+    expect(cycles).toBe(0);
+    expect(errors).toHaveLength(1);
+    expect(engine.status.errors).toEqual([{ path: "", message: new ForeignKeysError().message }]);
   });
 });
 

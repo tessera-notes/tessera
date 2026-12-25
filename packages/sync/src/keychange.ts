@@ -178,7 +178,7 @@ async function appendOwnRekey(api: SyncApi, account: SyncAccount, keyring: Keyri
 
 /** This owner's own `rekey` is newer than the vault's newest epoch: the lost
  * device holds every key until a new one exists. */
-function ownRekeyUnrotated(account: SyncAccount, keys: VaultKeys): boolean {
+export function ownRekeyUnrotated(account: SyncAccount, keys: VaultKeys): boolean {
   const at = keys.members.get(account.userId)?.rekeyedAt;
   return at !== undefined && at > (keys.epochSigners.get(newestEpoch(keys)) ?? 0);
 }
