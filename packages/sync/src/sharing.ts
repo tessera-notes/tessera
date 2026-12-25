@@ -432,6 +432,11 @@ function macMatches(secret: Uint8Array, inviteId: string, invitee: AcceptedKeys,
   return !!got && sodium.memcmp(got, inviteMac(secret, inviteId, invitee.userId, invitee));
 }
 
+const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
+
+/** How many grants one activation posts at most while epochs keep coming. */
+const GRANT_ATTEMPTS = 3;
+
 const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.status < 500;
 
 /** Add the members who accepted this owner's invites: for each accepted
@@ -533,21 +538,33 @@ export async function activatePending(
   /** Seal every epoch key held to a member the verified chain (or the `add`
    * just made) holds with these keys, vouched for at the head version, which
    * follows every epoch; then retire the invite. Posting it again replaces
-   * the same envelopes. */
+   * the same envelopes. Another owner device may have made an epoch meanwhile,
+   * sealed only to the members it saw: the keys are reloaded after the grant,
+   * and a newest epoch it missed is granted again (at most `GRANT_ATTEMPTS`
+   * grants; past that the entry stays and the next pass finishes it). */
   const finish = async (inviteId: string, invitee: AcceptedKeys) => {
-    const sealed = [...current.epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, invitee.boxPublic) }));
-    const record: GrantRecord = {
-      vaultId,
-      userId: invitee.userId,
-      membershipVersion: head.version,
-      envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
-    };
-    await api.putGrant(vaultId, {
-      userId: invitee.userId,
-      record,
-      signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
-      envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
-    });
+    for (let attempt = 1; ; attempt++) {
+      const sealed = [...current.epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, invitee.boxPublic) }));
+      const record: GrantRecord = {
+        vaultId,
+        userId: invitee.userId,
+        membershipVersion: head.version,
+        envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
+      };
+      await api.putGrant(vaultId, {
+        userId: invitee.userId,
+        record,
+        signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
+        envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
+      });
+      const fresh = await loadVaultKeys(api, account, vaultId, keyring.pinFor(vaultId));
+      if (!fit(fresh) || sealed.some((x) => x.epoch === newestEpoch(fresh))) break;
+      current = fresh;
+      head = { version: current.membershipVersion, hash: current.headHash };
+      // Removed or replaced meanwhile: nothing more to grant.
+      if (inChain(invitee) !== "same") break;
+      if (attempt === GRANT_ATTEMPTS) return;
+    }
     keyring.invites.delete(inviteId);
     await saveKeyring();
     await deleteInvite(inviteId);
@@ -719,8 +736,6 @@ async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<st
   // The merge keeps a pin another device made meanwhile: check again.
   for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
 }
-
-const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
 
 /** Reload the keys with the keyring's pin, as owner, never behind `floor`:
  * a chain or epoch set that went back could bring back a removed member or

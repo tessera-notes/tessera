@@ -263,6 +263,38 @@ describe("invites", () => {
     expect(canWrite(loaded)).toBe(true);
   });
 
+  it("a member activated while another owner device rotates still gets the newest key", async () => {
+    const { owner, user, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    await owner.engine!.stop();
+    const member = await memberDevice();
+    const ring = await Keyring.load(member.account.api, member.account);
+    await acceptInvite(member.account.api, member.account, ring, link);
+
+    // The phone rotates after the laptop loaded its keys, just before its `add`.
+    const phone = await newDevice(user, "Owner phone");
+    let rotated = false;
+    const racing = hooked(owner.account.api, async (method, path) => {
+      if (method === "POST" && path === `/vaults/${vaultId}/membership` && !rotated) {
+        rotated = true;
+        const phoneRing = await Keyring.load(phone.account.api, phone.account);
+        const phoneKeys = await loadVaultKeys(phone.account.api, phone.account, vaultId, phoneRing.pinFor(vaultId));
+        await rotateEpoch(phone.account.api, phone.account, phoneRing, phoneKeys);
+      }
+      return undefined;
+    });
+    const fresh = await loadVaultKeys(owner.account.api, owner.account, vaultId, keyring.pinFor(vaultId));
+    expect((await activatePending(racing, owner.account, await Keyring.load(owner.account.api, owner.account), fresh)).activated).toBe(1);
+    expect(rotated).toBe(true);
+
+    const newest = await loadVaultKeys(owner.account.api, owner.account, vaultId, keyring.pinFor(vaultId));
+    expect(newest.currentEpoch).toBe(2);
+    const active = await memberKeys(member, ring, vaultId);
+    expect(active).toMatchObject({ role: "editor", pendingKeys: false, needsRotation: false, currentEpoch: 2 });
+    expect(equalBytes(active.epochs.get(2)!, newest.epochs.get(2)!)).toBe(true);
+    expect(canWrite(active)).toBe(true);
+  });
+
   it("a server that swaps the invitee's keys is caught", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
