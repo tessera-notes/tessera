@@ -65,6 +65,9 @@ const uploadTimeout = (bytes: number) => Math.max(UPLOAD_MIN_MS, Math.ceil((byte
 
 /** Failed socket upgrades in a row before the session is checked. */
 const UPGRADE_FAILURES_BEFORE_CHECK = 3;
+/** A socket that stayed open this long was logged in: the next reconnect
+ * starts from the shortest delay again. */
+const SOCKET_SETTLED_MS = 10_000;
 
 interface RequestOptions {
   body?: unknown;
@@ -344,9 +347,10 @@ export class SyncApi {
   /** Open the push socket and keep it open (reconnecting with backoff up to
    * 30 s) until the returned function is called. A notice with an `event`
    * (such as "invite-accepted") passes it on; its seq is the vault's head.
+   * The first message logs the socket in, so the token is never in the URL.
    * A revoked session stops reconnecting: closed by the server with 4001,
    * or, after three failed upgrades in a row, `checkSession` answering
-   * false (the server refuses the upgrade of a revoked session). */
+   * false. */
   subscribe(
     vaultIds: string[],
     onSeq: (vaultId: string, seq: number, event?: string) => void,
@@ -358,7 +362,8 @@ export class SyncApi {
     let delay = 500;
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const wsUrl = this.baseUrl.replace(/^http/, "ws") + `/api/v1/ws?token=${encodeURIComponent(this.token ?? "")}`;
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/api/v1/ws";
+    const token = this.token ?? "";
     const revoked = () => {
       stopped = true;
       onState("revoked");
@@ -372,11 +377,11 @@ export class SyncApi {
       if (stopped) return;
       const ws = new WebSocket(wsUrl);
       socket = ws;
-      let opened = false;
+      let openedAt: number | null = null;
       ws.onopen = () => {
-        opened = true;
-        delay = 500;
+        openedAt = Date.now();
         failures = 0;
+        ws.send(JSON.stringify({ auth: token }));
         ws.send(JSON.stringify({ subscribe: vaultIds }));
         onState("open");
       };
@@ -398,7 +403,8 @@ export class SyncApi {
           return;
         }
         onState("closed");
-        if (!opened && ++failures >= UPGRADE_FAILURES_BEFORE_CHECK && opts.checkSession) {
+        if (openedAt !== null && Date.now() - openedAt >= SOCKET_SETTLED_MS) delay = 500;
+        if (openedAt === null && ++failures >= UPGRADE_FAILURES_BEFORE_CHECK && opts.checkSession) {
           failures = 0;
           opts.checkSession().then(
             (ok) => (ok ? retry() : stopped || revoked()),
