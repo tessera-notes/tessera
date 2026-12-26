@@ -87,6 +87,12 @@ async function memberDevice(name = "Member laptop") {
   return newDevice(await newUser(server), name);
 }
 
+/** Pin other keys for `userId`, as another device of the owner did
+ * earlier: no history, unlike a confirmed replacement. */
+function pinOther(ring: Keyring, userId: string, keys: { boxPublic: Uint8Array; signPublic: Uint8Array }) {
+  ring.pins.set(userId, { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via: "safety-code", at: Date.now() });
+}
+
 /** A device's public keys. */
 const ownerPublic = (d: Device) => ({ boxPublic: d.account.keys.boxPublic, signPublic: d.account.keys.signPublic });
 
@@ -1265,7 +1271,7 @@ describe("roles, removal and transfer", () => {
     const { alice, bob } = t;
     // Another of the owner's devices holds other keys for Bob.
     const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
-    t.keyring.replacePin(bob.userId, other, "safety-code");
+    pinOther(t.keyring, bob.userId, other);
     await t.keyring.save();
 
     const log: string[] = [];
@@ -1609,7 +1615,7 @@ describe("roles, removal and transfer", () => {
 
     // A changed pin: refused before anything is deleted.
     const real = t.keyring.pins.get(t.bob.userId)!;
-    t.keyring.replacePin(t.bob.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
+    pinOther(t.keyring, t.bob.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
     const log: string[] = [];
     await expect(revokeInvite(hostile(owner.api, { log }), owner, t.keyring, retried, pinned, [])).rejects.toBeInstanceOf(
       KeyChangedError,
@@ -1918,7 +1924,7 @@ describe("roles, removal and transfer", () => {
       () => transferOwnership(watched, owner, t.keyring, keys, randomId(), []),
     ]);
     // A transfer to keys other than the pinned ones.
-    t.keyring.replacePin(alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
+    pinOther(t.keyring, alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
     await expect(transferOwnership(watched, owner, t.keyring, keys, alice.userId, [])).rejects.toBeInstanceOf(KeyChangedError);
     expect(t.keyring.pinFor(t.vaultId)).toBeUndefined();
 
@@ -2065,7 +2071,7 @@ describe("members' key changes", () => {
     // Another owner device holds other keys for Alice, saved after this
     // keyring was loaded: the merge brings them in.
     const phone = await Keyring.load(owner.api, owner);
-    phone.replacePin(t.alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
+    pinOther(phone, t.alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
     await phone.save();
     const notices: KeyNotice[] = [];
     const refused = rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
@@ -2078,7 +2084,7 @@ describe("members' key changes", () => {
     // A rekey from keys other than the pinned ones.
     const { t, owner, bob, now } = await rekeyedInOne();
     const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
-    t.keyring.replacePin(bob.userId, other, "safety-code");
+    pinOther(t.keyring, bob.userId, other);
     const notices: KeyNotice[] = [];
     const refused = rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);

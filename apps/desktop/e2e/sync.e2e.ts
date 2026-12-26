@@ -576,7 +576,8 @@ describe("sharing in the app", () => {
     const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
     const ring = await Keyring.load(aOutside.api, aOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(bOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await joinWith(link, "paste", b);
@@ -607,7 +608,8 @@ describe("sharing in the app", () => {
     const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
     const ring = await Keyring.load(bOutside.api, bOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(aOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(aOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await b.win.fill(".sync-settings input[name=inviteLink]", link);
@@ -638,7 +640,8 @@ describe("sharing in the app", () => {
     const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
     const ring = await Keyring.load(aOutside.api, aOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(bOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await invite(a, "reader");

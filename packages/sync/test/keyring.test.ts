@@ -11,6 +11,8 @@ import {
   safetyCode,
 } from "../src/keyring";
 import type { KeyringBlob } from "../src/protocol";
+import { checkPins } from "../src/sharing";
+import type { VaultKeys } from "../src/vault-keys";
 import { startServer, type TestServer } from "./helpers/server";
 import { newUser } from "./helpers/sharing";
 
@@ -492,6 +494,40 @@ describe("keyring", () => {
     const error = new KeyChangedError("friend");
     expect(error.name).toBe("KeyChangedError");
     expect(error.userId).toBe("friend");
+  });
+
+  it("keys confirmed away by safety code stay in the pin's history, so no confirmation undoes another", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const first = someKeys();
+    const second = someKeys();
+    ring.pin("friend", first, "invite");
+    ring.replacePin("friend", second, "safety-code");
+    expect(ring.pins.get("friend")).toMatchObject({ ...second, previous: [first] });
+    // A vault still naming the confirmed-away keys is waiting, and one naming
+    // the confirmed keys passes: neither asks for a confirmation again.
+    const naming = (keys: { boxPublic: Uint8Array; signPublic: Uint8Array }) =>
+      ({ members: new Map([["friend", { role: "editor", ...keys }]]) }) as unknown as VaultKeys;
+    await expect(checkPins(a, ring, naming(first), [])).resolves.toBeUndefined();
+    await expect(checkPins(a, ring, naming(second), [])).resolves.toBeUndefined();
+    // Confirming the earlier keys again keeps the others in the history too.
+    ring.replacePin("friend", first, "safety-code");
+    expect(ring.pins.get("friend")).toMatchObject({ ...first, previous: [second] });
+    await expect(checkPins(a, ring, naming(second), [])).resolves.toBeUndefined();
+    // The same keys again change nothing in the history.
+    ring.replacePin("friend", first, "safety-code");
+    expect(ring.pins.get("friend")!.previous).toEqual([second]);
+    expect(await ring.save()).toEqual(clean);
+
+    // A device that still pins the replaced keys agrees with the stored pin.
+    const stale = await Keyring.load(b.api, b);
+    expect(stale.pins.get("friend")).toMatchObject(first);
+    const other = await Keyring.load(a.api, a);
+    other.replacePin("friend", second, "safety-code");
+    expect(await other.save()).toEqual(clean);
+    stale.pin("unrelated", someKeys(), "invite");
+    expect(await stale.save()).toEqual(clean);
+    expect(stale.pins.get("friend")).toMatchObject({ ...second, previous: [first] });
   });
 
   it("server cannot read or alter the keyring", async () => {

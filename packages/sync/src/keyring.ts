@@ -455,12 +455,14 @@ export class Keyring {
   }
 
   /** Overwrite a pin. Only for a replacement the user has confirmed. The
-   * user's verified earlier keys stay in its history, without the new ones.
-   * The same keys keep the commitment recorded with them unless one is
-   * given. */
+   * user's earlier keys stay in its history and the replaced keys join it,
+   * without the new ones: a vault still naming any of them is waiting, not
+   * changed, so no confirmation is needed again for it and none undoes
+   * another. The same keys keep the commitment recorded with them unless
+   * one is given. */
   replacePin(userId: string, keys: PublicKeys, via: PinSource, nextSignHash?: string): void {
     const pinned = this.pins.get(userId);
-    const previous = history(pinned?.previous ?? [], keys);
+    const previous = history([...(pinned?.previous ?? []), ...(pinned ? [pinned] : [])], keys);
     const next = nextSignHash ?? (pinned && sameKeys(pinned, keys) ? pinned.nextSignHash : undefined);
     const pin: Pin = { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via, at: Date.now(), ...(next !== undefined && { nextSignHash: next }) };
     this.pins.set(userId, withHistory(pin, previous));
