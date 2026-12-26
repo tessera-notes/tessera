@@ -33,6 +33,9 @@ vi.mock("../src/sync/idb-sync-state", async () => {
       seenNotices.add(key);
       return true;
     },
+    /** Test only: start the store of shown notices afresh, as on another
+     * device. */
+    forgetKeyNotices: () => seenNotices.clear(),
   };
 });
 
@@ -54,6 +57,11 @@ import {
 import type { TesseraApp } from "../src/app.svelte";
 import { KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
+import { requestKeyChange } from "../../sync/src/keychange";
+import * as idb from "../src/sync/idb-sync-state";
+
+/** The mocked store of notices shown, emptied as on another device. */
+const forgetKeyNotices = () => (idb as unknown as { forgetKeyNotices: () => void }).forgetKeyNotices();
 
 class MemorySecrets implements SecretStore {
   private readonly values = new Map<string, string>();
@@ -205,6 +213,64 @@ describe("SyncController with a server", () => {
       },
       { timeout: 15_000, interval: 500 },
     );
+  });
+
+  test("every device of the account shows a member's key change once", { timeout: 90_000 }, async () => {
+    const a = await ownerApp("owner", "owner password long");
+    const vaultId = a.sync.connection!.vaultId;
+    const { account: b } = await SyncAccount.signUp(new SyncApi(server.url), nextEmail("member"), "member password long", undefined, device);
+    await acceptInvite(b.api, b, await Keyring.load(b.api, b), (await a.sync.createInviteLink("editor"))!);
+    await vi.waitFor(
+      async () => {
+        await a.sync.syncNow();
+        expect(a.sync.vaultKeys?.members.get(b.userId)?.role).toBe("editor");
+      },
+      { timeout: 15_000, interval: 500 },
+    );
+    const old = safetyCode(b.keys.boxPublic, b.keys.signPublic);
+    await b.replaceKeys("member password long", "member new password long");
+    const now = safetyCode(b.keys.boxPublic, b.keys.signPublic);
+    await requestKeyChange(b.api, b, await loadVaultKeys(b.api, b, vaultId, (await Keyring.load(b.api, b)).pinFor(vaultId)));
+    const changed = (notices: string[]) => notices.filter((n) => n.includes("changed keys after losing a device"));
+    // The laptop accepts the change: its pin moves, and it shows the notice.
+    await vi.waitFor(
+      async () => {
+        await a.sync.syncNow();
+        expect(changed(a.notices)).toHaveLength(1);
+      },
+      { timeout: 15_000, interval: 500 },
+    );
+    const row = { userId: b.userId, email: b.email, oldCode: old, newCode: now };
+    expect(a.sync.keyNotices).toMatchObject([row]);
+
+    // The owner's other devices, each with a store of notices of its own
+    // (the mocked one is shared, so it starts afresh for each), find the
+    // change in the keyring: a phone that syncs the vault, and a tablet only
+    // signed in. (Signed in only now: on a real device a notice the shared
+    // store already holds would never be shown.)
+    forgetKeyNotices();
+    const phone = await appFor("phone");
+    await phone.sync.logIn(server.url, a.email, "owner password long");
+    await phone.sync.connectExisting((await phone.sync.remoteVaults()).find((v) => v.id === vaultId)!);
+    expect(phone.sync.error).toBeNull();
+    await phone.sync.syncNow();
+    await vi.waitFor(() => expect(changed(phone.notices)).toHaveLength(1), { timeout: 5_000 });
+    expect(phone.sync.keyNotices).toMatchObject([row]);
+    forgetKeyNotices();
+    const tablet = await appFor("tablet");
+    await tablet.sync.logIn(server.url, a.email, "owner password long");
+    await tablet.sync.remoteVaults();
+    await vi.waitFor(() => expect(changed(tablet.notices)).toHaveLength(1), { timeout: 5_000 });
+    expect(tablet.sync.keyNotices).toMatchObject([row]);
+
+    // Once on each.
+    await phone.sync.syncNow();
+    await phone.sync.remoteVaults();
+    await tablet.sync.remoteVaults();
+    await a.sync.syncNow();
+    await new Promise((r) => setTimeout(r, 300));
+    for (const d of [a, phone, tablet]) expect(changed(d.notices)).toHaveLength(1);
+    expect(phone.sync.keyNotices).toHaveLength(1);
   });
 
   test("a window adopts keys replaced in another window without raising the alarm", { timeout: 60_000 }, async () => {

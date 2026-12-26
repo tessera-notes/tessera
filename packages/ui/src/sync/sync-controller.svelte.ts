@@ -54,7 +54,7 @@ import { IdbSyncState, loadConnection, markKeyNoticeSeen, saveConnection, type C
 import { ACCESS_NOTICE } from "./access-notice";
 import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
-import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
+import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, pinNotices, type KeyringSaveResult } from "./keyring-tools";
 
 /** `log-in`: this folder syncs, but no account is signed in on this device
  * (with no system keystore, a session is not kept between starts). */
@@ -330,12 +330,16 @@ export class SyncController {
   // ----- keyring -----
 
   /** Load this account's keyring afresh, taking in what its other devices
-   * wrote. Its saves report disagreements in the panel. */
+   * wrote. Its saves report disagreements in the panel; key changes its
+   * pins followed, here or on another device, are shown once. */
   private async loadKeyring(): Promise<Keyring> {
     const account = this.account;
     if (!account) throw new Error("Log in to sync first.");
     const ring = await loadKeyring(account, (r) => this.keyringConflicts(r));
-    if (this.account === account) this.keyring = ring;
+    if (this.account === account) {
+      this.keyring = ring;
+      void this.showNotices(pinNotices(ring, account.userId));
+    }
     return ring;
   }
 
@@ -936,7 +940,10 @@ export class SyncController {
         void saveConnection(this.app.vaultPath, this.connection).catch(() => {});
       }
       this.noteAccess();
-      void this.showNotices(engine.keyNotices, [engine.vaultId]);
+      // The engine's own, then those its keyring holds from other devices.
+      const ring = engine.keyring;
+      const self = this.account?.userId;
+      void this.showNotices([...engine.keyNotices, ...(ring && self ? pinNotices(ring, self) : [])], [engine.vaultId]);
       if (engine.status.state === "idle" && this.unfinishedRevocations.size > 0) void this.retryRevocations();
     };
     this.offEngine.push(

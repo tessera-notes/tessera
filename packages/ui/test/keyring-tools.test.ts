@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import type { Keyring } from "@tessera-notes/sync";
-import { namesOtherOwner, pinConfirmedKeys } from "../src/sync/keyring-tools";
+import { namesOtherOwner, pinConfirmedKeys, pinNotices } from "../src/sync/keyring-tools";
 
 const OLD = new Uint8Array(32).fill(1);
 const NEW = { boxPublic: new Uint8Array(32).fill(2), signPublic: new Uint8Array(32).fill(3) };
@@ -29,5 +29,19 @@ describe("pinConfirmedKeys", () => {
     expect(namesOtherOwner(r as unknown as Keyring, "o", "v1")).toBe(true);
     await pinConfirmedKeys(r as unknown as Keyring, "o", NEW, "v1");
     expect(r.vaults.get("v1")).toEqual({ ownerId: "someone-else", ownerSignPublic: OLD });
+  });
+});
+
+describe("pinNotices", () => {
+  const keys = (n: number) => ({ boxPublic: new Uint8Array(32).fill(n), signPublic: new Uint8Array(32).fill(n + 100) });
+
+  test("a pin a chain moved gives its latest change; other pins give none", () => {
+    const pins = new Map([
+      ["moved", { ...keys(3), via: "chain", at: 7, previous: [keys(1), keys(2)] }],
+      ["first-sight", { ...keys(4), via: "chain", at: 8 }],
+      ["confirmed", { ...keys(5), via: "safety-code", at: 9, previous: [keys(6)] }],
+      ["me", { ...keys(7), via: "chain", at: 10, previous: [keys(8)] }],
+    ]);
+    expect(pinNotices({ pins } as unknown as Keyring, "me")).toEqual([{ userId: "moved", old: keys(2), new: keys(3), at: 7 }]);
   });
 });

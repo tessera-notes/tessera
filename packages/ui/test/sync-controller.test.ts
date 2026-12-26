@@ -112,7 +112,7 @@ describe("SyncController key notices", () => {
 
   test("notice shown once", async () => {
     idb.loadConnection.mockResolvedValue(null);
-    tools.loadKeyring.mockResolvedValue({ ring: 1 });
+    tools.loadKeyring.mockResolvedValue({ ring: 1, pins: new Map() });
     // Every run of the finishing step reports the same change.
     lib.finishKeyChange.mockImplementation(async (_api, _account, list: KeyNotice[]) => {
       list.push({ ...notice });

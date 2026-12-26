@@ -191,6 +191,9 @@ export interface InviteAcceptance {
   signPublic: string;
   /** Empty when the invitee's account had none. */
   nextSignHash: string;
+  /** The invitee's signature of its acceptance, with a commitment; empty
+   * otherwise. */
+  acceptanceSignature?: string;
   mac: string;
 }
 
@@ -217,6 +220,9 @@ export interface AcceptInviteRequest {
   signPublic: string;
   /** The caller's registered one; left out when the account has none. */
   nextSignHash?: string;
+  /** With `nextSignHash` only: the caller's signature of its acceptance
+   * (domain `tessera-acceptance-v1`). */
+  acceptanceSignature?: string;
   mac: string;
   envelopes: EpochEnvelope[];
 }

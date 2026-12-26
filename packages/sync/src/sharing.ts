@@ -24,14 +24,17 @@ import {
   sha256,
   sign,
   sodiumReady,
+  verify,
   type UserKeys,
 } from "./crypto";
 import { inHistory, KeyChangedError, type AcceptedKeys, type KeyNotice, type Keyring, type Pin, type PublicKeys } from "./keyring";
 import type { InviteAcceptance, InviteRole, InviteSummary, VaultSummary } from "./protocol";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
   MEMBERSHIP_DOMAIN,
+  type AcceptanceRecord,
   type EpochRecord,
   type GrantRecord,
   type MembershipRecord,
@@ -111,6 +114,18 @@ function inviteMac(
   return sodium.crypto_generichash(32, te.encode(input), derive(secret, INVITE_MAC_LABEL));
 }
 
+/** The acceptance an invitee with a next-key commitment signs, and the
+ * `add` committing that key embeds: the commitment is the invitee's own. */
+export function acceptanceRecord(
+  vaultId: string,
+  inviteId: string,
+  userId: string,
+  keys: PublicKeys,
+  nextSignHash: string,
+): AcceptanceRecord {
+  return { vaultId, userId, inviteId, boxPublic: b64u(keys.boxPublic), signPublic: b64u(keys.signPublic), nextSignHash };
+}
+
 const recordHash = (domain: string, record: object) => b64u(sha256(te.encode(`${domain}\n${canonicalJson(record)}`)));
 
 /** Decode base64url without libsodium, so links parse before it loads. */
@@ -119,16 +134,19 @@ function decodeB64u(s: string): Uint8Array {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
-/** 32 bytes of key from untrusted b64u, or null. */
-function key32(s: unknown): Uint8Array | null {
+/** `n` bytes from untrusted b64u, or null. */
+function bytesOf(s: unknown, n: number): Uint8Array | null {
   if (typeof s !== "string") return null;
   try {
     const k = fromB64u(s);
-    return k.length === 32 ? k : null;
+    return k.length === n ? k : null;
   } catch {
     return null;
   }
 }
+
+/** 32 bytes of key from untrusted b64u, or null. */
+const key32 = (s: unknown) => bytesOf(s, 32);
 
 // ----- links -----
 
@@ -406,12 +424,16 @@ export async function acceptInvite(
   }
 
   const mine = { boxPublic: account.keys.boxPublic, signPublic: account.keys.signPublic };
+  const next = account.nextSignHash;
+  // With a commitment, the signed acceptance that the `add` embeds.
+  const acceptance = next && acceptanceRecord(vaultId, inviteId, account.userId, mine, next);
   try {
     await inviteCall(() =>
       api.acceptInvite(inviteId, {
         boxPublic: b64u(mine.boxPublic),
         signPublic: b64u(mine.signPublic),
-        ...(account.nextSignHash && { nextSignHash: account.nextSignHash }),
+        ...(next && { nextSignHash: next }),
+        ...(acceptance && { acceptanceSignature: b64u(sign(ACCEPTANCE_DOMAIN, acceptance, account.keys.signPrivate)) }),
         mac: b64u(inviteMac(secret, inviteId, account.userId, mine, account.nextSignHash)),
         envelopes: [...payload.epochs].map(([epoch, k]) => ({ epoch, sealed: b64u(seal(k, account.keys.boxPublic)) })),
       }),
@@ -457,7 +479,26 @@ function acceptedKeys(a: InviteAcceptance | undefined): AcceptedKeys | null {
   const next = a.nextSignHash;
   if (next === undefined || next === null || next === "") return { userId: a.userId, boxPublic, signPublic };
   if (!key32(next)) return null;
-  return { userId: a.userId, boxPublic, signPublic, nextSignHash: next };
+  // A commitment comes with the invitee's signed acceptance.
+  const sig = a.acceptanceSignature;
+  if (typeof sig !== "string" || !bytesOf(sig, 64)) return null;
+  return { userId: a.userId, boxPublic, signPublic, nextSignHash: next, acceptanceSignature: sig };
+}
+
+/** The `acceptance` an `add` of `invitee` embeds: none without a
+ * commitment. */
+function embeddedAcceptance(vaultId: string, inviteId: string, invitee: AcceptedKeys): MembershipRecord["acceptance"] {
+  if (!invitee.nextSignHash || !invitee.acceptanceSignature) return undefined;
+  return { record: acceptanceRecord(vaultId, inviteId, invitee.userId, invitee, invitee.nextSignHash), signature: invitee.acceptanceSignature };
+}
+
+/** The invitee's commitment, if any, comes with its own acceptance, signed
+ * with its sign key: otherwise every verifier refuses the `add`. */
+function acceptanceVerifies(vaultId: string, inviteId: string, invitee: AcceptedKeys): boolean {
+  if (!invitee.nextSignHash) return true;
+  const a = embeddedAcceptance(vaultId, inviteId, invitee);
+  const sig = a && bytesOf(a.signature, 64);
+  return !!a && !!sig && verify(ACCEPTANCE_DOMAIN, a.record, sig, invitee.signPublic);
 }
 
 function macMatches(secret: Uint8Array, inviteId: string, invitee: AcceptedKeys, mac: unknown): boolean {
@@ -596,7 +637,8 @@ export async function activatePending(
   };
 
   /** Append the `add` record; on a stale head, reload and retry once. */
-  const append = async (invitee: AcceptedKeys, role: InviteRole): Promise<"added" | "same" | "other" | "unfit"> => {
+  const append = async (inviteId: string, invitee: AcceptedKeys, role: InviteRole): Promise<"added" | "same" | "other" | "unfit"> => {
+    const acceptance = embeddedAcceptance(vaultId, inviteId, invitee);
     for (let attempt = 1; ; attempt++) {
       const fields: MembershipFields = {
         op: "add",
@@ -605,6 +647,7 @@ export async function activatePending(
         boxPublic: b64u(invitee.boxPublic),
         signPublic: b64u(invitee.signPublic),
         ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
+        ...(acceptance && { acceptance }),
       };
       try {
         const record = await appendMembership(api, vaultId, head, fields, account.keys);
@@ -684,7 +727,7 @@ export async function activatePending(
     }
     const who = typeof inv.accepted?.email === "string" ? inv.accepted.email : "someone";
     const invitee = acceptedKeys(inv.accepted);
-    if (!invitee || !macMatches(stored.secret, id, invitee, inv.accepted?.mac)) {
+    if (!invitee || !macMatches(stored.secret, id, invitee, inv.accepted?.mac) || !acceptanceVerifies(vaultId, id, invitee)) {
       await withdraw(
         id,
         `The keys sent for the invite accepted by ${who} do not match the invite, so it was withdrawn. The server may have changed them. Send a new invite if you still want to share.`,
@@ -729,7 +772,7 @@ export async function activatePending(
     }
     let outcome: Awaited<ReturnType<typeof append>>;
     try {
-      outcome = await append(invitee, stored.role);
+      outcome = await append(id, invitee, stored.role);
     } catch (e) {
       if (!is4xx(e)) throw e;
       warnings.push(`${who} could not be added: the server refused (${(e as SyncApiError).code}).`);

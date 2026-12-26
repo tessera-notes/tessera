@@ -873,6 +873,8 @@ describe("own vaults and interrupted activations", () => {
     await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
     const [listed] = await owner.account.api.listInvites(vaultId);
     expect(listed!.accepted!.nextSignHash).toBe(member.account.nextSignHash);
+    const acceptanceSignature = listed!.accepted!.acceptanceSignature;
+    expect(acceptanceSignature).toBeTruthy();
 
     // Stopped before its `add`: the recorded keys keep the commitment.
     const flaky = hostile(owner.account.api, {
@@ -881,10 +883,23 @@ describe("own vaults and interrupted activations", () => {
     await expect(activatePending(flaky, owner.account, keyring, keys)).rejects.toBeInstanceOf(SyncApiError);
     const later = await Keyring.load(owner.account.api, owner.account);
     expect(later.invites.get(inviteId)?.accepted?.nextSignHash).toBe(member.account.nextSignHash);
+    expect(later.invites.get(inviteId)?.accepted?.acceptanceSignature).toBe(acceptanceSignature);
 
     expect(await activatePending(owner.account.api, owner.account, later, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
     const add = (await owner.account.api.keys(vaultId)).membership.find((m) => m.version === 2)!.record;
     expect(add).toMatchObject({ op: "add", userId: member.account.userId, nextSignHash: member.account.nextSignHash });
+    // With the invitee's own signed acceptance, which every verifier checks.
+    expect(add.acceptance).toEqual({
+      record: {
+        vaultId,
+        userId: member.account.userId,
+        inviteId,
+        boxPublic: b64u(member.account.keys.boxPublic),
+        signPublic: b64u(member.account.keys.signPublic),
+        nextSignHash: member.account.nextSignHash,
+      },
+      signature: acceptanceSignature,
+    });
     expect((await memberKeys(member, await Keyring.load(member.account.api, member.account), vaultId)).role).toBe("editor");
   });
 
@@ -936,6 +951,30 @@ describe("own vaults and interrupted activations", () => {
     expect(result.warnings[0]).toMatch(/do not match the invite/);
     expect(writes(log)).toEqual([]);
     expect(await head(owner.account.api, vaultId)).toBe(1);
+  });
+
+  it("a server that swaps the invitee's acceptance signature is caught", async () => {
+    const { owner, vaultId, keys } = await ownerVault();
+    for (const swap of [b64u(randomBytes(64)), ""]) {
+      const keyring = await Keyring.load(owner.account.api, owner.account);
+      const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+      const member = await memberDevice();
+      await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+      const log: string[] = [];
+      const swapped = hostile(owner.account.api, {
+        log,
+        edit: (method, path, body) => {
+          if (!isInviteList(method, path)) return;
+          for (const i of body as InviteSummary[]) if (i.accepted) i.accepted.acceptanceSignature = swap;
+        },
+      });
+      const result = await activatePending(swapped, owner.account, keyring, keys);
+      expect(result.activated).toBe(0);
+      expect(result.warnings).toHaveLength(1);
+      expect(result.warnings[0]).toMatch(/do not match the invite/);
+      expect(writes(log)).toEqual([]);
+      expect(await head(owner.account.api, vaultId)).toBe(1);
+    }
   });
 
   it("a failed grant is completed on the next pass", async () => {

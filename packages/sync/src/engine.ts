@@ -601,6 +601,12 @@ export class SyncEngine {
     return this.vaultKeys;
   }
 
+  /** The keyring as the last cycle loaded it (with a keyring only), for
+   * reading: never saved through. */
+  get keyring(): Keyring | undefined {
+    return this.ring;
+  }
+
   /** The id of the synced file at this vault path (following a move not
    * uploaded yet), or null for a file never synced here: what version
    * history is asked about. */

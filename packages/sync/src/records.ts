@@ -5,6 +5,7 @@ export const EPOCH_DOMAIN = "tessera-epoch-v1";
 export const CHANGE_DOMAIN = "tessera-change-v1";
 export const GRANT_DOMAIN = "tessera-grant-v1";
 export const KEYCHANGE_DOMAIN = "tessera-keychange-v1";
+export const ACCEPTANCE_DOMAIN = "tessera-acceptance-v1";
 
 export type Role = "owner" | "editor" | "reader";
 
@@ -21,6 +22,21 @@ export interface MembershipRecord {
   nextSignHash?: string;
   /** The member's signed key-change request (`rekey`, `commit-next`). */
   request?: { record: KeyChangeRecord; signature: string };
+  /** The invitee's signed acceptance: required on an `add` that commits a
+   * next key, and only there. */
+  acceptance?: { record: AcceptanceRecord; signature: string };
+}
+
+/** An invitee's acceptance of an invite, signed with the invitee's sign key
+ * when its account commits to a next key: it vouches that the commitment is
+ * the invitee's own, not one the owner planted. */
+export interface AcceptanceRecord {
+  vaultId: string;
+  userId: string;
+  inviteId: string;
+  boxPublic: string;
+  signPublic: string;
+  nextSignHash: string;
 }
 
 /** A member's request for a key change, signed by the member. */

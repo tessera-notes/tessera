@@ -17,6 +17,7 @@ import {
 } from "../src/crypto";
 import type { KeysResponse } from "../src/protocol";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
   MEMBERSHIP_DOMAIN,
@@ -53,6 +54,7 @@ import {
   recordHash,
   rekeyRecord,
   rotate,
+  signedAcceptance,
   signedEntry,
   tamperedApi,
   type MemberKeys,
@@ -357,7 +359,7 @@ describe("vault keys with sharing", () => {
 
   it("rejects a forged history for a pending invitee", async () => {
     const { vaultId, keys } = await createRemoteVault(account.api, account, "Pending history");
-    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs);
+    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs, vaultId);
     const { keys: mallory } = await newAccount("mallory");
     const forged = tamperedApi(bob, {
       keys: (k) => {
@@ -371,8 +373,8 @@ describe("vault keys with sharing", () => {
 
   it("accepts envelopes authorised by a grant", async () => {
     const { vaultId, keys } = await createRemoteVault(account.api, account, "Granted");
-    await accept(bob, await invite(account, vaultId, "reader"), keys.epochs);
-    const added = await appendRecord(account, vaultId, "add", memberOf(bob), "reader");
+    const acceptance = await accept(bob, await invite(account, vaultId, "reader"), keys.epochs, vaultId);
+    const added = await appendRecord(account, vaultId, "add", memberOf(bob), "reader", acceptance);
     // Added, but holding only the envelopes it sealed to itself: read-only.
     const unsigned = await loadVaultKeys(bob.api, bob, vaultId, pinOf(account));
     expect(unsigned.role).toBe("reader");
@@ -494,7 +496,7 @@ describe("vault keys with sharing", () => {
 
   it("pending member reads with pinned owner only", async () => {
     const { vaultId, keys } = await createRemoteVault(account.api, account, "Pending");
-    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs);
+    await accept(bob, await invite(account, vaultId, "editor"), keys.epochs, vaultId);
     await expect(loadVaultKeys(bob.api, bob, vaultId)).rejects.toBeInstanceOf(TrustError);
     await expect(loadVaultKeys(bob.api, bob, vaultId, pinOf(carol))).rejects.toBeInstanceOf(TrustError);
     await expect(
@@ -639,6 +641,7 @@ async function synthetic(name: string, committed = true): Promise<{ member: Memb
     boxPublic: randomBytes(32),
     signPublic: key.signPublic,
     ...(committed && { nextSignHash: hashNextKey(next.signPublic) }),
+    signPrivate: key.signPrivate,
   };
   return { member, key, next };
 }
@@ -716,6 +719,65 @@ describe("key changes", () => {
     expect(canWrite(asBob)).toBe(true);
     expect(hex(asBob.epochs.get(1)!)).toBe(hex(keys.epochs.get(1)!));
     expect(hex(asBob.epochs.get(2)!)).toBe(hex(key2));
+  });
+
+  it("an add that commits a next key needs the invitee's signed acceptance", async () => {
+    const { vaultId } = await createRemoteVault(account.api, account, "Planted commitment");
+    const dave = await synthetic("dave");
+    const planted = await newNextKey();
+    const { keys: mallory } = await newAccount("mallory");
+    const good = signedAcceptance(vaultId, dave.member)!;
+    /** The `add` with its acceptance edited (and signed again with
+     * `signer`, the invitee by default), or with none. */
+    const add =
+      (edit?: (a: NonNullable<MembershipRecord["acceptance"]>) => void, signer = dave.key.signPrivate, record?: Partial<MemberKeys>): Build =>
+      (prev) => {
+        const member = { ...dave.member, ...record };
+        if (!edit) return nextRecord(prev, "add", { ...member, signPrivate: undefined }, "editor", account.keys);
+        const acceptance = { record: { ...good.record }, signature: good.signature };
+        edit(acceptance);
+        acceptance.signature = b64u(sign(ACCEPTANCE_DOMAIN, acceptance.record, signer));
+        return nextRecord(prev, "add", member, "editor", account.keys, acceptance);
+      };
+    const loads = (b: Build) => loadVaultKeys(appended(account, b), account, vaultId);
+
+    // The control: the invitee's own acceptance loads.
+    expect((await loads(add(() => {}))).members.get(dave.member.userId)!.nextSignHash).toBe(dave.member.nextSignHash);
+
+    const forged: [string, Build][] = [
+      // The owner plants a commitment of its own, with no acceptance.
+      ["none", add(undefined, undefined, { nextSignHash: hashNextKey(planted.signPublic) })],
+      ["none for the invitee's own commitment", add()],
+      // An acceptance signed by someone else.
+      ["another signer", add(() => {}, mallory.signPrivate)],
+      // The invitee's acceptance, for another commitment than the record's.
+      ["another commitment", add(() => {}, undefined, { nextSignHash: hashNextKey(planted.signPublic) })],
+      ["other keys", add((a) => void (a.record.boxPublic = b64u(randomBytes(32))))],
+      ["another member", add((a) => void (a.record.userId = "someone-else"))],
+      ["another vault", add((a) => void (a.record.vaultId = randomId()))],
+      ["no invite", add((a) => void (a.record.inviteId = ""))],
+      [
+        "a bad signature",
+        (prev) => {
+          const e = add(() => {})(prev);
+          e.record.acceptance!.signature = b64u(randomBytes(64));
+          return signedEntry(e.record, account.keys);
+        },
+      ],
+    ];
+    for (const [name, b] of forged) {
+      await expect(loads(b), name).rejects.toBeInstanceOf(TrustError);
+    }
+
+    // Without a commitment nothing is signed, and nothing may be embedded.
+    const plain = await synthetic("erin", false);
+    expect((await loads((prev) => nextRecord(prev, "add", plain.member, "editor", account.keys))).members.has(plain.member.userId)).toBe(true);
+    const stray = (prev: MembershipRecord) => {
+      const e = nextRecord(prev, "add", plain.member, "editor", account.keys);
+      e.record.acceptance = good;
+      return signedEntry(e.record, account.keys);
+    };
+    await expect(loads(stray)).rejects.toBeInstanceOf(TrustError);
   });
 
   it("refuses a rekey whose request is signed by the old key when a commitment exists", async () => {
@@ -1070,6 +1132,7 @@ describe("key changes", () => {
         const add = k.membership.find((m) => m.version === 2)!;
         const record = { ...add.record };
         delete record.nextSignHash;
+        delete record.acceptance;
         k.membership[k.membership.indexOf(add)] = signedEntry(record, account.keys);
         k.membership.push(
           rekeyRecord(

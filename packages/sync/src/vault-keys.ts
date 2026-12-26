@@ -22,6 +22,7 @@ import {
 } from "./crypto";
 import type { KeysResponse } from "./protocol";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
   KEYCHANGE_DOMAIN,
@@ -252,6 +253,37 @@ function verifyRekey(r: MembershipRecord, target: VaultMember, vaultId: string, 
   }
 }
 
+/** An `add` that commits a next key (`next`) embeds the invitee's own
+ * acceptance, naming the record's vault, member, keys and commitment and
+ * signed with the record's sign key: otherwise the owner could plant a
+ * commitment of its own and later forge the member's `rekey`. An `add`
+ * without a commitment embeds none. */
+function verifyAcceptance(r: MembershipRecord, next: string | undefined, signPublic: Uint8Array, vaultId: string, what: string): void {
+  const acceptance: unknown = r.acceptance;
+  if (next === undefined) {
+    if (acceptance !== undefined) throw new TrustError(`${what} carries an acceptance without a next-key commitment`);
+    return;
+  }
+  if (!isObject(acceptance) || !isObject(acceptance.record)) {
+    throw new TrustError(`${what} commits a next key without the invitee's acceptance`);
+  }
+  const a = acceptance.record;
+  if (
+    a.vaultId !== vaultId ||
+    a.userId !== r.userId ||
+    typeof a.inviteId !== "string" ||
+    a.inviteId === "" ||
+    a.boxPublic !== r.boxPublic ||
+    a.signPublic !== r.signPublic ||
+    a.nextSignHash !== next
+  ) {
+    throw new TrustError(`The acceptance in ${what.toLowerCase()} names another invitee, keys or commitment than the record`);
+  }
+  if (!verify(ACCEPTANCE_DOMAIN, a, signature(acceptance.signature, `The acceptance in ${what}`), signPublic)) {
+    throw new TrustError(`The acceptance in ${what.toLowerCase()} is not signed by the invitee`);
+  }
+}
+
 /** An embedded `commit-next` request names the record's commitment and is
  * signed with the member's current chain key. Required for every member
  * but the owner. */
@@ -369,6 +401,7 @@ function walkChain(entries: KeysResponse["membership"], vaultId: string): Chain 
         if (current) throw new TrustError(`Membership record ${version} adds someone who is already a member`);
         if (r.role !== "editor" && r.role !== "reader") throw new TrustError(`Membership record ${version} adds a member as ${String(r.role)}`);
         const next = commitment(r.nextSignHash, `Membership record ${version}`);
+        verifyAcceptance(r, next, recordKeys.signPublic, vaultId, `Membership record ${version}`);
         members.set(r.userId, { role: r.role, ...recordKeys, ...(next !== undefined && { nextSignHash: next }) });
       } else if (r.op === "role") {
         if (!current || current.role === "owner") throw new TrustError(`Membership record ${version} changes the role of a non-member or the owner`);

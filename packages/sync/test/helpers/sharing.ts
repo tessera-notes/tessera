@@ -7,7 +7,9 @@ import { SyncAccount } from "../../src/account";
 import { SyncApi } from "../../src/api";
 import { b64u, canonicalJson, encrypt, randomBytes, randomId, seal, sha256, sign, type UserKeys } from "../../src/crypto";
 import type { KeysResponse, VaultSummary } from "../../src/protocol";
+import { acceptanceRecord } from "../../src/sharing";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
   KEYCHANGE_DOMAIN,
@@ -36,6 +38,9 @@ export interface MemberKeys {
   signPublic: Uint8Array;
   /** The member's next-key commitment, carried by `create` and `add`. */
   nextSignHash?: string;
+  /** The member's sign key, when the test holds it: an `add` committing a
+   * next key embeds an acceptance signed with it. */
+  signPrivate?: Uint8Array;
 }
 
 export const memberOf = (a: SyncAccount): MemberKeys => ({
@@ -43,7 +48,18 @@ export const memberOf = (a: SyncAccount): MemberKeys => ({
   boxPublic: a.keys.boxPublic,
   signPublic: a.keys.signPublic,
   ...(a.nextSignHash && { nextSignHash: a.nextSignHash }),
+  signPrivate: a.keys.signPrivate,
 });
+
+type Acceptance = NonNullable<MembershipRecord["acceptance"]>;
+
+/** The acceptance `member` signs for `inviteId` (any id for a chain the
+ * server never sees), or undefined without a commitment. */
+export function signedAcceptance(vaultId: string, member: MemberKeys, inviteId = randomId()): Acceptance | undefined {
+  if (!member.nextSignHash || !member.signPrivate) return undefined;
+  const record = acceptanceRecord(vaultId, inviteId, member.userId, member, member.nextSignHash);
+  return { record, signature: b64u(sign(ACCEPTANCE_DOMAIN, record, member.signPrivate)) };
+}
 
 let users = 0;
 
@@ -63,14 +79,17 @@ export async function headRecord(api: SyncApi, vaultId: string): Promise<Members
   return [...k.membership].sort((a, b) => b.version - a.version)[0]!.record;
 }
 
-/** Build the record that follows `prev`, signed with `signer`. */
+/** Build the record that follows `prev`, signed with `signer`. An `add`
+ * committing a next key embeds `acceptance`, or one `member` signs. */
 export function nextRecord(
   prev: MembershipRecord,
   op: MembershipRecord["op"],
   member: MemberKeys,
   role: Role,
   signer: UserKeys,
+  acceptance?: Acceptance,
 ): { version: number; record: MembershipRecord; signature: string } {
+  const embedded = op === "add" ? (acceptance ?? signedAcceptance(prev.vaultId, member)) : undefined;
   const record: MembershipRecord = {
     vaultId: prev.vaultId,
     version: prev.version + 1,
@@ -81,6 +100,7 @@ export function nextRecord(
     boxPublic: b64u(member.boxPublic),
     signPublic: b64u(member.signPublic),
     ...((op === "create" || op === "add") && member.nextSignHash && { nextSignHash: member.nextSignHash }),
+    ...(embedded && { acceptance: embedded }),
   };
   return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
 }
@@ -188,8 +208,9 @@ export async function appendRecord(
   op: MembershipRecord["op"],
   member: MemberKeys,
   role: Role,
+  acceptance?: Acceptance,
 ): Promise<number> {
-  const entry = nextRecord(await headRecord(owner.api, vaultId), op, member, role, owner.keys);
+  const entry = nextRecord(await headRecord(owner.api, vaultId), op, member, role, owner.keys, acceptance);
   await owner.api.appendMembership(vaultId, entry);
   return entry.version;
 }
@@ -203,15 +224,24 @@ export async function invite(owner: SyncAccount, vaultId: string, role: "editor"
 }
 
 /** Accept an invite with the invitee's real keys, sealing each epoch key to
- * itself. The server does not check the MAC, so it is random. */
-export async function accept(invitee: SyncAccount, inviteId: string, epochKeys: Map<number, Uint8Array>): Promise<void> {
+ * itself, and return the signed acceptance sent with a commitment. The
+ * server does not check the MAC, so it is random. */
+export async function accept(
+  invitee: SyncAccount,
+  inviteId: string,
+  epochKeys: Map<number, Uint8Array>,
+  vaultId: string,
+): Promise<Acceptance | undefined> {
+  const acceptance = signedAcceptance(vaultId, memberOf(invitee), inviteId);
   await invitee.api.acceptInvite(inviteId, {
     boxPublic: b64u(invitee.keys.boxPublic),
     signPublic: b64u(invitee.keys.signPublic),
     ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
+    ...(acceptance && { acceptanceSignature: acceptance.signature }),
     mac: b64u(randomBytes(32)),
     envelopes: [...epochKeys].map(([epoch, key]) => ({ epoch, sealed: b64u(seal(key, invitee.keys.boxPublic)) })),
   });
+  return acceptance;
 }
 
 export function grantRecord(
@@ -256,8 +286,8 @@ export async function addMember(
   invitee: SyncAccount,
   role: "editor" | "reader",
 ): Promise<number> {
-  await accept(invitee, await invite(owner, vaultId, role), epochKeys);
-  const version = await appendRecord(owner, vaultId, "add", memberOf(invitee), role);
+  const acceptance = await accept(invitee, await invite(owner, vaultId, role), epochKeys, vaultId);
+  const version = await appendRecord(owner, vaultId, "add", memberOf(invitee), role, acceptance);
   await grant(owner, vaultId, memberOf(invitee), version, epochKeys);
   return version;
 }

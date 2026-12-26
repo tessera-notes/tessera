@@ -44,3 +44,23 @@ export function namesOtherOwner(ring: Keyring | null, userId: string, vaultId?: 
 
 /** What a key change is remembered by on this device: shown once each. */
 export const keyNoticeKey = (n: KeyNotice) => `${n.userId}|${b64u(n.new.signPublic)}`;
+
+/** The key changes the keyring's pins record: each pin a verified chain
+ * moved forward (`via: "chain"`), from the newest of its earlier keys to
+ * its current ones. Any device of the account finds them, not only the one
+ * that moved the pin; `keyNoticeKey` and the device's store of notices shown
+ * keep each to once per device. */
+export function pinNotices(ring: Keyring, selfId: string): KeyNotice[] {
+  const out: KeyNotice[] = [];
+  for (const [userId, pin] of ring.pins) {
+    const old = pin.previous?.at(-1);
+    if (userId === selfId || pin.via !== "chain" || !old) continue;
+    out.push({
+      userId,
+      old: { boxPublic: old.boxPublic, signPublic: old.signPublic },
+      new: { boxPublic: pin.boxPublic, signPublic: pin.signPublic },
+      at: pin.at,
+    });
+  }
+  return out;
+}

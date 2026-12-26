@@ -53,6 +53,9 @@ export interface AcceptedKeys extends PublicKeys {
   userId: string;
   /** The invitee's next-key commitment (b64u), when the account had one. */
   nextSignHash?: string;
+  /** With a commitment: the invitee's signature (b64u) of its acceptance,
+   * which the `add` embeds. */
+  acceptanceSignature?: string;
 }
 
 export interface InviteSecret {
@@ -148,7 +151,7 @@ interface Encoded {
   invites: Record<
     string,
     {
-      accepted?: { boxPublic: string; nextSignHash?: string; signPublic: string; userId: string };
+      accepted?: { acceptanceSignature?: string; boxPublic: string; nextSignHash?: string; signPublic: string; userId: string };
       expiresAt: number;
       revoking?: true;
       role: InviteSecret["role"];
@@ -229,6 +232,7 @@ function encode(c: Contents, x: Extras = noExtras()): Encoded {
     invites: mapValues(c.invites, x.invites, (i) => ({
       ...(i.accepted && {
         accepted: {
+          ...(i.accepted.acceptanceSignature && { acceptanceSignature: i.accepted.acceptanceSignature }),
           boxPublic: b64u(i.accepted.boxPublic),
           ...(i.accepted.nextSignHash && { nextSignHash: i.accepted.nextSignHash }),
           signPublic: b64u(i.accepted.signPublic),
@@ -269,6 +273,7 @@ function decode(e: Encoded): Contents {
           boxPublic: fromB64u(i.accepted.boxPublic),
           signPublic: fromB64u(i.accepted.signPublic),
           ...(typeof i.accepted.nextSignHash === "string" && { nextSignHash: i.accepted.nextSignHash }),
+          ...(typeof i.accepted.acceptanceSignature === "string" && { acceptanceSignature: i.accepted.acceptanceSignature }),
         },
       }),
     })),
