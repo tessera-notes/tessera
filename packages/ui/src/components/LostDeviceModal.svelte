@@ -3,7 +3,8 @@
   import type { TesseraApp } from "../app.svelte";
   import { KEYS_UNSAVED } from "../sync/sync-controller.svelte";
 
-  let { app, device, onclose }: { app: TesseraApp; device: DeviceInfo; onclose: () => void } = $props();
+  /** Without `device`: the account-level flow, for any lost device. */
+  let { app, device, onclose }: { app: TesseraApp; device?: DeviceInfo; onclose: () => void } = $props();
   const sync = $derived(app.sync);
 
   let current = $state("");
@@ -37,7 +38,7 @@
 <div class="modal-container mod-dim">
   <div class="modal-bg" role="presentation"></div>
   <div class="modal lost-device" role="dialog" aria-modal="true" aria-labelledby="lost-device-title">
-    <div class="modal-title" id="lost-device-title">I lost "{device.name}"</div>
+    <div class="modal-title" id="lost-device-title">{device ? `I lost "${device.name}"` : "I lost a device"}</div>
     <div class="modal-content">
       {#if sync.keysUnsaved}
         <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}

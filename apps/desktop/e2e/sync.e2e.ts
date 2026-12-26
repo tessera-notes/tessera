@@ -724,6 +724,36 @@ describe("sharing in the app", () => {
     await waitFor(() => fileExists(path.join(b.vault, "After the loss.md")), 30_000, "A's edit on B");
     expect(await fsp.readFile(path.join(b.vault, "After the loss.md"), "utf8")).toBe("written by A with new keys\n");
   });
+  test("I lost a device is offered with no other device listed, and replaces the keys", async () => {
+    const email = nextEmail();
+    const a = await instance({ "Start.md": "start\n" });
+    await signUp(a.win, email);
+    await confirmRecovery(a.win);
+    // The lost device was signed out already: only this one is listed.
+    const lost = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Stolen phone", platform: "test" });
+    const oldCode = safetyCode(lost.keys.boxPublic, lost.keys.signPublic);
+    await lost.api.logout();
+    await a.win.click(".sync-settings button:has-text('Show devices')");
+    await a.win.waitForSelector(".sync-device");
+    expect(await a.win.locator(".sync-device").count()).toBe(1);
+    expect(await a.win.locator(".sync-device button:has-text('I lost this device')").count()).toBe(0);
+
+    await a.win.click(".sync-settings .sync-lost-any button:has-text('I lost a device')");
+    const modal = ".modal.lost-device";
+    await a.win.waitForSelector(modal);
+    expect(await a.win.textContent(`${modal} .modal-title`)).toBe("I lost a device");
+    await a.win.fill(`${modal} input[name=currentPassword]`, "e2e password long");
+    await a.win.fill(`${modal} input[name=newPassword]`, "new e2e password long");
+    await a.win.fill(`${modal} input[name=repeatPassword]`, "new e2e password long");
+    await a.win.click(`${modal} button[type=submit]`);
+    await a.win.waitForSelector(`${modal} .sync-recovery-words`, { timeout: 30_000 });
+    await a.win.check(`${modal} input[name=recoverySaved]`);
+    await a.win.click(`${modal} .sync-continue`);
+    await a.win.waitForSelector(modal, { state: "detached" });
+    await expect(SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" })).rejects.toThrow();
+    const now = await SyncAccount.logIn(new SyncApi(server.url), email, "new e2e password long", { name: "Check", platform: "test" });
+    expect(safetyCode(now.keys.boxPublic, now.keys.signPublic)).not.toBe(oldCode);
+  });
 });
 
 // ----- history, deleted files and per-device choices -----

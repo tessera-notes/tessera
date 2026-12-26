@@ -19,8 +19,10 @@
   let vaultName = $state(untrack(() => app.name));
   let remote = $state.raw<RemoteVault[] | null>(null);
   let devices = $state.raw<DeviceInfo[] | null>(null);
-  /** The device the "I lost this device" flow is open for. */
-  let lost = $state.raw<DeviceInfo | null>(null);
+  /** The device the "I lost this device" flow is open for, or "any" for
+   * the account-level "I lost a device" (a device signed out already is
+   * no longer listed). */
+  let lost = $state.raw<DeviceInfo | "any" | null>(null);
   let inviteLink = $state("");
   let protectPassword = $state("");
 
@@ -190,6 +192,11 @@
     {/if}
 
     <div class="setting-item setting-item-heading"><div class="setting-item-name">Devices</div></div>
+    <div class="setting-item sync-lost-any">
+      <div class="setting-item-info"><div class="setting-item-name">Lost or stolen device</div>
+        <div class="setting-item-description">Replaces your keys and password, so the device can no longer read what is written from now on or make changes as you, even if it was signed out already.</div></div>
+      <div class="setting-item-control"><button class="mod-warning" onclick={() => (lost = "any")}>I lost a device</button></div>
+    </div>
     {#if devices === null}
       <button onclick={loadDevices}>Show devices</button>
     {:else}
@@ -205,6 +212,6 @@
       {/each}
       <p class="setting-item-description">Signing a device out ends its session only. If a device was lost or stolen, choose "I lost this device": it also replaces your keys, so the device can no longer read what is written from now on or make changes as you.</p>
     {/if}
-    {#if lost}<LostDeviceModal {app} device={lost} onclose={() => void closeLost()} />{/if}
+    {#if lost}<LostDeviceModal {app} device={lost === "any" ? undefined : lost} onclose={() => void closeLost()} />{/if}
   {/if}
 </div>
