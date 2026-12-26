@@ -126,6 +126,11 @@ export class SyncAccount {
    * the existing vaults' chains still commit to the old one, and lost
    * their lost-device protection. */
   lostNextKeyProtection = false;
+  /** Set by `recover` for an account without any next key when the reset
+   * went through but giving it a next key with a recovery copy failed: the
+   * login registered one without a recovery copy instead. Resetting again
+   * with the words adds one. */
+  nextKeyWithoutRecoveryCopy = false;
 
   private constructor(
     readonly api: SyncApi,
@@ -200,7 +205,8 @@ export class SyncAccount {
    * cannot open the account's next key (it has no recovery copy), a fresh
    * one with a recovery copy replaces it, and `lostNextKeyProtection` is
    * set on the result; an account without any next key gets one too,
-   * losing nothing. Words that check out but are not this account's
+   * losing nothing (in a second reset step; should that fail, the reset
+   * still stands and `nextKeyWithoutRecoveryCopy` is set). Words that check out but are not this account's
    * (or an unknown email) throw `WRONG_WORDS`. */
   static async recover(
     api: SyncApi,
@@ -243,6 +249,7 @@ export class SyncAccount {
       encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, wrap)),
     };
     let lost = false;
+    let withoutCopy = false;
     if (copied) {
       await api.recoverFinish({ resetToken: started.resetToken, ...base, encNextKey: wrapped.encNextKey! });
     } else {
@@ -260,12 +267,22 @@ export class SyncAccount {
         lost = true;
       }
       if (!lost) {
-        const again = await start();
-        await api.recoverFinish({ resetToken: again.resetToken, ...base, ...fresh });
+        // The password is reset already: a failure from here on still logs
+        // in with it, and the login registers a next key without a recovery
+        // copy instead.
+        try {
+          const again = await start();
+          // Unless one came meanwhile (another reset), the fresh key goes in.
+          if (!again.encNextKeyRecovery) await api.recoverFinish({ resetToken: again.resetToken, ...base, ...fresh });
+        } catch {
+          withoutCopy = true;
+        }
       }
     }
     const account = await SyncAccount.logIn(api, email, newPassword, device);
     account.lostNextKeyProtection = lost;
+    // A finish whose answer was lost may still have stored the fresh key.
+    account.nextKeyWithoutRecoveryCopy = withoutCopy && account.nextSignHash !== fresh.nextSignHash;
     return account;
   }
 

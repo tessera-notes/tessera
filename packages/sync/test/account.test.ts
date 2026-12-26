@@ -616,4 +616,34 @@ describe("SyncAccount.recover", () => {
     expect(again.lostNextKeyProtection).toBe(false);
     expect(again.nextSignHash).toBe(r.nextSignHash);
   });
+
+  it("recover finishes the reset when adding the next key afterwards fails", async () => {
+    const e = email();
+    const words = await signUpWithoutNextKey(e, "pw before flaky");
+    // The second finish (the one adding the next key) fails.
+    let finishes = 0;
+    const flaky: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/recover/finish") && ++finishes === 2) {
+        return new Response(JSON.stringify({ error: "internal" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      }
+      return fetch(input, init);
+    };
+    const r = await SyncAccount.recover(new SyncApi(server.url, flaky), e, words, "pw after flaky", laptop);
+    expect(finishes).toBe(2);
+    expect(await r.checkSession()).toBe(true);
+    expect(r.lostNextKeyProtection).toBe(false);
+    expect(r.nextKeyWithoutRecoveryCopy).toBe(true);
+    // The login registered a next key, without a recovery copy.
+    expect(r.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await r.api.me()).nextSignHash).toBe(r.nextSignHash);
+    await expect(SyncAccount.logIn(new SyncApi(server.url), e, "pw before flaky", phone)).rejects.toThrow();
+    // Resetting again adds a next key with a recovery copy, replacing the
+    // one the login registered.
+    const again = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw after flaky 2", laptop);
+    expect(again.nextKeyWithoutRecoveryCopy).toBe(false);
+    expect(again.lostNextKeyProtection).toBe(true);
+    const third = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw after flaky 3", laptop);
+    expect(third.lostNextKeyProtection).toBe(false);
+    expect(third.nextSignHash).toBe(again.nextSignHash);
+  });
 });
