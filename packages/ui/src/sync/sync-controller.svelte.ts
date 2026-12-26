@@ -551,16 +551,18 @@ export class SyncController {
 
   /** In the background, once signed in: pin this account's own vaults that
    * verify without a pin (made before keyrings recorded them), so that no
-   * invite can later name another owner for them. An account whose keys
-   * were replaced (here or on another device) also moves every vault still
-   * on its earlier keys (`finishKeyChange`, which pins on the way). A
-   * failure waits for the next sign-in or listing. */
+   * invite can later name another owner for them. An account with a
+   * verified next key also moves every vault, connected here or not, to its
+   * keys (`finishKeyChange`, which pins on the way and changes nothing in a
+   * vault that needs nothing): a vault still on earlier keys after a
+   * replacement, and a vault from before next keys, which gets the
+   * account's commitment. A failure waits for the next sign-in or listing. */
   private pinOwnVaults(): void {
     const account = this.account;
     if (!account) return;
     void this.loadKeyring()
       .then(async (keyring) => {
-        if (account.previousKeys.length === 0) {
+        if (!account.nextSignHash) {
           await verifyListedVaults(account.api, account, keyring);
           return;
         }
@@ -677,6 +679,8 @@ export class SyncController {
       if (this.account !== account) return;
       this.noteAccount();
       await this.persistAccount();
+      // The vaults from before the commitment get it now.
+      this.pinOwnVaults();
     });
   }
 

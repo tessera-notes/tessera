@@ -42,12 +42,16 @@ vi.mock("../src/sync/idb-sync-state", async () => {
 import { MemoryAdapter, Vault } from "@tessera-notes/core";
 import {
   acceptInvite,
+  activatePending,
   b64u,
   connectNewVault,
+  createInvite,
+  createRemoteVault,
   DEFAULT_SYNC_OPTIONS,
   Keyring,
   loadVaultKeys,
   MemorySyncState,
+  newAccount,
   randomBytes,
   safetyCode,
   SyncAccount,
@@ -57,7 +61,7 @@ import {
 import type { TesseraApp } from "../src/app.svelte";
 import { KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
-import { requestKeyChange } from "../../sync/src/keychange";
+import { acceptKeyChanges, requestKeyChange } from "../../sync/src/keychange";
 import * as idb from "../src/sync/idb-sync-state";
 
 /** The mocked store of notices shown, emptied as on another device. */
@@ -176,6 +180,52 @@ describe("SyncController with a server", () => {
     expect(a.sync.vaultKeys?.awaitingRekey).toBeFalsy();
     // The new password logs in.
     await SyncAccount.logIn(new SyncApi(server.url), a.email, "second password long", device);
+  });
+
+  test("logging in with the password commits the next key in every vault of an account from before next keys", { timeout: 60_000 }, async () => {
+    // An account from before next keys, with a vault of its own connected
+    // nowhere and one it edits, owned by someone else.
+    const email = nextEmail("old");
+    const password = "old account password";
+    const { signup } = await newAccount(password);
+    await new SyncApi(server.url).signup({ ...signup, nextSignHash: undefined, encNextKey: undefined, encNextKeyRecovery: undefined, email, device });
+    const refusing: typeof fetch = async (input, init) =>
+      String(input).endsWith("/auth/next-key")
+        ? new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } })
+        : fetch(input, init);
+    const old = await SyncAccount.logIn(new SyncApi(server.url, refusing), email, password, device);
+    expect(old.nextSignHash).toBeNull();
+    const own = await createRemoteVault(old.api, old, "Own");
+    const { account: other } = await SyncAccount.signUp(new SyncApi(server.url), nextEmail("other"), "other password long", undefined, device);
+    const theirs = await createRemoteVault(other.api, other, "Theirs");
+    const otherRing = await Keyring.load(other.api, other);
+    otherRing.pinOwnVault(theirs.vaultId, other);
+    await otherRing.save();
+    const theirKeys = () => loadVaultKeys(other.api, other, theirs.vaultId, otherRing.pinFor(theirs.vaultId));
+    const link = await createInvite(other.api, other, otherRing, theirs.keys, "Theirs", "editor");
+    await acceptInvite(old.api, old, await Keyring.load(old.api, old), link);
+    expect((await activatePending(other.api, other, otherRing, await theirKeys())).activated).toBe(1);
+
+    const a = await appFor("old");
+    await a.sync.logIn(server.url, email, password);
+    expect(a.sync.error).toBeNull();
+    const hash = a.sync.account!.nextSignHash;
+    expect(hash).toBeTruthy();
+    // In the background: its own vault gets its commit-next, and the owner
+    // of the other is asked for one.
+    await vi.waitFor(
+      async () => {
+        const keys = await loadVaultKeys(old.api, old, own.vaultId);
+        expect(keys.members.get(old.userId)!.nextSignHash).toBe(hash);
+      },
+      { timeout: 15_000, interval: 300 },
+    );
+    await vi.waitFor(
+      async () => expect(await other.api.keyChanges(theirs.vaultId)).toMatchObject([{ userId: old.userId, kind: "commit-next" }]),
+      { timeout: 15_000, interval: 300 },
+    );
+    expect((await acceptKeyChanges(other.api, other, otherRing, await theirKeys(), [])).warnings).toEqual([]);
+    expect((await theirKeys()).members.get(old.userId)!.nextSignHash).toBe(hash);
   });
 
   test("confirming replaces the pin and the next activation succeeds", { timeout: 60_000 }, async () => {

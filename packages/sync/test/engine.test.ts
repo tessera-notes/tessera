@@ -2260,6 +2260,97 @@ describe("SyncEngine after a key replacement", () => {
   });
 });
 
+describe("SyncEngine for an account from before next keys", () => {
+  const PW = "engine test password";
+
+  /** A user signed up the way clients before next keys did, and a device
+   * of theirs whose logins register no next key until `allow()`. */
+  async function preMilestoneUser() {
+    const email = `pre${randomId()}@example.com`;
+    const { signup } = await newAccount(PW);
+    await new SyncApi(server.url).signup({
+      ...signup,
+      nextSignHash: undefined,
+      encNextKey: undefined,
+      encNextKeyRecovery: undefined,
+      email,
+      device: { name: "setup", platform: "test" },
+    });
+    let allowed = false;
+    const log: string[] = [];
+    const f: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname.replace(/^\/api\/v1/, "");
+      log.push(`${init?.method ?? "GET"} ${path}`);
+      return !allowed && path === "/auth/next-key"
+        ? new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } })
+        : fetch(input, init);
+    };
+    const newDevice = async (name: string, files: Record<string, string> = {}) => {
+      const d = await device(server, { email, password: PW }, name, files, f);
+      engines.push(d);
+      expect(d.account.nextSignHash).toBeNull();
+      return d;
+    };
+    return { newDevice, log, allow: () => (allowed = true) };
+  }
+
+  const committed = (keys: VaultKeys | null, userId: string) => keys?.members.get(userId)?.nextSignHash;
+  const posts = (log: string[]) => log.filter((l) => /^POST \/vaults\/[^/]+\/key-changes$/.test(l)).length;
+
+  it("after a password login, its own and shared vaults gain the commitment", async () => {
+    const pre = await preMilestoneUser();
+    // Its own vault, synced on its laptop.
+    const laptop = await pre.newDevice("Laptop", { "own.md": "own\n" });
+    const { engine: own, vaultId: ownId } = await connectNewVault({
+      vault: laptop.vault, api: laptop.account.api, account: laptop.account, state: laptop.state, deviceName: laptop.name,
+      options: ALL_ON, name: "Own", keyring: await Keyring.load(laptop.account.api, laptop.account), ...fast,
+    });
+    laptop.engine = own;
+    // A vault it edits, synced on its phone.
+    const { owner, vaultId } = await sharedVault();
+    const phone = await pre.newDevice("Phone");
+    const { ring, keys } = await ownerKeys(owner, vaultId);
+    const link = await createInvite(owner.account.api, owner.account, ring, keys, "Team notes", "editor");
+    await acceptInvite(phone.account.api, phone.account, await Keyring.load(phone.account.api, phone.account), link);
+    await owner.engine!.syncNow();
+    const shared = await keyringEngine(phone, vaultId);
+    await own.syncNow();
+    await shared.syncNow();
+    const userId = laptop.account.userId;
+    expect(shared.status.role).toBe("editor");
+    expect(committed(own.keys, userId)).toBeUndefined();
+    expect(committed(shared.keys, userId)).toBeUndefined();
+    expect(posts(pre.log)).toBe(0);
+
+    // Logging in with the password registers a next key on each device.
+    pre.allow();
+    await laptop.account.commitNextKey(PW);
+    await phone.account.commitNextKey(PW);
+    const hash = laptop.account.nextSignHash!;
+    expect(phone.account.nextSignHash).toBe(hash);
+
+    // The owner commits in its own vault on its next cycle.
+    await own.syncNow();
+    expect(committed(own.keys, userId)).toBe(hash);
+    expect(own.status.errors).toEqual([]);
+    const ownChain = (await laptop.account.api.keys(ownId)).membership.sort((a, b) => a.version - b.version);
+    expect(ownChain.at(-1)!.record).toMatchObject({ op: "commit-next", userId, nextSignHash: hash });
+
+    // The member asks the vault's owner, once while nothing changes (no
+    // owner device runs meanwhile).
+    await owner.engine!.stop();
+    await shared.syncNow();
+    await shared.syncNow();
+    expect(posts(pre.log)).toBe(1);
+    expect(await owner.account.api.keyChanges(vaultId)).toMatchObject([{ userId, kind: "commit-next" }]);
+    await (await keyringEngine(owner, vaultId)).syncNow();
+    await shared.syncNow();
+    expect(committed(shared.keys, userId)).toBe(hash);
+    expect(shared.status.errors).toEqual([]);
+    expect(posts(pre.log)).toBe(1);
+  });
+});
+
 describe("SyncEngine commits that stay stale", () => {
   it("a file whose commit stays stale every round is reported, not shown as synced", async () => {
     const user = await newUser(server);

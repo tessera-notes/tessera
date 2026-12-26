@@ -8,14 +8,16 @@
 // identical (apart from each device's local copies), no text a user wrote
 // while they could write is lost, a user who is out of the vault cannot open
 // its newest key, and no key or change made after a key replacement is open
-// to the old keys or signed with them.
+// to the old keys or signed with them. Some users start with accounts from
+// before next keys and get one at a later password login: from then on every
+// vault they are in carries their commitment.
 
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
-import { b64u, decrypt, equalBytes, fromB64u, openSealed, sha256, verify, type UserKeys } from "../src/crypto";
+import { b64u, decrypt, equalBytes, fromB64u, newAccount, openSealed, sha256, verify, type UserKeys } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
 import { finishKeyChange } from "../src/finish-keychange";
 import { KeyChangedError, Keyring, MemoryKeyringVersionStore, type KeyNotice } from "../src/keyring";
@@ -50,6 +52,28 @@ let removedChecked = 0;
  * seed. */
 let thiefChecks = 0;
 
+/** Users with a next key whose chain entry was checked at the end of a
+ * seed, among them users from before next keys. */
+let commitmentChecks = 0;
+let bootstrapChecks = 0;
+
+let oldAccounts = 0;
+/** A user signed up the way clients before next keys did. */
+async function userWithoutNextKey(): Promise<{ email: string; password: string }> {
+  const email = `old${++oldAccounts}-${Date.now()}@example.com`;
+  const password = "engine test password";
+  const { signup } = await newAccount(password);
+  await new SyncApi(server.url).signup({
+    ...signup,
+    nextSignHash: undefined,
+    encNextKey: undefined,
+    encNextKeyRecovery: undefined,
+    email,
+    device: { name: "setup", platform: "test" },
+  });
+  return { email, password };
+}
+
 /** Where a user stands, as the owner's chain and invite list say. */
 type Standing = Role | "pending" | "out";
 const writes = (s: Standing) => s === "owner" || s === "editor";
@@ -79,6 +103,10 @@ interface SimUser {
   lastDemotion: number;
   /** Every envelope this user was ever served, collected before removals. */
   held: string[];
+  /** The account started without a next key. */
+  old: boolean;
+  /** It has one: logins register one from then on. */
+  bootstrapped: boolean;
 }
 
 interface SimDevice extends Device {
@@ -155,11 +183,15 @@ async function runSeed(seed: number) {
 
   const users: SimUser[] = [];
   const all: SimDevice[] = [];
-  for (const name of ["Owner", "Ann", "Ben"]) {
-    const creds = await newUser(server);
+  for (const [i, name] of ["Owner", "Ann", "Ben"].entries()) {
+    // From the seed, not `rand`: every mix of users from before next keys
+    // across the first seeds.
+    const old = ((seed >> i) & 1) === 1;
+    const creds = old ? await userWithoutNextKey() : await newUser(server);
     const user: SimUser = {
       name, ...creds, replaced: 0, thieves: [],
       devices: [], link: null, standing: name === "Owner" ? "owner" : "out", lastDemotion: 0, held: [],
+      old, bootstrapped: !old,
     };
     for (const which of ["laptop", "phone"]) {
       const d = {
@@ -174,6 +206,10 @@ async function runSeed(seed: number) {
       } as SimDevice;
       const gate: typeof fetch = async (input, init) => {
         if (!d.online) throw new TypeError("offline");
+        // A client from before next keys registers none.
+        if (!user.bootstrapped && String(input).endsWith("/auth/next-key")) {
+          return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } });
+        }
         return fetch(input, init);
       };
       d.gate = gate;
@@ -340,6 +376,17 @@ async function runSeed(seed: number) {
     }
   };
 
+  /** A user from before next keys logs in with the password on every online
+   * device, which registers a next key (the first) and verifies it; the
+   * other devices do once online. Their engines then commit it in the
+   * vault. */
+  const bootstrap = async (u: SimUser) => {
+    trace(`${u.name} logs in with the password and gets a next key`);
+    u.bootstrapped = true;
+    for (const x of u.devices) x.relogin = true;
+    await relogin();
+  };
+
   /** A user loses a device: the online device `d` replaces the account keys
    * with a new password and finishes the key change in every vault; the
    * user's other devices are signed out, and the old keys go to a thief. */
@@ -356,6 +403,8 @@ async function runSeed(seed: number) {
         if (e instanceof SyncApiError && e.status === 404) return [];
         throw e;
       });
+    // The replacement commits a next key first when the account has none.
+    u.bootstrapped = true;
     const { old } = await d.account.replaceKeys(u.password, password, d.seen);
     u.password = password;
     u.thieves.push({ keys: old, version, served });
@@ -480,7 +529,9 @@ async function runSeed(seed: number) {
       } else if (action < 0.9) {
         d.online = !d.online;
         trace(`${d.name} online=${d.online}`);
-      } else if (action >= 0.95 && d.online && !d.relogin) {
+      } else if (action < 0.95) {
+        if (d.online && !d.relogin && !d.user.bootstrapped) await bootstrap(d.user);
+      } else if (d.online && !d.relogin) {
         await lostDevice(d);
       }
       for (const x of all) {
@@ -494,6 +545,9 @@ async function runSeed(seed: number) {
     // Everyone online; the owner's devices first, so activations happen.
     for (const d of all) d.online = true;
     await observe();
+    // Users from before next keys who never logged in with the password do
+    // now, so that the commitment is checked for every user.
+    for (const u of users) if (!u.bootstrapped) await bootstrap(u);
     await relogin();
     // In every third seed a member leaves for good, so that the checks on
     // removed users always run.
@@ -613,6 +667,19 @@ async function runSeed(seed: number) {
       for (const x of u.devices) expect(after.get(x)!.state, `seed ${seed}: ${x.name} state`).toBe("removed");
     }
 
+    // Every user in the vault has a next key now: their chain entry commits
+    // to it, those from before next keys included.
+    for (const u of users) {
+      if (u.standing === "out" || u.standing === "pending") continue;
+      const a = u.devices.find((x) => !x.relogin)!.account;
+      expect(a.nextSignHash, `seed ${seed}: ${u.name} has no next key`).toBeTruthy();
+      expect(ownerView.members.get(a.userId)?.nextSignHash, `seed ${seed}: ${u.name}'s chain entry commits to another key`).toBe(
+        a.nextSignHash,
+      );
+      commitmentChecks++;
+      if (u.old) bootstrapChecks++;
+    }
+
     // Replaced keys. `rekeyedAt` is the first version after the loss at
     // which the user's chain entry stops naming the thief's keys (a rekey,
     // an add with other keys, or a removal); none names them again. No
@@ -706,5 +773,9 @@ describe("sharing simulation", () => {
   });
   it("checked envelopes and changes against lost devices' keys across the seeds", () => {
     expect(thiefChecks).toBeGreaterThan(0);
+  });
+  it("checked the commitments of users from before next keys across the seeds", () => {
+    expect(commitmentChecks).toBeGreaterThan(0);
+    expect(bootstrapChecks).toBeGreaterThan(0);
   });
 });

@@ -66,7 +66,8 @@ async function dropLeftMarks(
 }
 
 /** Move every vault the server lists for this account to the account's
- * current keys, after `replaceKeys` (on this device or another):
+ * current keys and commitment, after `replaceKeys` (on this device or
+ * another) or once a session from before next keys has a verified one:
  * - a vault this account owns gets its own `rekey`, rotation and revoked
  *   invites (`selfRekey`) while its chain names a previous key, its own
  *   `rekey` has no newer epoch yet, or its chain entry has no commitment;

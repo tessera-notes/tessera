@@ -758,17 +758,22 @@ export class SyncEngine {
     if (!this.vaultKeys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
   }
 
-  /** While the chain names this account's previous keys (spec: any device
-   * of the account finishes the change on its next cycle): in a vault this
-   * account owns, record its own `rekey` (`selfRekey`, with the keyring,
-   * which also revokes the invites and rotates) and load the keys again; in
-   * one owned by someone else, ask its owner once per cycle
-   * (`requestKeyChange`; the server keeps the latest request). A failure is
+  /** On every key load, move this account's chain entry towards its keys
+   * (spec: any device of the account finishes the change on its next
+   * cycle) while the chain names this account's previous keys
+   * (`awaitingRekey`), or has no commitment for it while the account has a
+   * verified next key (the bootstrap of a vault from before next keys). In
+   * a vault this account owns, record its own `rekey` or `commit-next`
+   * (`selfRekey`, with the keyring, which also revokes the invites and
+   * rotates after a rekey) and load the keys again; in one owned by someone
+   * else, ask its owner (`requestKeyChange`; the server keeps the latest
+   * request) once per change of the keys, and again when due. A failure is
    * shown and retried on the next cycle, never in a loop. */
   private async followKeyChange(): Promise<void> {
     this.keyChangeError = null;
     const keys = this.vaultKeys;
-    if (!keys?.awaitingRekey || !this.ring || keys.role === "pending") {
+    const uncommitted = !!keys && keys.members.get(this.account.userId)?.nextSignHash === undefined && !!this.account.nextSignHash;
+    if (!keys || !(keys.awaitingRekey || uncommitted) || !this.ring || keys.role === "pending") {
       this.requested = null;
       return;
     }
