@@ -38,10 +38,15 @@ describe("pinNotices", () => {
   test("a pin a chain moved gives its latest change; other pins give none", () => {
     const pins = new Map([
       ["moved", { ...keys(3), via: "chain", at: 7, previous: [keys(1), keys(2)] }],
+      // A multi-step advance names the keys it moved from, not the last in between.
+      ["stepped", { ...keys(13), via: "chain", at: 11, previous: [keys(11), keys(12)], movedFrom: keys(11) }],
       ["first-sight", { ...keys(4), via: "chain", at: 8 }],
       ["confirmed", { ...keys(5), via: "safety-code", at: 9, previous: [keys(6)] }],
       ["me", { ...keys(7), via: "chain", at: 10, previous: [keys(8)] }],
     ]);
-    expect(pinNotices({ pins } as unknown as Keyring, "me")).toEqual([{ userId: "moved", old: keys(2), new: keys(3), at: 7 }]);
+    expect(pinNotices({ pins } as unknown as Keyring, "me")).toEqual([
+      { userId: "moved", old: keys(2), new: keys(3), at: 7 },
+      { userId: "stepped", old: keys(11), new: keys(13), at: 11 },
+    ]);
   });
 });

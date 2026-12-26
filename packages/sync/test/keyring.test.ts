@@ -7,6 +7,7 @@ import {
   Keyring,
   KeyringRollbackError,
   MemoryKeyringVersionStore,
+  pinNotice,
   safetyCode,
 } from "../src/keyring";
 import type { KeyringBlob } from "../src/protocol";
@@ -534,7 +535,7 @@ describe("keyring", () => {
     const notice = ring.advancePin("friend", second);
     expect(notice).toEqual({ userId: "friend", old: first, new: second, at: expect.any(Number) });
     expect(notice!.at).toBeGreaterThanOrEqual(before);
-    expect(ring.pins.get("friend")).toEqual({ ...second, via: "chain", at: notice!.at, previous: [first] });
+    expect(ring.pins.get("friend")).toEqual({ ...second, via: "chain", at: notice!.at, previous: [first], movedFrom: first });
     // Once: the keys are current now.
     expect(ring.advancePin("friend", second)).toBeNull();
     expect(ring.pin("friend", second, "chain")).toBe("same");
@@ -563,6 +564,51 @@ describe("keyring", () => {
     const plain = JSON.parse(td.decode(decrypt(key, fromB64u(blob.data!), `keyring|${a.userId}|${blob.version}`)));
     expect(plain.pins.friend.previous).toEqual([first, second].map((k) => ({ boxPublic: b64u(k.boxPublic), signPublic: b64u(k.signPublic) })));
     expect(plain.pins.stranger).not.toHaveProperty("previous");
+  });
+
+  it("a multi-step advance names the keys pinned before it, on every device", async () => {
+    const [a, b] = await twoDevices();
+    const ring = await Keyring.load(a.api, a);
+    const [k0, k1, k2] = [someKeys(), someKeys(), someKeys()];
+    ring.pin("friend", k0, "invite", "h0");
+    // The chain went k0, k1, k2 while this device looked away.
+    const notice = ring.advancePin("friend", k2, [k1], "h2");
+    expect(notice).toEqual({ userId: "friend", old: k0, new: k2, at: expect.any(Number) });
+    expect(ring.pins.get("friend")).toMatchObject({ ...k2, previous: [k0, k1], nextSignHash: "h2", movedFrom: k0 });
+    expect(pinNotice("friend", ring.pins.get("friend")!)).toEqual(notice);
+    await ring.save();
+    // Another device finds the same change in the keyring.
+    const other = await Keyring.load(b.api, b);
+    expect(pinNotice("friend", other.pins.get("friend")!)).toEqual(notice);
+  });
+
+  it("a pin keeps the commitment seen with it, and differing ones are a reported conflict", async () => {
+    const [a, b] = await twoDevices();
+    const k = someKeys();
+    const setup = await Keyring.load(a.api, a);
+    setup.pin("friend", k, "invite");
+    setup.pin("other", k, "invite");
+    await setup.save();
+    // One device records a commitment, another records nothing: kept.
+    const recording = await Keyring.load(a.api, a);
+    const quiet = await Keyring.load(b.api, b);
+    expect(recording.noteCommitment("friend", someKeys(), "h1")).toBe(false);
+    expect(recording.noteCommitment("friend", k, "h1")).toBe(true);
+    expect(recording.noteCommitment("friend", k, "h2")).toBe(false);
+    await recording.save();
+    quiet.pin("unrelated", someKeys(), "invite");
+    expect(await quiet.save()).toEqual(clean);
+    expect(quiet.pins.get("friend")).toMatchObject({ ...k, nextSignHash: "h1" });
+
+    // Two devices record different commitments for the same keys.
+    const first = await Keyring.load(a.api, a);
+    const second = await Keyring.load(b.api, b);
+    first.noteCommitment("other", k, "h1");
+    second.noteCommitment("other", k, "h2");
+    await first.save();
+    expect(await second.save()).toEqual({ conflicts: ["other"], vaultConflicts: [] });
+    expect(second.pins.get("other")).toMatchObject({ nextSignHash: "h1" });
+    expect((await Keyring.load(a.api, a)).pins.get("other")).toMatchObject({ ...k, nextSignHash: "h1" });
   });
 
   it("previous pins survive a merge", async () => {

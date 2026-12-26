@@ -413,6 +413,11 @@ export async function acceptKeyChanges(
         current = await reloadOwnerKeys(api, account, vaultId, pin, current);
         if (current.membershipVersion < record.version) throw new TrustError("The server does not show the key change that was just made");
         const member = current.members.get(userId);
+        // The member's own signed commitment, just verified: the pin of its
+        // keys remembers it, so that its later `rekey` is followed.
+        if (fields.op === "commit-next" && member?.nextSignHash && keyring.noteCommitment(userId, member, member.nextSignHash)) {
+          await keyring.save();
+        }
         if (fields.op === "rekey" && member) {
           await grantEpochs(api, account, vaultId, userId, member.boxPublic, current.epochs, current.membershipVersion);
           rekeyed = true;

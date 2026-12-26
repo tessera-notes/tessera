@@ -1,7 +1,7 @@
 // Loading this account's keyring with the device's persistent memory of the
 // newest version seen, and catching the disagreements its saves report.
 
-import { b64u, equalBytes, Keyring, type KeyNotice, type PublicKeys, type SyncAccount } from "@tessera-notes/sync";
+import { b64u, equalBytes, Keyring, pinNotice, type KeyNotice, type PublicKeys, type SyncAccount } from "@tessera-notes/sync";
 import { IdbKeyringVersionStore } from "./idb-sync-state";
 
 export interface KeyringSaveResult {
@@ -46,21 +46,15 @@ export function namesOtherOwner(ring: Keyring | null, userId: string, vaultId?: 
 export const keyNoticeKey = (n: KeyNotice) => `${n.userId}|${b64u(n.new.signPublic)}`;
 
 /** The key changes the keyring's pins record: each pin a verified chain
- * moved forward (`via: "chain"`), from the newest of its earlier keys to
- * its current ones. Any device of the account finds them, not only the one
- * that moved the pin; `keyNoticeKey` and the device's store of notices shown
- * keep each to once per device. */
+ * moved forward, as `pinNotice` names it (the same old and new keys as the
+ * device that moved it). Any device of the account finds them, not only the
+ * one that moved the pin; `keyNoticeKey` and the device's store of notices
+ * shown keep each to once per device. */
 export function pinNotices(ring: Keyring, selfId: string): KeyNotice[] {
   const out: KeyNotice[] = [];
   for (const [userId, pin] of ring.pins) {
-    const old = pin.previous?.at(-1);
-    if (userId === selfId || pin.via !== "chain" || !old) continue;
-    out.push({
-      userId,
-      old: { boxPublic: old.boxPublic, signPublic: old.signPublic },
-      new: { boxPublic: pin.boxPublic, signPublic: pin.signPublic },
-      at: pin.at,
-    });
+    const notice = userId === selfId ? null : pinNotice(userId, pin);
+    if (notice) out.push(notice);
   }
   return out;
 }
