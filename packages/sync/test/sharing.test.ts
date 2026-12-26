@@ -2037,7 +2037,7 @@ describe("members' key changes", () => {
     const listed = (await verifyListedVaults(owner.account.api, owner.account, ring)).find((v) => v.summary.id === vaultId)!;
     expect(listed.keys).toMatchObject({ role: "owner", awaitingRekey: true });
     expect(ring.pinFor(vaultId)).toEqual(oldPin);
-    const { keys } = await loadEngineKeys(owner.account.api, owner.account, vaultId, ring, undefined);
+    const { keys } = await loadEngineKeys(owner.account.api, owner.account, vaultId, ring, undefined, []);
     expect(keys).toMatchObject({ role: "owner", awaitingRekey: true });
     expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)).toEqual(oldPin);
   });

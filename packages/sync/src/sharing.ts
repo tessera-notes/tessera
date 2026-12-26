@@ -840,6 +840,59 @@ function rekeyedFrom(keys: VaultKeys, userId: string, m: VaultMember): PublicKey
   return out;
 }
 
+type Advance = { userId: string; member: VaultMember; between: PublicKeys[] };
+
+/** How each member's chain keys (`others`, from the verified `keys`) stand
+ * against the keyring's pins. Keys equal to the pin, or from the pin's
+ * history (waiting: that vault's owner has not recorded the change yet), and
+ * members not pinned yet are left out. A member whose chain reached its
+ * current keys from the pinned ones through verified `rekey` records is an
+ * advance, with the keys the chain held in between, oldest first; any other
+ * difference is unexplained. */
+function pinStanding(keyring: Keyring, keys: VaultKeys, others: [string, VaultMember][]) {
+  const advances: Advance[] = [];
+  const unexplained: [string, VaultMember][] = [];
+  for (const [userId, m] of others) {
+    if (acceptedByPin(keyring, userId, m)) continue;
+    const pinned = keyring.pins.get(userId)!;
+    const earlier = rekeyedFrom(keys, userId, m);
+    const from = earlier.findIndex((k) => equalBytes(k.boxPublic, pinned.boxPublic) && equalBytes(k.signPublic, pinned.signPublic));
+    if (from < 0) unexplained.push([userId, m]);
+    else advances.push({ userId, member: m, between: earlier.slice(0, from).reverse() });
+  }
+  return { advances, unexplained };
+}
+
+/** No pin yet, the pinned keys, or keys from the pin's history. */
+function acceptedByPin(keyring: Keyring, userId: string, m: VaultMember): boolean {
+  const p = keyring.pins.get(userId);
+  return !p || (equalBytes(p.boxPublic, m.boxPublic) && equalBytes(p.signPublic, m.signPublic)) || inHistory(p, m);
+}
+
+/** Move the pins of `advances` forward, pin `others` not pinned yet from the
+ * chain, and save the keyring when anything changed. The notices go into
+ * `notices` once the keyring holding them is saved; a failed save moves the
+ * pins back (so that the next check finds the change and its notice again)
+ * and throws. */
+async function movePins(keyring: Keyring, others: [string, VaultMember][], advances: Advance[], notices: KeyNotice[]): Promise<void> {
+  const moved: { before: Pin; notice: KeyNotice }[] = [];
+  for (const { userId, member, between } of advances) {
+    const before = keyring.pins.get(userId)!;
+    const notice = keyring.advancePin(userId, publicKeys(member), between);
+    if (notice) moved.push({ before, notice });
+  }
+  let changed = advances.length > 0;
+  for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") changed = true;
+  if (!changed) return;
+  try {
+    await keyring.save();
+  } catch (e) {
+    for (const { before, notice } of moved) keyring.revertPin(notice.userId, before, notice.new);
+    throw e;
+  }
+  notices.push(...moved.map((x) => x.notice));
+}
+
 /** Check each member's chain keys (`members`, from the verified `keys`)
  * against the keyring's pins. Keys equal to the pin pass; keys from the pin's
  * history pass as waiting (that vault's owner has not recorded the change
@@ -859,38 +912,29 @@ export async function checkPins(
   members: Map<string, VaultMember> = keys.members,
 ): Promise<void> {
   const others = [...members].filter(([userId]) => userId !== account.userId);
-  const accepted = (userId: string, m: VaultMember) => {
-    const p = keyring.pins.get(userId);
-    return !p || (equalBytes(p.boxPublic, m.boxPublic) && equalBytes(p.signPublic, m.signPublic)) || inHistory(p, m);
-  };
-  const advances: [string, VaultMember, PublicKeys[]][] = [];
-  for (const [userId, m] of others) {
-    if (accepted(userId, m)) continue;
-    const pinned = keyring.pins.get(userId)!;
-    const earlier = rekeyedFrom(keys, userId, m);
-    const from = earlier.findIndex((k) => equalBytes(k.boxPublic, pinned.boxPublic) && equalBytes(k.signPublic, pinned.signPublic));
-    if (from < 0) throw new KeyChangedError(userId, publicKeys(m));
-    // Keys the chain held after the pinned ones, oldest first.
-    advances.push([userId, m, earlier.slice(0, from).reverse()]);
-  }
-  const moved: { before: Pin; notice: KeyNotice }[] = [];
-  for (const [userId, m, between] of advances) {
-    const before = keyring.pins.get(userId)!;
-    const notice = keyring.advancePin(userId, publicKeys(m), between);
-    if (notice) moved.push({ before, notice });
-  }
-  let pinned = advances.length > 0;
-  for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") pinned = true;
-  if (!pinned) return;
-  try {
-    await keyring.save();
-  } catch (e) {
-    for (const { before, notice } of moved) keyring.revertPin(notice.userId, before, notice.new);
-    throw e;
-  }
-  notices.push(...moved.map((x) => x.notice));
+  const { advances, unexplained } = pinStanding(keyring, keys, others);
+  const [changed] = unexplained;
+  if (changed) throw new KeyChangedError(changed[0], publicKeys(changed[1]));
+  await movePins(keyring, others, advances, notices);
   // The merge keeps a pin another device made meanwhile: check again.
-  for (const [userId, m] of others) if (!accepted(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
+  for (const [userId, m] of others) if (!acceptedByPin(keyring, userId, m)) throw new KeyChangedError(userId, publicKeys(m));
+}
+
+/** On every load of a vault's verified keys, on member and owner devices
+ * alike: follow the other members' verified key changes, as `checkPins`
+ * does, without its refusals. A pin moves forward only along verified
+ * `rekey` records that start at the pinned keys, adding a notice to
+ * `notices`; members not pinned yet are pinned from the chain, with no
+ * notice. Keys that differ any other way are left alone here: the owner's
+ * operations refuse them (`checkPins`). Never throws: a keyring that cannot
+ * be saved has its pins moved back, and the next load tries again. */
+export async function followPins(account: SyncAccount, keyring: Keyring, keys: VaultKeys, notices: KeyNotice[]): Promise<void> {
+  const others = [...keys.members].filter(([userId]) => userId !== account.userId);
+  try {
+    await movePins(keyring, others, pinStanding(keyring, keys, others).advances, notices);
+  } catch {
+    // Moved back by `movePins`: found again on the next load.
+  }
 }
 
 /** Reload the keys with the keyring's pin, as owner, never behind `floor`:

@@ -8,7 +8,7 @@ import { SyncApiError, type SyncApi } from "./api";
 import { equalBytes } from "./crypto";
 import type { KeyNotice, Keyring } from "./keyring";
 import { acceptKeyChanges, ownRekeyUnrotated, selfRekey } from "./keychange";
-import { activatePending, reloadOwnerKeys, rotateEpoch, type ChangedInvitee } from "./sharing";
+import { activatePending, followPins, reloadOwnerKeys, rotateEpoch, type ChangedInvitee } from "./sharing";
 import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
 
 /** The server no longer knows this account as a member of the vault: it
@@ -68,7 +68,7 @@ export function checkHead(keys: VaultKeys, seen: ChainHead | undefined): ChainHe
 /** The newest epoch is the head owner's, made since taking over and naming
  * its chain record, so the chain is anchored to the head owner too. Without
  * `needsRotation` that holds whenever the owner changed since genesis. */
-export function anchoredByHeadOwner(keys: VaultKeys): boolean {
+function anchoredByHeadOwner(keys: VaultKeys): boolean {
   return !keys.needsRotation && (keys.epochSigners.get(newestEpoch(keys)) ?? 0) >= keys.takeoverVersion;
 }
 
@@ -91,18 +91,24 @@ export async function keepPin(keyring: Keyring, account: SyncAccount, keys: Vaul
 
 /** Load and verify the vault's keys with the keyring's pin (none without a
  * keyring: own vaults only), refuse them when behind `seen`, then keep the
- * keyring's pin current. A 404 on the keys throws `RemovedError`. */
+ * keyring's pins current: the vault's owner pin (`keepPin`) and the other
+ * members' pins (`followPins`, whose notices go into `notices`). A 404 on
+ * the keys throws `RemovedError`. */
 export async function loadEngineKeys(
   api: SyncApi,
   account: SyncAccount,
   vaultId: string,
   keyring: Keyring | undefined,
   seen: ChainHead | undefined,
+  notices: KeyNotice[],
 ): Promise<{ keys: VaultKeys; head: ChainHead }> {
   const pin = keyring?.pinFor(vaultId);
   const keys = await loadVaultKeys(keysAsMember(api), account, vaultId, pin);
   const head = checkHead(keys, seen);
-  if (keyring) await keepPin(keyring, account, keys, pin);
+  if (keyring) {
+    await keepPin(keyring, account, keys, pin);
+    await followPins(account, keyring, keys, notices);
+  }
   return { keys, head };
 }
 
