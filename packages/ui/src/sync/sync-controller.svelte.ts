@@ -727,6 +727,10 @@ export class SyncController {
       const restart = this.engine !== null;
       await this.stopEngine();
       try {
+        // Own vaults that verify with the current keys are pinned first: after
+        // the replacement their chains name a previous key, which anchors
+        // only through a pin.
+        await verifyListedVaults(account.api, account, await this.loadKeyring());
         const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account));
         this.recoveryWords = recoveryWords;
         this.noteAccount();

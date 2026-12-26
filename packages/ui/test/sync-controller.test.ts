@@ -40,7 +40,7 @@ const lib = vi.hoisted(() => {
     async stop() {}
     async syncNow() {}
   }
-  return { finishKeyChange: vi.fn(), SyncEngine: FakeEngine };
+  return { finishKeyChange: vi.fn(), verifyListedVaults: vi.fn(async () => []), SyncEngine: FakeEngine };
 });
 vi.mock("@tessera-notes/sync", async (real) => ({ ...(await real<object>()), ...lib }));
 const tools = vi.hoisted(() => ({ loadKeyring: vi.fn() }));
@@ -124,6 +124,10 @@ describe("SyncController key notices", () => {
     expect(first.sync.error).toBeNull();
     expect(first.sync.account!.save).toHaveBeenCalledTimes(2);
     expect(lib.finishKeyChange).toHaveBeenCalledTimes(2);
+    // Own vaults are pinned with the current keys first.
+    expect(lib.verifyListedVaults.mock.invocationCallOrder[0]).toBeLessThan(
+      (first.sync.account!.replaceKeys as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!,
+    );
     expect(first.sync.keyNotices).toHaveLength(1);
     const [row] = first.sync.keyNotices;
     expect(row).toMatchObject({ userId: "alex", email: "alex@example.com" });

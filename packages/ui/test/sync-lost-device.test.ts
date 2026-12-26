@@ -228,6 +228,23 @@ describe("SyncController with a server", () => {
     expect((await theirKeys()).members.get(old.userId)!.nextSignHash).toBe(hash);
   });
 
+  test("lostDevice pins own vaults the keyring does not name yet, so they move too", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    // An own vault made before keyrings recorded them: no pin anywhere.
+    const account = a.sync.account!;
+    const { vaultId } = await createRemoteVault(account.api, account, "Unpinned");
+    expect((await Keyring.load(account.api, account)).pinFor(vaultId)).toBeUndefined();
+
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.error).toBeNull();
+    expect(a.sync.sharingWarnings).toEqual([]);
+    const now = a.sync.account!;
+    const ring = await Keyring.load(now.api, now);
+    const keys = await loadVaultKeys(now.api, now, vaultId, ring.pinFor(vaultId));
+    expect(keys.awaitingRekey).toBeFalsy();
+    expect(b64u(keys.ownerSignPublic)).toBe(b64u(now.keys.signPublic));
+  });
+
   test("confirming replaces the pin and the next activation succeeds", { timeout: 60_000 }, async () => {
     const a = await ownerApp("owner", "owner password long");
     const { account: b } = await SyncAccount.signUp(new SyncApi(server.url), nextEmail("member"), "member password long", undefined, device);
