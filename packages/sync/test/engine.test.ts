@@ -1892,6 +1892,35 @@ describe("SyncEngine after a key replacement", () => {
     expect(await owner.adapter.read("held.md")).toBe("held until accepted\n");
   });
 
+  it("a member device shows the owner's key change once and keeps syncing", async () => {
+    const { owner, vaultId, user } = await sharedVault();
+    const { member } = await invitee(owner, vaultId, "editor");
+    await owner.engine!.syncNow();
+    const engine = await keyringEngine(member, vaultId);
+    const before = owner.account.keys;
+    await owner.engine!.stop();
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    await keyringEngine(owner, vaultId);
+
+    await engine.syncNow();
+    expect(engine.keyNotices).toMatchObject([
+      {
+        userId: owner.account.userId,
+        old: { signPublic: before.signPublic },
+        new: { signPublic: owner.account.keys.signPublic },
+      },
+    ]);
+    const ring = await Keyring.load(member.account.api, member.account);
+    expect(ring.pins.get(owner.account.userId)).toMatchObject({ signPublic: owner.account.keys.signPublic, via: "chain" });
+
+    await member.vault.create("after.md", "written after the change\n");
+    await engine.syncNow();
+    expect(engine.status.errors).toEqual([]);
+    expect(engine.keyNotices).toHaveLength(1);
+    await owner.engine!.syncNow();
+    expect(await owner.adapter.read("after.md")).toBe("written after the change\n");
+  });
+
   it("an owner device finishes its own vault's rekey on its next cycle", async () => {
     const { owner, vaultId, user } = await sharedVault();
     await owner.engine!.stop();

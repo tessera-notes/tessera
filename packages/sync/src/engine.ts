@@ -7,6 +7,7 @@ import type { SyncAccount } from "./account";
 import { SyncApi, SyncApiError } from "./api";
 import { b64u, canonicalJson, encrypt, randomId, sha256, sign } from "./crypto";
 import {
+  anchoredByHeadOwner,
   asMember,
   ChainRollbackError,
   checkHead,
@@ -36,6 +37,7 @@ import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 import { requestKeyChange, selfRekey } from "./keychange";
+import { checkPins } from "./sharing";
 import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
@@ -735,6 +737,7 @@ export class SyncEngine {
       this.ring = await Keyring.load(this.api, this.account, this.keyringSeen);
       this.ring.onConflicts = (r) => this.alert({ kind: "keyring-conflict", vaultId: this.vaultId, ...r });
       await this.reloadKeys();
+      await this.followOwnerKeys();
       return;
     }
     if (this.vaultKeys && this.keysUnchecked) {
@@ -748,6 +751,23 @@ export class SyncEngine {
       }
     }
     if (!this.vaultKeys || (++this.cyclesSinceKeys >= KEYS_EVERY && this.canReload())) await this.reloadKeys();
+  }
+
+  /** In a vault someone else owns, follow the owner's verified `rekey`: move
+   * the keyring's pin forward and keep its notice. Owner operations check
+   * pins themselves; a member device runs none. Only the owner, and only
+   * once pinned: the other members' records are the owner's word. Keys that
+   * differ without a `rekey` are left as they are. */
+  private async followOwnerKeys(): Promise<void> {
+    const keys = this.vaultKeys;
+    if (!this.ring || !keys || keys.ownerId === this.account.userId || !anchoredByHeadOwner(keys)) return;
+    const owner = keys.members.get(keys.ownerId);
+    if (!owner || !this.ring.pins.has(keys.ownerId)) return;
+    try {
+      await checkPins(this.account, this.ring, keys, this.keyNotices, new Map([[keys.ownerId, owner]]));
+    } catch (e) {
+      if (!(e instanceof KeyChangedError)) throw e;
+    }
   }
 
   /** While the chain names this account's previous keys (spec: any device

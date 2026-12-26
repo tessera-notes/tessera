@@ -68,7 +68,7 @@ export function checkHead(keys: VaultKeys, seen: ChainHead | undefined): ChainHe
 /** The newest epoch is the head owner's, made since taking over and naming
  * its chain record, so the chain is anchored to the head owner too. Without
  * `needsRotation` that holds whenever the owner changed since genesis. */
-function anchoredByHeadOwner(keys: VaultKeys): boolean {
+export function anchoredByHeadOwner(keys: VaultKeys): boolean {
   return !keys.needsRotation && (keys.epochSigners.get(newestEpoch(keys)) ?? 0) >= keys.takeoverVersion;
 }
 
