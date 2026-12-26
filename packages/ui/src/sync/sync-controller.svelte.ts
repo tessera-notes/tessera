@@ -737,6 +737,7 @@ export class SyncController {
       } catch (e) {
         // Nothing changed: sync goes on with the keys it had.
         await this.restartAfterKeys(account, restart).catch(() => {});
+        if (e instanceof SyncApiError && e.code === "bad_credentials") throw new Error("The current password is wrong.", { cause: e });
         throw e;
       }
       // Saved at once: the keys on this device must be the new ones.

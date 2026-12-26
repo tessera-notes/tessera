@@ -228,6 +228,17 @@ describe("SyncController with a server", () => {
     expect((await theirKeys()).members.get(old.userId)!.nextSignHash).toBe(hash);
   });
 
+  test("lostDevice with a wrong current password says so and changes nothing", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    const before = b64u(a.sync.account!.keys.signPublic);
+    await a.sync.lostDevice("not the password", "second password long");
+    expect(a.sync.error).toBe("The current password is wrong.");
+    expect(a.sync.recoveryWords).toBeNull();
+    expect(b64u(a.sync.account!.keys.signPublic)).toBe(before);
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("idle");
+  });
+
   test("lostDevice pins own vaults the keyring does not name yet, so they move too", { timeout: 60_000 }, async () => {
     const a = await ownerApp("owner", "first password long");
     // An own vault made before keyrings recorded them: no pin anywhere.
