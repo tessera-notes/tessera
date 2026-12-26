@@ -52,15 +52,21 @@ import {
   type SecretStore,
 } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
-import { SyncController } from "../src/sync/sync-controller.svelte";
+import { KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 
 class MemorySecrets implements SecretStore {
   private readonly values = new Map<string, string>();
+  /** How many of the next writes fail, as a keystore can. */
+  failSets = 0;
   async get(name: string) {
     return this.values.get(name) ?? null;
   }
   async set(name: string, value: string) {
+    if (this.failSets > 0) {
+      this.failSets--;
+      throw new Error("The keystore is locked");
+    }
     this.values.set(name, value);
   }
   async delete(name: string) {
@@ -254,5 +260,55 @@ describe("SyncController with a server", () => {
     expect(b.sync.account).toBeNull();
     expect(b.sync.foreignKeys).toBeNull();
     expect(b.notices.join(" ")).not.toMatch(/compromised/);
+  });
+
+  test("a failed save of the new keys stops there, and Try again saves them and finishes", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    // An owned vault this folder does not sync, made on the lost device.
+    const lost = await SyncAccount.logIn(new SyncApi(server.url), a.email, "first password long", { name: "Lost phone", platform: "test" });
+    const elsewhere = new Vault(new MemoryAdapter({ "Other.md": "other\n" }));
+    await elsewhere.load();
+    const made = await connectNewVault({
+      vault: elsewhere,
+      api: lost.api,
+      account: lost,
+      keyring: await Keyring.load(lost.api, lost),
+      state: new MemorySyncState(),
+      deviceName: "Lost phone",
+      options: DEFAULT_SYNC_OPTIONS,
+      name: "Elsewhere",
+    });
+    await made.engine.stop();
+    const before = b64u(a.sync.account!.keys.signPublic);
+
+    a.secrets.failSets = 1;
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.error).toBe(KEYS_UNSAVED);
+    expect(a.sync.keysUnsaved).toBe(true);
+    // The words stay shown until confirmed.
+    expect(a.sync.recoveryWords).toHaveLength(24);
+    // Nothing moved and nothing syncs while the old keys are the stored ones.
+    expect(a.sync.uiState).toBe("off");
+    const stored = await SyncAccount.restore(new SyncApi(server.url), a.secrets);
+    expect(b64u(stored!.keys.signPublic)).toBe(before);
+    const account = a.sync.account!;
+    const ring = async () => Keyring.load(account.api, account);
+    let pins = await ring();
+    for (const v of await account.api.vaults()) {
+      expect((await loadVaultKeys(account.api, account, v.id, pins.pinFor(v.id))).awaitingRekey).toBe(true);
+    }
+
+    await a.sync.saveNewKeys();
+    expect(a.sync.error).toBeNull();
+    expect(a.sync.keysUnsaved).toBe(false);
+    expect(a.sync.recoveryWords).toHaveLength(24);
+    const saved = await SyncAccount.restore(new SyncApi(server.url), a.secrets);
+    expect(b64u(saved!.keys.signPublic)).toBe(b64u(account.keys.signPublic));
+    pins = await ring();
+    for (const v of await account.api.vaults()) {
+      expect((await loadVaultKeys(account.api, account, v.id, pins.pinFor(v.id))).awaitingRekey).toBeFalsy();
+    }
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("idle");
   });
 });

@@ -22,14 +22,24 @@ export async function loadKeyring(account: SyncAccount, report: (r: KeyringSaveR
 
 /** Trust a user's changed keys, once the user compared the new safety code
  * with them: their pin is replaced, and so is the owner pin of `vaultId`
- * (an invite's vault) when it names other keys. Saved at once. */
+ * (an invite's vault) when it names this same user with another key. A
+ * vault pinned to someone else keeps its owner: a safety code checked with
+ * one person never hands another person's vault to them. Saved at once. */
 export async function pinConfirmedKeys(ring: Keyring, userId: string, keys: PublicKeys, vaultId?: string): Promise<void> {
   ring.replacePin(userId, { boxPublic: keys.boxPublic, signPublic: keys.signPublic }, "safety-code");
   const pin = vaultId === undefined ? undefined : ring.vaults.get(vaultId);
-  if (vaultId !== undefined && pin && (pin.ownerId !== userId || !equalBytes(pin.ownerSignPublic, keys.signPublic))) {
+  if (vaultId !== undefined && pin && pin.ownerId === userId && !equalBytes(pin.ownerSignPublic, keys.signPublic)) {
     ring.vaults.set(vaultId, { ownerId: userId, ownerSignPublic: keys.signPublic });
   }
   await ring.save();
+}
+
+/** The invite names another owner than the one this keyring pins for its
+ * vault: a handover, or a server pretending one. Never confirmed by a
+ * safety code. */
+export function namesOtherOwner(ring: Keyring | null, userId: string, vaultId?: string): boolean {
+  const pin = vaultId === undefined ? undefined : ring?.vaults.get(vaultId);
+  return !!pin && pin.ownerId !== userId;
 }
 
 /** What a key change is remembered by on this device: shown once each. */

@@ -143,6 +143,8 @@ export interface DeletedRow extends DeletedEntry {
 
 export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
 
+export const KEYS_UNSAVED = "Your new keys are in use, but this device could not store them. Try again, or log out and log in with your new password.";
+
 /** Plain-language messages for server error codes. */
 export function describeError(e: unknown): string {
   if (e instanceof SyncApiError) {
@@ -208,6 +210,11 @@ export class SyncController {
   /** Shared vaults whose owner has not accepted this account's new keys yet,
    * as the last key change found them. */
   keyChangePending = $state(0);
+  /** The keys were replaced, but storing them on this device failed:
+   * `saveNewKeys` tries again. Sync stays stopped meanwhile. */
+  keysUnsaved = $state(false);
+  /** Whether sync ran before the replacement whose save failed. */
+  private restartUnsaved = false;
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -233,7 +240,7 @@ export class SyncController {
   private alarmUnchecked: SyncEngine | null = null;
   /** Engines whose sign-out was checked against the saved account. */
   private signOutChecked = new WeakSet<SyncEngine>();
-  /** The check against the saved account running now, if any. */
+  /** The last check against the saved account: the next one waits for it. */
   private following: Promise<boolean> | null = null;
   /** The last save of the account to the keystore failed: the saved one is
    * older than this one and never adopted. */
@@ -487,7 +494,7 @@ export class SyncController {
     try {
       return await fn();
     } catch (e) {
-      if ((e instanceof ForeignKeysError || (e instanceof SyncApiError && e.status === 401)) && (await this.followSaved())) {
+      if ((e instanceof ForeignKeysError || (e instanceof SyncApiError && e.status === 401)) && (await this.followSaved(true))) {
         this.error = "This account changed in another window of this device. Try again.";
         return undefined;
       }
@@ -529,6 +536,7 @@ export class SyncController {
       this.accountState = "active";
       this.keyring = null;
       this.foreignKeys = null;
+      this.keysUnsaved = false;
       this.noteAccount();
       await this.persistAccount();
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
@@ -575,16 +583,20 @@ export class SyncController {
   }
 
   /** The account saved on this device, compared with the one in memory:
-   * "same" (or nothing to compare), "gone" (none saved for this account and
-   * server), or the saved one when another window of this device replaced
-   * the keys or logged in again. */
-  private async savedAccount(current: SyncAccount): Promise<"same" | "gone" | SyncAccount> {
+   * "same" (or nothing to compare), "gone", or the saved one when another
+   * window of this device replaced the keys or logged in again. "gone" when
+   * nothing is saved, or, only after a refusal of this account's keys or
+   * session (`auth`), when another account or server is saved: any other
+   * error leaves a window signed in to another account as it is. */
+  private async savedAccount(current: SyncAccount, auth: boolean): Promise<"same" | "gone" | SyncAccount> {
     const secrets = this.secrets;
     if (!secrets || this.saveFailed) return "same";
     const server = await SyncAccount.savedServer(secrets);
-    if (server !== current.api.baseUrl) return "gone";
+    if (server === null) return "gone";
+    if (server !== current.api.baseUrl) return auth ? "gone" : "same";
     const saved = await SyncAccount.restore(new SyncApi(server), secrets);
-    if (!saved || saved.userId !== current.userId) return "gone";
+    if (!saved) return "gone";
+    if (saved.userId !== current.userId) return auth ? "gone" : "same";
     const same =
       equalBytes(saved.keys.signPublic, current.keys.signPublic) &&
       equalBytes(saved.keys.boxPublic, current.keys.boxPublic) &&
@@ -597,18 +609,20 @@ export class SyncController {
    * out again. Follows the saved account: a newer one is adopted and sync
    * starts again quietly; with none saved, the folder asks to log in.
    * Returns whether it did either; false when the saved account is the one
-   * in memory. Concurrent calls share one check. */
-  private followSaved(): Promise<boolean> {
-    this.following ??= this.adoptSaved().finally(() => (this.following = null));
-    return this.following;
+   * in memory. `auth`: the server refused this account's keys or session
+   * (ForeignKeysError, 401). Checks run one after another. */
+  private followSaved(auth: boolean): Promise<boolean> {
+    const next = (this.following ?? Promise.resolve(false)).catch(() => false).then(() => this.adoptSaved(auth));
+    this.following = next;
+    return next;
   }
 
-  private async adoptSaved(): Promise<boolean> {
+  private async adoptSaved(auth: boolean): Promise<boolean> {
     const account = this.account;
     if (!account) return false;
     let saved: Awaited<ReturnType<SyncController["savedAccount"]>>;
     try {
-      saved = await this.savedAccount(account);
+      saved = await this.savedAccount(account, auth);
     } catch {
       return false;
     }
@@ -639,7 +653,7 @@ export class SyncController {
   /** An engine stopped with ForeignKeysError: the alarm shows only when the
    * saved account still holds the keys in memory. */
   private async foreignKeysFound(engine: SyncEngine, e: ForeignKeysError): Promise<void> {
-    if (await this.followSaved()) return;
+    if (await this.followSaved(true)) return;
     if (this.engine !== engine) return;
     this.alarmUnchecked = null;
     this.foreignKeys = e.message;
@@ -690,28 +704,59 @@ export class SyncController {
       if (next === current) throw new Error("The new password must differ from the current one.");
       const restart = this.engine !== null;
       await this.stopEngine();
-      let failure: { e: unknown } | null = null;
       try {
         const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account));
         this.recoveryWords = recoveryWords;
-        // Saved at once: the keys on this device must be the new ones.
-        await this.persistAccount();
         this.noteAccount();
-        await this.finish(account);
       } catch (e) {
-        failure = { e };
+        // Nothing changed: sync goes on with the keys it had.
+        await this.restartAfterKeys(account, restart).catch(() => {});
+        throw e;
       }
-      const c = this.connection;
-      if (restart && this.account === account && c && c.serverUrl === account.api.baseUrl) {
-        try {
-          await this.startEngine(c.vaultId);
-        } catch (e) {
-          // Reported unless something failed first.
-          failure ??= { e };
-        }
-      }
-      if (failure) throw failure.e;
+      // Saved at once: the keys on this device must be the new ones.
+      await this.storeNewKeys(account, restart);
     });
+  }
+
+  /** Store the replaced keys on this device, then move the vaults and start
+   * syncing again. A failed save stops there, with sync stopped, until
+   * `saveNewKeys` succeeds: a vault moved meanwhile would raise the alarm
+   * at the next start, with the old keys still stored. */
+  private async storeNewKeys(account: SyncAccount, restart: boolean): Promise<void> {
+    try {
+      await this.persistAccount();
+    } catch {
+      this.keysUnsaved = true;
+      this.restartUnsaved = restart;
+      throw new Error(KEYS_UNSAVED);
+    }
+    this.keysUnsaved = false;
+    let failure: { e: unknown } | null = null;
+    try {
+      await this.finish(account);
+    } catch (e) {
+      failure = { e };
+    }
+    try {
+      await this.restartAfterKeys(account, restart);
+    } catch (e) {
+      // Reported unless something failed first.
+      failure ??= { e };
+    }
+    if (failure) throw failure.e;
+  }
+
+  private async restartAfterKeys(account: SyncAccount, restart: boolean): Promise<void> {
+    const c = this.connection;
+    if (restart && !this.engine && this.account === account && c && c.serverUrl === account.api.baseUrl) await this.startEngine(c.vaultId);
+  }
+
+  /** Try again to store keys whose save failed after `lostDevice`, then
+   * finish as it would have. */
+  async saveNewKeys(): Promise<void> {
+    const account = this.account;
+    if (!account || !this.keysUnsaved) return;
+    await this.run(() => this.storeNewKeys(account, this.restartUnsaved));
   }
 
   /** Move every vault this account is in to its current keys again: after
@@ -747,6 +792,7 @@ export class SyncController {
       this.keyring = null;
       this.recoveryWords = null;
       this.foreignKeys = null;
+      this.keysUnsaved = false;
       this.noteAccount();
     });
   }
@@ -876,7 +922,7 @@ export class SyncController {
         this.accountState = "signed-out";
         if (!this.signOutChecked.has(engine)) {
           this.signOutChecked.add(engine);
-          void this.followSaved();
+          void this.followSaved(true);
         }
       }
       this.activity = [...engine.activity];
@@ -904,7 +950,7 @@ export class SyncController {
           if (e instanceof ForeignKeysError) {
             this.alarmUnchecked = engine;
             void this.foreignKeysFound(engine, e);
-          } else void this.followSaved();
+          } else void this.followSaved(false);
         }
         refresh();
       }),

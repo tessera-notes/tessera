@@ -136,17 +136,25 @@ describe("SyncController key notices", () => {
     expect(again.sync.keyNotices).toHaveLength(0);
     expect(again.notices.filter((t) => t.includes("changed keys"))).toHaveLength(0);
   });
+
+  test("lostDevice refuses a new password equal to the current one", async () => {
+    const { sync } = signedIn();
+    await sync.lostDevice("same password long", "same password long");
+    expect(sync.error).toBe("The new password must differ from the current one.");
+    expect(sync.account!.replaceKeys).not.toHaveBeenCalled();
+    expect(sync.recoveryWords).toBeNull();
+  });
 });
 
 describe("SyncController and the account saved on this device", () => {
   const ALARM = new ForeignKeysError().message;
 
   /** What a window saves: an account with fresh (random) keys. */
-  const saved = (token: string) =>
+  const saved = (token: string, userId = "me") =>
     JSON.stringify({
       serverUrl: connection.serverUrl,
       token,
-      userId: "me",
+      userId,
       deviceId: "d1",
       email: "me@example.com",
       keys: { boxPublic: b64u(randomBytes(32)), boxPrivate: b64u(randomBytes(32)), signPublic: b64u(randomBytes(32)), signPrivate: b64u(randomBytes(64)) },
@@ -214,5 +222,27 @@ describe("SyncController and the account saved on this device", () => {
     expect(sync.account).toBe(before);
     expect(sync.status.errors).toEqual([{ path: "", message: ALARM }]);
     expect(engines().at(-1)).toBe(engine);
+  });
+
+  test("another account saved by another window: a plain error keeps this window, a refusal asks to log in", async () => {
+    idb.loadConnection.mockResolvedValue(connection);
+    tools.loadKeyring.mockRejectedValue(new Error("offline"));
+    const store = new Map([[ACCOUNT_SECRET, saved("t1")]]);
+    const { sync } = await window(store);
+    const before = sync.account!;
+    const engine = engines().at(-1)!;
+    // Another window logged in to another account.
+    store.set(ACCOUNT_SECRET, saved("t2", "someone-else"));
+
+    engine.emit("error", new Error("Decryption failed"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sync.account).toBe(before);
+    expect(engines().at(-1)).toBe(engine);
+
+    // The server refuses this account's keys: no session of it is saved.
+    foreignKeys(engine);
+    await vi.waitFor(() => expect(sync.account).toBeNull());
+    expect(sync.uiState).toBe("log-in");
+    expect(sync.foreignKeys).toBeNull();
   });
 });

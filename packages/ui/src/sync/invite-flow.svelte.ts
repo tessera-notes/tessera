@@ -27,7 +27,10 @@ import {
 import type { TesseraApp } from "../app.svelte";
 import type { Platform } from "../platform";
 import { loadConnection } from "./idb-sync-state";
-import { loadKeyring, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
+import { loadKeyring, namesOtherOwner, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
+
+export const OTHER_OWNER =
+  "This invite says the vault now belongs to someone else. Ask the person you know as its owner whether they handed it over, and for a new invite from them.";
 import { describeError } from "./sync-controller.svelte";
 
 export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "share-files" | "error";
@@ -118,8 +121,9 @@ export class InviteFlow {
   private fail(e: unknown) {
     // Kept for changed owner keys only, to read the invite again once the
     // user confirms them; dropped on close like any other.
-    if (e instanceof KeyChangedError && e.keys) this.changed = { userId: e.userId, keys: e.keys, ...(e.vaultId && { vaultId: e.vaultId }) };
-    else this.link = null;
+    if (e instanceof KeyChangedError && e.keys && !namesOtherOwner(this.keyring, e.userId, e.vaultId)) {
+      this.changed = { userId: e.userId, keys: e.keys, ...(e.vaultId && { vaultId: e.vaultId }) };
+    } else this.link = null;
     this.error = this.explain(e);
     this.step = "error";
     this.busy = false;
@@ -127,6 +131,7 @@ export class InviteFlow {
 
   private explain(e: unknown): string {
     if (e instanceof InviteError) return e.message;
+    if (e instanceof KeyChangedError && namesOtherOwner(this.keyring, e.userId, e.vaultId)) return OTHER_OWNER;
     if (e instanceof KeyChangedError) {
       const pinned = this.keyring?.pins.get(e.userId);
       const now = e.keys ? safetyCode(e.keys.boxPublic, e.keys.signPublic) : this.vault?.ownerCode;

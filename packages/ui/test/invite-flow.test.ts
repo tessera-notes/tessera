@@ -11,7 +11,7 @@ import { MemoryAdapter } from "@tessera-notes/core";
 import { KeyChangedError, safetyCode } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
 import type { Platform } from "../src/platform";
-import { InviteFlow } from "../src/sync/invite-flow.svelte";
+import { InviteFlow, OTHER_OWNER } from "../src/sync/invite-flow.svelte";
 
 const SERVER = "http://127.0.0.1:8484";
 const LINK = `tessera://invite?server=${encodeURIComponent(SERVER)}&id=${"i".repeat(22)}#${"s".repeat(43)}`;
@@ -130,5 +130,25 @@ describe("InviteFlow", () => {
     expect(f.step).toBe("confirm");
     expect(f.changed).toBeNull();
     expect(f.error).toBeNull();
+  });
+
+  test("an invite naming another owner than the vault's pin offers no confirmation", async () => {
+    const old = new Uint8Array(32).fill(7);
+    const ring = {
+      pins: new Map(),
+      vaults: new Map([["v1", { ownerId: "the-owner-i-know", ownerSignPublic: old }]]),
+      replacePin: vi.fn(),
+      save: vi.fn(),
+    };
+    tools.loadKeyring.mockResolvedValue(ring);
+    sync.previewInvite.mockRejectedValueOnce(new KeyChangedError("o", { boxPublic: KEY, signPublic: KEY }, "v1"));
+    const f = flow();
+    await f.start(LINK);
+    expect(f.step).toBe("error");
+    expect(f.error).toBe(OTHER_OWNER);
+    expect(f.changed).toBeNull();
+    await f.confirmChangedKeys();
+    expect(ring.replacePin).not.toHaveBeenCalled();
+    expect(ring.vaults.get("v1")).toEqual({ ownerId: "the-owner-i-know", ownerSignPublic: old });
   });
 });

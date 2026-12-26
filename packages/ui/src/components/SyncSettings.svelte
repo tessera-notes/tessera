@@ -2,7 +2,7 @@
   import type { DeviceInfo } from "@tessera-notes/sync";
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
-  import type { RemoteVault } from "../sync/sync-controller.svelte";
+  import { KEYS_UNSAVED, type RemoteVault } from "../sync/sync-controller.svelte";
   import LostDeviceModal from "./LostDeviceModal.svelte";
   import SyncChoices from "./SyncChoices.svelte";
   import SyncMembers from "./SyncMembers.svelte";
@@ -77,7 +77,10 @@
     Notes are encrypted on this device before they leave it. The server cannot read your notes, file names or folder names.
   </p>
 
-  {#if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+  {#if sync.keysUnsaved}
+    <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}
+      <button disabled={sync.busy} onclick={() => void sync.saveNewKeys()}>Try again</button></div>
+  {:else if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
 
   <form class="setting-item sync-join" onsubmit={join}>
     <div class="setting-item-info"><div class="setting-item-name">Join a shared vault</div>

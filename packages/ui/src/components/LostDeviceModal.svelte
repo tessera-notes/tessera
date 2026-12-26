@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { DeviceInfo } from "@tessera-notes/sync";
   import type { TesseraApp } from "../app.svelte";
+  import { KEYS_UNSAVED } from "../sync/sync-controller.svelte";
 
   let { app, device, onclose }: { app: TesseraApp; device: DeviceInfo; onclose: () => void } = $props();
   const sync = $derived(app.sync);
@@ -38,13 +39,16 @@
   <div class="modal lost-device" role="dialog" aria-modal="true" aria-labelledby="lost-device-title">
     <div class="modal-title" id="lost-device-title">I lost "{device.name}"</div>
     <div class="modal-content">
-      {#if tried && sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+      {#if sync.keysUnsaved}
+        <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}
+          <button disabled={sync.busy} onclick={() => void sync.saveNewKeys()}>{sync.busy ? "Working..." : "Try again"}</button></div>
+      {:else if tried && sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
       {#if words}
         <p>Your keys and password were replaced, and your other devices were signed out.</p>
         {#if sync.keyChangePending > 0}
           <p class="sync-note">Shared vaults waiting for their owner to accept your new keys: {sync.keyChangePending}. You can read them meanwhile; your changes in them sync once accepted.</p>
         {/if}
-        {#if sync.error}
+        {#if sync.error && !sync.keysUnsaved}
           <p class="sync-note">Some vaults were not moved to your new keys yet. They move on your devices' next syncs, or now:</p>
           <button disabled={sync.busy} onclick={() => void sync.finishKeys()}>{sync.busy ? "Working..." : "Try again"}</button>
         {/if}
