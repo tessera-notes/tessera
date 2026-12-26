@@ -39,7 +39,7 @@ import { requestKeyChange, selfRekey } from "./keychange";
 import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
-export { ChainRollbackError, RemovedError } from "./engine-sharing";
+export { ChainForkError, ChainRollbackError, RemovedError } from "./engine-sharing";
 
 export interface SyncStatus {
   /** `removed`: the server no longer has this account in the vault; the

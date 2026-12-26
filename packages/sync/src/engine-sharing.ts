@@ -30,11 +30,24 @@ export class ChainRollbackError extends TrustError {
   }
 }
 
-/** The highest chain version and epoch verified for a vault, kept in its
- * sync state. */
+/** The server sent a chain whose record at a version this device verified
+ * before differs from the one verified then: another branch of the chain,
+ * which only a holder of an owner key can sign (a lost device's, say). */
+export class ChainForkError extends ChainRollbackError {
+  constructor() {
+    super();
+    this.message = "The server sent another version of this vault's members than the one seen before";
+    this.name = "ChainForkError";
+  }
+}
+
+/** The highest chain version and epoch verified for a vault, and the hash
+ * of the chain record at that version, kept in its sync state. */
 export interface ChainHead {
   membershipVersion: number;
   epoch: number;
+  /** Absent in heads saved before it was kept: those check versions only. */
+  headHash?: string;
 }
 
 export const newestEpoch = (k: VaultKeys): number => Math.max(0, ...k.epochSigners.keys());
@@ -57,11 +70,14 @@ function keysAsMember(api: SyncApi): SyncApi {
   return scoped;
 }
 
-/** Refuse keys behind `seen`; returns the new highest head. */
+/** Refuse keys behind `seen` (`ChainRollbackError`), or whose record at
+ * the version of `seen` is not the one seen then (`ChainForkError`);
+ * returns the new highest head. */
 export function checkHead(keys: VaultKeys, seen: ChainHead | undefined): ChainHead {
-  const head = { membershipVersion: keys.membershipVersion, epoch: newestEpoch(keys) };
+  const head = { membershipVersion: keys.membershipVersion, epoch: newestEpoch(keys), headHash: keys.headHash };
   if (!seen) return head;
   if (head.membershipVersion < seen.membershipVersion || head.epoch < seen.epoch) throw new ChainRollbackError();
+  if (seen.headHash !== undefined && keys.hashAt.get(seen.membershipVersion) !== seen.headHash) throw new ChainForkError();
   return head;
 }
 

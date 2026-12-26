@@ -17,7 +17,7 @@ import {
   sodiumReady,
 } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
-import { loadEngineKeys, ownerDuties } from "../src/engine-sharing";
+import { ChainForkError, loadEngineKeys, ownerDuties } from "../src/engine-sharing";
 import { KeyChangedError, Keyring, type KeyNotice } from "../src/keyring";
 import type { InviteSummary, VaultSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
@@ -40,7 +40,15 @@ import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys 
 import { MemorySecretStore } from "./helpers/memory-secrets";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
 import { MemorySyncState } from "../src/state";
-import { addMember, headRecord, memberOf, rekeyRecord } from "./helpers/sharing";
+import {
+  addMember,
+  headRecord,
+  memberOf,
+  newUser as sharingUser,
+  nextRecord,
+  rekeyRecord,
+  tamperedApi,
+} from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -1362,6 +1370,33 @@ describe("roles, removal and transfer", () => {
     expect(notGets(log3)).toEqual([]);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
     expect(await t.ownerKeys()).toMatchObject({ needsRotation: true });
+  });
+
+  it("a server that forks the chain at a version seen before is refused", async () => {
+    const { owner, vaultId, keyring } = await ownerVault();
+    const account = owner.account;
+    const first = await loadEngineKeys(account.api, account, vaultId, keyring, undefined, []);
+    const alice = await sharingUser(server, "alice");
+    await addMember(account, vaultId, first.keys.epochs, alice, "editor");
+    const seen = await loadEngineKeys(account.api, account, vaultId, keyring, first.head, []);
+    expect(seen.head).toMatchObject({ membershipVersion: 2, headHash: seen.keys.headHash });
+
+    // Another record at version 2, signed with the owner's key (a server
+    // with a lost device's keys could), alone or with more after it.
+    const bob = await sharingUser(server, "bob");
+    const genesis = (await account.api.keys(vaultId)).membership.find((m) => m.version === 1)!;
+    const other = nextRecord(genesis.record, "add", memberOf(bob), "reader", account.keys);
+    const longer = nextRecord(other.record, "role", memberOf(bob), "editor", account.keys);
+    const forked = (extra: typeof other[]) =>
+      tamperedApi(account, { keys: (k) => void (k.membership = [genesis, ...extra]) });
+    for (const chain of [[other], [other, longer]]) {
+      await expect(loadEngineKeys(forked(chain), account, vaultId, keyring, seen.head, [])).rejects.toBeInstanceOf(ChainForkError);
+    }
+    // A head saved before hashes were kept takes the fork's version 2 as new.
+    const { membershipVersion, epoch } = seen.head;
+    await expect(loadEngineKeys(forked([other]), account, vaultId, keyring, { membershipVersion, epoch }, [])).resolves.toBeTruthy();
+    // The real chain still loads.
+    await expect(loadEngineKeys(account.api, account, vaultId, keyring, seen.head, [])).resolves.toBeTruthy();
   });
 
   it("revoking an invite always rotates the key", async () => {

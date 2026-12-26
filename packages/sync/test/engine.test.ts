@@ -1166,7 +1166,7 @@ describe("SyncEngine with roles", () => {
     // An epoch held back is refused the same way.
     await rotate(owner.account, vaultId, 2, 2, [memberOf(owner.account), memberOf(reader)]);
     await restarted.syncNow();
-    expect((await owner.state.load(vaultId))!.chainHead).toEqual({ membershipVersion: 2, epoch: 2 });
+    expect((await owner.state.load(vaultId))!.chainHead).toEqual({ membershipVersion: 2, epoch: 2, headHash: restarted.keys!.headHash });
     const full = await owner.account.api.keys(vaultId);
     replay = { ...full, epochs: full.epochs.filter((e) => e.epoch === 1), envelopes: full.envelopes.filter((e) => e.epoch === 1) };
     await owner.vault.create("held too.md", "not with an old epoch\n");
@@ -1971,12 +1971,17 @@ describe("SyncEngine after a key replacement", () => {
     const other = await newAccountUser(server);
     const forged = { ...memberOf(other), userId: b.account.userId };
     let forge = false;
+    // Made once: the same forged records on every load.
+    let extra: KeysResponse["membership"] | null = null;
     const api = tamperedApi(a.account, {
       keys: (k) => {
         if (!forge) return;
-        const head = [...k.membership].sort((x, y) => y.version - x.version)[0]!.record;
-        const removed = nextRecord(head, "remove", memberOf(b.account), "editor", owner.account.keys);
-        k.membership.push(removed, nextRecord(removed.record, "add", forged, "editor", owner.account.keys));
+        if (!extra) {
+          const head = [...k.membership].sort((x, y) => y.version - x.version)[0]!.record;
+          const removed = nextRecord(head, "remove", memberOf(b.account), "editor", owner.account.keys);
+          extra = [removed, nextRecord(removed.record, "add", forged, "editor", owner.account.keys)];
+        }
+        k.membership.push(...extra);
       },
     });
     await a.state.save({ vaultId, serverUrl: api.baseUrl, cursor: 0, files: {}, pending: [] });
@@ -2045,13 +2050,18 @@ describe("SyncEngine after a key replacement", () => {
     const thief = (await newAccount("thief")).keys;
     const x = { userId: b.account.userId, boxPublic: thief.boxPublic, signPublic: thief.signPublic, nextSignHash: hashNextKey(thief.signPublic) };
     let forge = false;
+    // Made once: the same forged records on every load.
+    let extra: KeysResponse["membership"] | null = null;
     const api = tamperedApi(phone.account, {
       keys: (k) => {
         if (!forge) return;
-        const head = [...k.membership].sort((p, q) => q.version - p.version)[0]!.record;
-        const removed = nextRecord(head, "remove", memberOf(b.account), "editor", m.account.keys);
-        const added = nextRecord(removed.record, "add", forgedB, "editor", m.account.keys, signedAcceptance(theirs, forgedB));
-        k.membership.push(removed, added, rekeyRecord(added.record, forgedB, x, "editor", planted, m.account.keys));
+        if (!extra) {
+          const head = [...k.membership].sort((p, q) => q.version - p.version)[0]!.record;
+          const removed = nextRecord(head, "remove", memberOf(b.account), "editor", m.account.keys);
+          const added = nextRecord(removed.record, "add", forgedB, "editor", m.account.keys, signedAcceptance(theirs, forgedB));
+          extra = [removed, added, rekeyRecord(added.record, forgedB, x, "editor", planted, m.account.keys)];
+        }
+        k.membership.push(...extra);
       },
     });
     await phone.state.save({ vaultId: theirs, serverUrl: api.baseUrl, cursor: 0, files: {}, pending: [] });
