@@ -7,11 +7,16 @@ import {
   fromB64u,
   hashNextKey,
   newAccount,
+  newNextKey,
   openSealed,
   randomBytes,
   seal,
+  unlockPrivateKeys,
   wrapPreviousKeys,
 } from "../src/crypto";
+import { Keyring } from "../src/keyring";
+import { acceptInvite, createInvite } from "../src/sharing";
+import { createRemoteVault, TrustError } from "../src/vault-keys";
 import { MemorySecretStore } from "./helpers/memory-secrets";
 import { startServer, type TestServer } from "./helpers/server";
 
@@ -410,23 +415,98 @@ describe("SyncAccount", () => {
     expect(account.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 
-  it("refreshNextKey adopts a commitment registered after the session was saved", async () => {
-    const e = email();
-    await signUpWithoutNextKey(e, "pw refresh");
-    const secrets = new MemorySecretStore();
-    const refusing: typeof fetch = async (input, init) =>
-      String(input).endsWith("/auth/next-key")
-        ? new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } })
-        : fetch(input, init);
-    const stale = await SyncAccount.logIn(new SyncApi(server.url, refusing), e, "pw refresh", laptop);
-    await stale.save(secrets);
-    const other = await SyncAccount.logIn(new SyncApi(server.url), e, "pw refresh", phone);
-    const restored = (await SyncAccount.restore(new SyncApi(server.url), secrets))!;
+  it("logIn and commitNextKey refuse a next-key hash the server reports but does not store", async () => {
+    // A hostile server answers /me with the hash of a key it holds.
+    const held = await newNextKey();
+    const forged = hashNextKey(held.signPublic);
+    const lyingMe: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (!String(input).endsWith("/me") || !res.ok) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      body.nextSignHash = forged;
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    // With a next key stored, and without one (which logIn then registers).
+    const committed = email();
+    await SyncAccount.signUp(new SyncApi(server.url), committed, "pw lying", undefined, laptop);
+    await expect(SyncAccount.logIn(new SyncApi(server.url, lyingMe), committed, "pw lying", phone)).rejects.toThrow(TrustError);
+    const bare = email();
+    await signUpWithoutNextKey(bare, "pw lying bare");
+    await expect(SyncAccount.logIn(new SyncApi(server.url, lyingMe), bare, "pw lying bare", phone)).rejects.toThrow(TrustError);
+
+    // A restored session from before next keys refuses it too.
+    const other = email();
+    await signUpWithoutNextKey(other, "pw lying commit");
+    const restored = await restoredWithoutNextKey(other, "pw lying commit", lyingMe);
+    await expect(restored.commitNextKey("pw lying commit")).rejects.toThrow(TrustError);
     expect(restored.nextSignHash).toBeNull();
-    await restored.refreshNextKey();
-    expect(restored.nextSignHash).toBe(other.nextSignHash);
+
+    // The honest answers agree with the stored key.
+    const honest = await SyncAccount.logIn(new SyncApi(server.url), committed, "pw lying", phone);
+    expect(honest.nextSignHash).not.toBe(forged);
+    expect(honest.nextSignHash).toBe((await honest.api.me()).nextSignHash);
+  });
+
+  it("a restored session never adopts the server's next-key hash before create or accept", async () => {
+    const held = await newNextKey();
+    const forged = hashNextKey(held.signPublic);
+    const lyingMe: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (!String(input).endsWith("/me") || !res.ok) return res;
+      const body = (await res.json()) as Record<string, unknown>;
+      body.nextSignHash = forged;
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const e = email();
+    await signUpWithoutNextKey(e, "pw restored");
+    const restored = await restoredWithoutNextKey(e, "pw restored", lyingMe);
+    const sent: string[] = [];
+    const watching = new SyncApi(server.url, async (input, init) => {
+      if (init?.body) sent.push(String(init.body));
+      return lyingMe(input, init);
+    });
+    watching.token = restored.api.token;
+    const { vaultId } = await createRemoteVault(watching, restored, "Mine");
+    expect(restored.nextSignHash).toBeNull();
+    const [create] = (await restored.api.keys(vaultId)).membership;
+    expect(create!.record).not.toHaveProperty("nextSignHash");
+
+    // Accepting an invite carries no commitment either.
+    const { account: owner } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw inviter", undefined, laptop);
+    const made = await createRemoteVault(owner.api, owner, "Shared");
+    const ownerRing = await Keyring.load(owner.api, owner);
+    ownerRing.pinOwnVault(made.vaultId, owner);
+    await ownerRing.save();
+    const link = await createInvite(owner.api, owner, ownerRing, made.keys, "Shared", "editor");
+    await acceptInvite(watching, restored, await Keyring.load(watching, restored), link);
+    expect(restored.nextSignHash).toBeNull();
+    const [invite] = await owner.api.listInvites(made.vaultId);
+    expect(invite!.accepted?.nextSignHash ?? "").toBe("");
+    expect(sent.join("\n")).not.toContain(forged);
   });
 });
+
+/** A session saved before next keys for an account signed up without one,
+ * restored with `f`. */
+async function restoredWithoutNextKey(e: string, password: string, f: typeof fetch): Promise<SyncAccount> {
+  const res = await new SyncApi(server.url).login(e, await authKeyFor(e, password), laptop);
+  const secrets = new MemorySecretStore();
+  const { account } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw placeholder", undefined, laptop);
+  await account.save(secrets);
+  const saved = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+  delete saved.nextSignHash;
+  delete saved.previousKeys;
+  Object.assign(saved, { token: res.token, userId: res.userId, deviceId: res.deviceId, email: e });
+  // The keys of the account itself, from its password.
+  const pre = await new SyncApi(server.url).prelogin(e);
+  const { masterKey } = await deriveAccountKeys(password, fromB64u(pre.kdfSalt), pre.kdf);
+  const keys = unlockPrivateKeys(fromB64u(res.encPrivateMaster), masterKey);
+  saved.keys = { boxPublic: b64u(keys.boxPublic), boxPrivate: b64u(keys.boxPrivate), signPublic: b64u(keys.signPublic), signPrivate: b64u(keys.signPrivate) };
+  secrets.values.set("tessera-sync-account", JSON.stringify(saved));
+  const restored = (await SyncAccount.restore(new SyncApi(server.url, f), secrets))!;
+  expect(restored.nextSignHash).toBeNull();
+  return restored;
+}
 
 /** Sign up the way clients before next keys did. */
 async function signUpWithoutNextKey(e: string, password: string): Promise<void> {

@@ -903,7 +903,7 @@ describe("own vaults and interrupted activations", () => {
     expect((await memberKeys(member, await Keyring.load(member.account.api, member.account), vaultId)).role).toBe("editor");
   });
 
-  it("a session saved before next keys still sends the account's commitment", async () => {
+  it("a session saved before next keys sends the account's commitment only once it verified it", async () => {
     /** The same session, as a client from before next keys saved it. */
     const oldSession = async (d: Device) => {
       const secrets = new MemorySecretStore();
@@ -918,6 +918,12 @@ describe("own vaults and interrupted activations", () => {
     };
     const owner = await memberDevice("Owner laptop");
     const old = await oldSession(owner);
+    // The commitment the server reports is never taken without the
+    // password, and the server wants the registered one: refused.
+    await expect(createRemoteVault(old.api, old, "Old session")).rejects.toMatchObject({ status: 400 });
+    expect(old.nextSignHash).toBeNull();
+    await old.commitNextKey("engine test password");
+    expect(old.nextSignHash).toBe(owner.account.nextSignHash);
     const { vaultId, keys } = await createRemoteVault(old.api, old, "Old session");
     const genesis = (await old.api.keys(vaultId)).membership.find((m) => m.version === 1)!.record;
     expect(genesis.nextSignHash).toBe(owner.account.nextSignHash);
@@ -926,6 +932,7 @@ describe("own vaults and interrupted activations", () => {
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Old session", "editor");
     const member = await memberDevice();
     const oldMember = await oldSession(member);
+    await oldMember.commitNextKey("engine test password");
     await acceptInvite(oldMember.api, oldMember, await Keyring.load(oldMember.api, oldMember), link);
     const [listed] = await owner.account.api.listInvites(vaultId);
     expect(listed!.accepted!.nextSignHash).toBe(member.account.nextSignHash);

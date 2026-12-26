@@ -19,6 +19,7 @@ import {
 } from "./crypto";
 import { reencryptKeyring, type KeyringVersionStore } from "./keyring";
 import type { DeviceInput } from "./protocol";
+import { TrustError } from "./vault-keys";
 
 /** Device-local secret storage (system keystore on each platform). */
 export interface SecretStore {
@@ -74,25 +75,39 @@ const loadKeys = (k: SavedKeys): UserKeys => ({
   signPrivate: fromB64u(k.signPrivate),
 });
 
-/** The account's registered next-key hash; when it has none, register a
- * new next key first. Another device registering one meanwhile (409) is
- * fine: its hash is read back. The next key is never kept. */
+/** The hash of the next key the server stores for the account, wrapped
+ * under `masterKey` (so only the password could have made it), or null when
+ * it stores none. A wrapped key that does not open throws. */
+async function storedNextKey(api: SyncApi, masterKey: Uint8Array, authKey: Uint8Array): Promise<string | null> {
+  const { encNextKey } = await api.secrets(authKey);
+  return encNextKey ? hashNextKey(unwrapNextKey(fromB64u(encNextKey), masterKey).signPublic) : null;
+}
+
+/** The account's next-key hash, from the next key the server stores, which
+ * this password unwraps: never the hash `GET /me` reports, which is
+ * refused (`TrustError`) when it differs. When the server stores none,
+ * register a new next key first; another device registering one meanwhile
+ * (409) is fine, its key is read back. The next key is never kept. */
 async function ensureNextKey(api: SyncApi, masterKey: Uint8Array, authKey: Uint8Array): Promise<string> {
-  const me = await api.me();
-  if (me.nextSignHash) return me.nextSignHash;
-  const next = await newNextKey();
-  try {
-    await api.setNextKey({
-      authKey: b64u(authKey),
-      nextSignHash: hashNextKey(next.signPublic),
-      encNextKey: b64u(wrapNextKey(next.signPrivate, masterKey)),
-    });
-  } catch (e) {
-    if (!(e instanceof SyncApiError && e.status === 409)) throw e;
+  let hash = await storedNextKey(api, masterKey, authKey);
+  if (!hash) {
+    const next = await newNextKey();
+    try {
+      await api.setNextKey({
+        authKey: b64u(authKey),
+        nextSignHash: hashNextKey(next.signPublic),
+        encNextKey: b64u(wrapNextKey(next.signPrivate, masterKey)),
+      });
+    } catch (e) {
+      if (!(e instanceof SyncApiError && e.status === 409)) throw e;
+    }
+    hash = await storedNextKey(api, masterKey, authKey);
+    if (!hash) throw new Error("The server did not keep the next key");
   }
-  const after = (await api.me()).nextSignHash;
-  if (!after) throw new Error("The server did not keep the next key");
-  return after;
+  if ((await api.me()).nextSignHash !== hash) {
+    throw new TrustError("The server reports another next key for your account than the one it stores");
+  }
+  return hash;
 }
 
 export class SyncAccount {
@@ -145,14 +160,16 @@ export class SyncAccount {
     // copies in the response are never trusted.
     const keys = unlockPrivateKeys(fromB64u(res.encPrivateMaster), masterKey);
     const previous = res.encPreviousKeys ? unwrapPreviousKeys(fromB64u(res.encPreviousKeys), masterKey) : [];
-    // An account from before next keys gets one now, with the password. The
-    // session exists already, so only a broken session (401) fails the
-    // login; otherwise the next password login or `commitNextKey` retries.
+    // The commitment comes from the stored next key (an account from before
+    // next keys gets one now). The session exists already, so only a broken
+    // session (401) or a server reporting another commitment than the one
+    // it stores fails the login; otherwise the next password login or
+    // `commitNextKey` retries.
     let nextSignHash: string | null = null;
     try {
       nextSignHash = await ensureNextKey(api, masterKey, authKey);
     } catch (e) {
-      if (e instanceof SyncApiError && e.status === 401) throw e;
+      if ((e instanceof SyncApiError && e.status === 401) || e instanceof TrustError) throw e;
     }
     return new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, nextSignHash, previous);
   }
@@ -233,18 +250,12 @@ export class SyncAccount {
   }
 
   /** Register a next key for an account that has none yet (a session from
-   * before next keys); with one, only read its hash. */
+   * before next keys); with one, only read its hash from the stored key.
+   * Without the password a session never takes the hash the server
+   * reports: its own stays null until this or a password login. */
   async commitNextKey(password: string): Promise<void> {
     const { masterKey, authKey } = await this.derive(password);
     this.nextSignHash = await ensureNextKey(this.api, masterKey, authKey);
-  }
-
-  /** Adopt the account's registered next-key hash when this session has
-   * none (saved before next keys, while another device registered one).
-   * A known hash is kept: it only changes through this session. */
-  async refreshNextKey(): Promise<void> {
-    if (this.nextSignHash) return;
-    this.nextSignHash = (await this.api.me()).nextSignHash || null;
   }
 
   /** Rewraps the private keys, the next key and the previous keys under the

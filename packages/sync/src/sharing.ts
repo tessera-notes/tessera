@@ -392,8 +392,8 @@ export async function acceptInvite(
   keyring: Keyring,
   link: string,
 ): Promise<{ vaultId: string; vaultName: string; role: InviteRole }> {
-  // The server requires the account's commitment with the acceptance.
-  await account.refreshNextKey();
+  // The server requires the account's commitment with the acceptance: none
+  // while this session has not verified one (see `commitNextKey`).
   const { inviteId, secret, payload } = await openInvite(api, account, link);
   const vaultId = payload.vaultId;
 

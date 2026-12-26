@@ -96,7 +96,6 @@ export async function requestKeyChange(api: SyncApi, account: SyncAccount, keys:
   if (keys.awaitingRekey) {
     kind = "rekey";
   } else if (me.nextSignHash === undefined) {
-    await account.refreshNextKey();
     if (!account.nextSignHash) return "none";
     kind = "commit-next";
   } else {
@@ -265,9 +264,8 @@ export async function selfRekey(
   if (!current.awaitingRekey && ownRekeyUnrotated(account, current)) {
     current = await finishOwnRekey(api, account, keyring, current, notices);
   }
-  if (!current.awaitingRekey && current.members.get(account.userId)!.nextSignHash === undefined) {
-    await account.refreshNextKey();
-    if (account.nextSignHash) current = await appendOwnCommit(api, account, keyring, current);
+  if (!current.awaitingRekey && current.members.get(account.userId)!.nextSignHash === undefined && account.nextSignHash) {
+    current = await appendOwnCommit(api, account, keyring, current);
   }
   return current;
 }

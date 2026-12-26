@@ -313,7 +313,6 @@ export class SyncController {
       if (saved && this.secrets) {
         this.account = await SyncAccount.restore(new SyncApi(saved), this.secrets);
         this.noteAccount();
-        this.adoptNextKey();
       }
       if (this.account && this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
@@ -666,21 +665,6 @@ export class SyncController {
 
   private noteAccount() {
     this.nextKeyMissing = !!this.account && !this.account.nextSignHash;
-  }
-
-  /** In the background: a session saved without a next key takes the one
-   * another device registered meanwhile. */
-  private adoptNextKey(): void {
-    const account = this.account;
-    if (!account || account.nextSignHash) return;
-    void account
-      .refreshNextKey()
-      .then(async () => {
-        if (this.account !== account || !account.nextSignHash) return;
-        this.noteAccount();
-        await this.persistAccount();
-      })
-      .catch(() => {});
   }
 
   /** Register a next key for an account that has none, so that a lost
