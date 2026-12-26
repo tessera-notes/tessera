@@ -65,8 +65,18 @@ describe("next and previous keys", () => {
     expect(hex(got.signPrivate)).toBe(hex(next.signPrivate));
     expect(hex(got.signPublic)).toBe(hex(next.signPublic));
     expect(() => unwrapNextKey(data, new Uint8Array(32))).toThrow(DecryptError);
-    // The AD keeps it apart from the other wrapped blobs.
+    // The AD keeps it apart from the other wrapped blobs: decryption itself
+    // fails under any other AD (not just the size check after it), and a
+    // previous-keys blob does not open as a next key.
+    expect(hex(decrypt(masterKey, data, "tessera-next-key-v1"))).toBe(hex(next.signPrivate));
+    for (const ad of ["tessera-previous-keys-v1", "tessera-next-key-v2", ""]) {
+      expect(() => decrypt(masterKey, data, ad)).toThrow(DecryptError);
+    }
     expect(() => unwrapPreviousKeys(data, masterKey)).toThrow(DecryptError);
+    const { keys } = await newAccount("other keys");
+    const previous = wrapPreviousKeys([keys], masterKey);
+    expect(() => decrypt(masterKey, previous, "tessera-next-key-v1")).toThrow(DecryptError);
+    expect(() => unwrapNextKey(previous, masterKey)).toThrow(DecryptError);
   });
 
   it("previous keys round-trip in order", async () => {
