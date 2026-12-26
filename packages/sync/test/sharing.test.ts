@@ -17,7 +17,8 @@ import {
   sodiumReady,
 } from "../src/crypto";
 import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
-import { KeyChangedError, Keyring } from "../src/keyring";
+import { ChainForkError, loadEngineKeys, ownerDuties } from "../src/engine-sharing";
+import { KeyChangedError, Keyring, type KeyNotice } from "../src/keyring";
 import type { InviteSummary, VaultSummary } from "../src/protocol";
 import { normalizeServerUrl } from "../src/server-url";
 import {
@@ -35,9 +36,19 @@ import {
   transferOwnership,
   verifyListedVaults,
 } from "../src/sharing";
-import { canWrite, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
+import { canWrite, createRemoteVault, loadVaultKeys, TrustError, type VaultKeys } from "../src/vault-keys";
+import { MemorySecretStore } from "./helpers/memory-secrets";
 import { ALL_ON, createRemote, device, fast, joinRemote, newUser, type Device } from "./helpers/devices";
 import { MemorySyncState } from "../src/state";
+import {
+  addMember,
+  headRecord,
+  memberOf,
+  newUser as sharingUser,
+  nextRecord,
+  rekeyRecord,
+  tamperedApi,
+} from "./helpers/sharing";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -74,6 +85,12 @@ async function ownerVault(name = "Team notes") {
 
 async function memberDevice(name = "Member laptop") {
   return newDevice(await newUser(server), name);
+}
+
+/** Pin other keys for `userId`, as another device of the owner did
+ * earlier: no history, unlike a confirmed replacement. */
+function pinOther(ring: Keyring, userId: string, keys: { boxPublic: Uint8Array; signPublic: Uint8Array }) {
+  ring.pins.set(userId, { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via: "safety-code", at: Date.now() });
 }
 
 /** A device's public keys. */
@@ -281,7 +298,7 @@ describe("invites", () => {
         rotated = true;
         const phoneRing = await Keyring.load(phone.account.api, phone.account);
         const phoneKeys = await loadVaultKeys(phone.account.api, phone.account, vaultId, phoneRing.pinFor(vaultId));
-        await rotateEpoch(phone.account.api, phone.account, phoneRing, phoneKeys);
+        await rotateEpoch(phone.account.api, phone.account, phoneRing, phoneKeys, []);
       }
       return undefined;
     });
@@ -555,8 +572,9 @@ describe("invites", () => {
     ring.pin(owner.account.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "chain");
     const refused = previewInvite(member.account.api, member.account, ring, link);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
-    // It carries the invite's owner keys, for their safety code.
-    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
+    // It carries the invite's owner keys, for their safety code, and its
+    // vault, so that a confirmed change can move the vault's pin too.
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner), vaultId });
     // The link still works for an untouched keyring.
     const fresh = await Keyring.load(member.account.api, member.account);
     expect((await acceptInvite(member.account.api, member.account, fresh, link)).vaultId).toBe(vaultId);
@@ -573,7 +591,7 @@ describe("invites", () => {
 
     const refused = acceptInvite(member.account.api, member.account, ring, link);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
-    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner) });
+    await expect(refused).rejects.toMatchObject({ userId: owner.account.userId, keys: ownerPublic(owner), vaultId });
     expect(ring.pinFor(vaultId)).toBeUndefined();
 
     // A device that already trusts another owner for this vault refuses too.
@@ -581,7 +599,11 @@ describe("invites", () => {
     const otherRing = await Keyring.load(other.account.api, other.account);
     const elsewhere = { ownerId: "someone-else", ownerSignPublic: randomBytes(32) };
     otherRing.vaults.set(vaultId, elsewhere);
-    await expect(acceptInvite(other.account.api, other.account, otherRing, link)).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(acceptInvite(other.account.api, other.account, otherRing, link)).rejects.toMatchObject({
+      name: "KeyChangedError",
+      userId: owner.account.userId,
+      vaultId,
+    });
     expect(otherRing.pinFor(vaultId)).toEqual(elsewhere);
     expect(otherRing.pins.size).toBe(0);
     expect((await owner.account.api.listInvites(vaultId)).map((i) => i.status)).toEqual(["open"]);
@@ -852,6 +874,130 @@ describe("own vaults and interrupted activations", () => {
     expect(tabletRing.pinFor(vaultId)).toEqual(self(owner.account));
   });
 
+  it("invites carry the next-key commitment into the add record", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const genesis = (await owner.account.api.keys(vaultId)).membership.find((m) => m.version === 1)!.record;
+    expect(owner.account.nextSignHash).toBeTruthy();
+    expect(genesis.nextSignHash).toBe(owner.account.nextSignHash);
+
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const { inviteId } = parseInviteLink(link);
+    const member = await memberDevice();
+    expect(member.account.nextSignHash).toBeTruthy();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    const [listed] = await owner.account.api.listInvites(vaultId);
+    expect(listed!.accepted!.nextSignHash).toBe(member.account.nextSignHash);
+    const acceptanceSignature = listed!.accepted!.acceptanceSignature;
+    expect(acceptanceSignature).toBeTruthy();
+
+    // Stopped before its `add`: the recorded keys keep the commitment.
+    const flaky = hostile(owner.account.api, {
+      intercept: (method, path) => (method === "POST" && path.endsWith("/membership") ? json({ error: "internal" }, 500) : undefined),
+    });
+    await expect(activatePending(flaky, owner.account, keyring, keys)).rejects.toBeInstanceOf(SyncApiError);
+    const later = await Keyring.load(owner.account.api, owner.account);
+    expect(later.invites.get(inviteId)?.accepted?.nextSignHash).toBe(member.account.nextSignHash);
+    expect(later.invites.get(inviteId)?.accepted?.acceptanceSignature).toBe(acceptanceSignature);
+
+    expect(await activatePending(owner.account.api, owner.account, later, keys)).toEqual({ activated: 1, warnings: [], keyChanges: [] });
+    const add = (await owner.account.api.keys(vaultId)).membership.find((m) => m.version === 2)!.record;
+    expect(add).toMatchObject({ op: "add", userId: member.account.userId, nextSignHash: member.account.nextSignHash });
+    // With the invitee's own signed acceptance, which every verifier checks.
+    expect(add.acceptance).toEqual({
+      record: {
+        vaultId,
+        userId: member.account.userId,
+        inviteId,
+        boxPublic: b64u(member.account.keys.boxPublic),
+        signPublic: b64u(member.account.keys.signPublic),
+        nextSignHash: member.account.nextSignHash,
+      },
+      signature: acceptanceSignature,
+    });
+    expect((await memberKeys(member, await Keyring.load(member.account.api, member.account), vaultId)).role).toBe("editor");
+  });
+
+  it("a session saved before next keys sends the account's commitment only once it verified it", async () => {
+    /** The same session, as a client from before next keys saved it. */
+    const oldSession = async (d: Device) => {
+      const secrets = new MemorySecretStore();
+      await d.account.save(secrets);
+      const saved = JSON.parse(secrets.values.get("tessera-sync-account")!) as Record<string, unknown>;
+      delete saved.nextSignHash;
+      delete saved.previousKeys;
+      secrets.values.set("tessera-sync-account", JSON.stringify(saved));
+      const restored = (await SyncAccount.restore(new SyncApi(server.url), secrets))!;
+      expect(restored.nextSignHash).toBeNull();
+      return restored;
+    };
+    const owner = await memberDevice("Owner laptop");
+    const old = await oldSession(owner);
+    // The commitment the server reports is never taken without the
+    // password, and the server wants the registered one: refused.
+    await expect(createRemoteVault(old.api, old, "Old session")).rejects.toMatchObject({ status: 400 });
+    expect(old.nextSignHash).toBeNull();
+    await old.commitNextKey("engine test password");
+    expect(old.nextSignHash).toBe(owner.account.nextSignHash);
+    const { vaultId, keys } = await createRemoteVault(old.api, old, "Old session");
+    const genesis = (await old.api.keys(vaultId)).membership.find((m) => m.version === 1)!.record;
+    expect(genesis.nextSignHash).toBe(owner.account.nextSignHash);
+
+    const keyring = await Keyring.load(owner.account.api, owner.account);
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Old session", "editor");
+    const member = await memberDevice();
+    const oldMember = await oldSession(member);
+    await oldMember.commitNextKey("engine test password");
+    await acceptInvite(oldMember.api, oldMember, await Keyring.load(oldMember.api, oldMember), link);
+    const [listed] = await owner.account.api.listInvites(vaultId);
+    expect(listed!.accepted!.nextSignHash).toBe(member.account.nextSignHash);
+    expect((await activatePending(owner.account.api, owner.account, keyring, keys)).activated).toBe(1);
+  });
+
+  it("a server that swaps the invitee's next-key commitment is caught", async () => {
+    const { owner, vaultId, keyring, keys } = await ownerVault();
+    const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+    const member = await memberDevice();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    const log: string[] = [];
+    const swapped = hostile(owner.account.api, {
+      log,
+      edit: (method, path, body) => {
+        if (!isInviteList(method, path)) return;
+        for (const i of body as InviteSummary[]) if (i.accepted) i.accepted.nextSignHash = b64u(randomBytes(32));
+      },
+    });
+    const result = await activatePending(swapped, owner.account, keyring, keys);
+    expect(result.activated).toBe(0);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toMatch(/do not match the invite/);
+    expect(writes(log)).toEqual([]);
+    expect(await head(owner.account.api, vaultId)).toBe(1);
+  });
+
+  it("a server that swaps the invitee's acceptance signature is caught", async () => {
+    const { owner, vaultId, keys } = await ownerVault();
+    for (const swap of [b64u(randomBytes(64)), ""]) {
+      const keyring = await Keyring.load(owner.account.api, owner.account);
+      const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
+      const member = await memberDevice();
+      await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+      const log: string[] = [];
+      const swapped = hostile(owner.account.api, {
+        log,
+        edit: (method, path, body) => {
+          if (!isInviteList(method, path)) return;
+          for (const i of body as InviteSummary[]) if (i.accepted) i.accepted.acceptanceSignature = swap;
+        },
+      });
+      const result = await activatePending(swapped, owner.account, keyring, keys);
+      expect(result.activated).toBe(0);
+      expect(result.warnings).toHaveLength(1);
+      expect(result.warnings[0]).toMatch(/do not match the invite/);
+      expect(writes(log)).toEqual([]);
+      expect(await head(owner.account.api, vaultId)).toBe(1);
+    }
+  });
+
   it("a failed grant is completed on the next pass", async () => {
     const { owner, vaultId, keyring, keys } = await ownerVault();
     const link = await createInvite(owner.account.api, owner.account, keyring, keys, "Team notes", "editor");
@@ -888,7 +1034,7 @@ describe("own vaults and interrupted activations", () => {
     const ring = await Keyring.load(member.account.api, member.account);
     await acceptInvite(member.account.api, member.account, ring, link);
     // A new epoch while the member waits: sealed to members only.
-    const rotated = await rotateEpoch(owner.account.api, owner.account, keyring, keys);
+    const rotated = await rotateEpoch(owner.account.api, owner.account, keyring, keys, []);
     expect(rotated.currentEpoch).toBe(2);
 
     // Added, with the grant not made yet (it failed, or comes next).
@@ -1068,7 +1214,7 @@ describe("roles, removal and transfer", () => {
     const held = await alice.d.account.api.keys(t.vaultId);
 
     const log: string[] = [];
-    const keys = await removeMember(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId);
+    const keys = await removeMember(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId, []);
     expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`, `POST /vaults/${t.vaultId}/epochs`]);
     expect(keys).toMatchObject({ role: "owner", needsRotation: false, pendingKeys: false, currentEpoch: 2, membershipVersion: 4 });
     expect(canWrite(keys)).toBe(true);
@@ -1125,13 +1271,13 @@ describe("roles, removal and transfer", () => {
     const { alice, bob } = t;
     // Another of the owner's devices holds other keys for Bob.
     const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
-    t.keyring.replacePin(bob.userId, other, "safety-code");
+    pinOther(t.keyring, bob.userId, other);
     await t.keyring.save();
 
     const log: string[] = [];
     const api = hostile(owner.api, { log });
     const ring = await Keyring.load(owner.api, owner);
-    const refused = rotateEpoch(api, owner, ring, await t.ownerKeys());
+    const refused = rotateEpoch(api, owner, ring, await t.ownerKeys(), []);
     await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
     // It carries Bob's keys from the chain, for their safety code.
     await expect(refused).rejects.toMatchObject({ userId: bob.userId, keys: { boxPublic: bob.d.account.keys.boxPublic, signPublic: bob.d.account.keys.signPublic } });
@@ -1140,7 +1286,7 @@ describe("roles, removal and transfer", () => {
     expect(ring.pins.get(bob.userId)).toMatchObject(other);
 
     // A removal is refused before its record: the rotation could not follow.
-    await expect(removeMember(api, owner, ring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(removeMember(api, owner, ring, await t.ownerKeys(), alice.userId, [])).rejects.toBeInstanceOf(KeyChangedError);
     expect(notGets(log)).toEqual([]);
     const unchanged = await memberKeys(t.owner, ring, t.vaultId);
     expect(unchanged).toMatchObject({ needsRotation: false, membershipVersion: 3 });
@@ -1148,7 +1294,7 @@ describe("roles, removal and transfer", () => {
 
     // Once the owner confirms Bob's real keys, the removal and its rotation go through.
     ring.replacePin(bob.userId, bob.d.account.keys, "safety-code");
-    const rotated = await removeMember(api, owner, ring, unchanged, alice.userId);
+    const rotated = await removeMember(api, owner, ring, unchanged, alice.userId, []);
     expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2, membershipVersion: 4 });
     expect(sorted(Object.keys((await epochRecords(owner.api, t.vaultId))[1]!.envelopeHashes))).toEqual(
       sorted([owner.userId, bob.userId]),
@@ -1167,7 +1313,7 @@ describe("roles, removal and transfer", () => {
         return json({ error: "internal" }, 500);
       },
     });
-    await expect(removeMember(flaky, owner, t.keyring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(SyncApiError);
+    await expect(removeMember(flaky, owner, t.keyring, await t.ownerKeys(), alice.userId, [])).rejects.toBeInstanceOf(SyncApiError);
     expect(failures).toBe(1);
 
     // The removal stands; nobody writes until the rotation is made.
@@ -1178,7 +1324,7 @@ describe("roles, removal and transfer", () => {
     expect((await memberKeys(bob.d, bob.ring, t.vaultId)).needsRotation).toBe(true);
     expect((await alice.d.account.api.keys(t.vaultId).catch((e: unknown) => e)) as SyncApiError).toMatchObject({ status: 404 });
 
-    const rotated = await rotateEpoch(flaky, owner, t.keyring, waiting);
+    const rotated = await rotateEpoch(flaky, owner, t.keyring, waiting, []);
     expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2, membershipVersion: 4 });
     expect(canWrite(rotated)).toBe(true);
     const records = await epochRecords(owner.api, t.vaultId);
@@ -1204,7 +1350,7 @@ describe("roles, removal and transfer", () => {
       log,
       edit: (method, path) => (method === "GET" && path.endsWith("/keys") && removed() ? before : undefined),
     });
-    await expect(removeMember(hiding, owner, t.keyring, await t.ownerKeys(), alice.userId)).rejects.toBeInstanceOf(TrustError);
+    await expect(removeMember(hiding, owner, t.keyring, await t.ownerKeys(), alice.userId, [])).rejects.toBeInstanceOf(TrustError);
     expect(notGets(log)).toEqual([`POST /vaults/${t.vaultId}/membership`]);
 
     // A rotation the server calls stale, then answers with the old chain.
@@ -1217,7 +1363,7 @@ describe("roles, removal and transfer", () => {
       intercept: (method, path) => (method === "POST" && path.endsWith("/epochs") ? json({ error: "stale" }, 409) : undefined),
       edit: (method, path) => (method === "GET" && path.endsWith("/keys") && posted() ? before : undefined),
     });
-    await expect(rotateEpoch(rollback, owner, t.keyring, waiting)).rejects.toBeInstanceOf(TrustError);
+    await expect(rotateEpoch(rollback, owner, t.keyring, waiting, [])).rejects.toBeInstanceOf(TrustError);
     // One refused attempt, sealed to Bob and the owner only; none to Alice.
     expect(notGets(log2)).toEqual([`POST /vaults/${t.vaultId}/epochs`]);
     // A rotation whose first load is already the old chain posts nothing.
@@ -1226,10 +1372,37 @@ describe("roles, removal and transfer", () => {
       log: log3,
       edit: (method, path) => (method === "GET" && path.endsWith("/keys") ? before : undefined),
     });
-    await expect(rotateEpoch(rolledBack, owner, t.keyring, waiting)).rejects.toBeInstanceOf(TrustError);
+    await expect(rotateEpoch(rolledBack, owner, t.keyring, waiting, [])).rejects.toBeInstanceOf(TrustError);
     expect(notGets(log3)).toEqual([]);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
     expect(await t.ownerKeys()).toMatchObject({ needsRotation: true });
+  });
+
+  it("a server that forks the chain at a version seen before is refused", async () => {
+    const { owner, vaultId, keyring } = await ownerVault();
+    const account = owner.account;
+    const first = await loadEngineKeys(account.api, account, vaultId, keyring, undefined, []);
+    const alice = await sharingUser(server, "alice");
+    await addMember(account, vaultId, first.keys.epochs, alice, "editor");
+    const seen = await loadEngineKeys(account.api, account, vaultId, keyring, first.head, []);
+    expect(seen.head).toMatchObject({ membershipVersion: 2, headHash: seen.keys.headHash });
+
+    // Another record at version 2, signed with the owner's key (a server
+    // with a lost device's keys could), alone or with more after it.
+    const bob = await sharingUser(server, "bob");
+    const genesis = (await account.api.keys(vaultId)).membership.find((m) => m.version === 1)!;
+    const other = nextRecord(genesis.record, "add", memberOf(bob), "reader", account.keys);
+    const longer = nextRecord(other.record, "role", memberOf(bob), "editor", account.keys);
+    const forked = (extra: typeof other[]) =>
+      tamperedApi(account, { keys: (k) => void (k.membership = [genesis, ...extra]) });
+    for (const chain of [[other], [other, longer]]) {
+      await expect(loadEngineKeys(forked(chain), account, vaultId, keyring, seen.head, [])).rejects.toBeInstanceOf(ChainForkError);
+    }
+    // A head saved before hashes were kept takes the fork's version 2 as new.
+    const { membershipVersion, epoch } = seen.head;
+    await expect(loadEngineKeys(forked([other]), account, vaultId, keyring, { membershipVersion, epoch }, [])).resolves.toBeTruthy();
+    // The real chain still loads.
+    await expect(loadEngineKeys(account.api, account, vaultId, keyring, seen.head, [])).resolves.toBeTruthy();
   });
 
   it("revoking an invite always rotates the key", async () => {
@@ -1247,7 +1420,7 @@ describe("roles, removal and transfer", () => {
 
     const accepted = parseInviteLink(acceptedLink).inviteId;
     const log: string[] = [];
-    const rotated = await revokeInvite(hostile(owner.api, { log }), owner, o.keyring, keys, accepted);
+    const rotated = await revokeInvite(hostile(owner.api, { log }), owner, o.keyring, keys, accepted, []);
     expect(notGets(log)).toEqual([`DELETE /vaults/${o.vaultId}/invites/${accepted}`, `POST /vaults/${o.vaultId}/epochs`]);
     expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2 });
     expect(o.keyring.invites.has(accepted)).toBe(false);
@@ -1262,9 +1435,9 @@ describe("roles, removal and transfer", () => {
 
     // An open invite too, and one already gone (404) still rotates.
     const open = parseInviteLink(openLink).inviteId;
-    expect((await revokeInvite(owner.api, owner, o.keyring, rotated, open)).currentEpoch).toBe(3);
+    expect((await revokeInvite(owner.api, owner, o.keyring, rotated, open, [])).currentEpoch).toBe(3);
     expect(await owner.api.listInvites(o.vaultId)).toEqual([]);
-    const again = await revokeInvite(owner.api, owner, o.keyring, await memberKeys(o.owner, o.keyring, o.vaultId), open);
+    const again = await revokeInvite(owner.api, owner, o.keyring, await memberKeys(o.owner, o.keyring, o.vaultId), open, []);
     expect(again).toMatchObject({ currentEpoch: 4, needsRotation: false });
     expect(o.keyring.invites.size).toBe(0);
   });
@@ -1275,14 +1448,14 @@ describe("roles, removal and transfer", () => {
     const keys = await t.ownerKeys();
     const inviteId = parseInviteLink(await createInvite(owner.api, owner, t.keyring, keys, "Team notes", "reader")).inviteId;
     const log: string[] = [];
-    await expect(transferOwnership(hostile(owner.api, { log }), owner, t.keyring, keys, t.alice.userId)).rejects.toThrow(
+    await expect(transferOwnership(hostile(owner.api, { log }), owner, t.keyring, keys, t.alice.userId, [])).rejects.toThrow(
       "Revoke or finish the open invites first",
     );
     expect(notGets(log)).toEqual([]);
     expect(await head(owner.api, t.vaultId)).toBe(keys.membershipVersion);
 
-    const rotated = await revokeInvite(owner.api, owner, t.keyring, keys, inviteId);
-    await transferOwnership(owner.api, owner, t.keyring, rotated, t.alice.userId);
+    const rotated = await revokeInvite(owner.api, owner, t.keyring, keys, inviteId, []);
+    await transferOwnership(owner.api, owner, t.keyring, rotated, t.alice.userId, []);
     expect((await t.ownerKeys()).ownerId).toBe(t.alice.userId);
   });
 
@@ -1291,7 +1464,7 @@ describe("roles, removal and transfer", () => {
     const owner = t.owner.account;
     const { alice, bob } = t;
     const log: string[] = [];
-    await transferOwnership(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId);
+    await transferOwnership(hostile(owner.api, { log }), owner, t.keyring, await t.ownerKeys(), alice.userId, []);
     expect(notGets(log).filter((l) => !l.endsWith("/me/keyring"))).toEqual([`POST /vaults/${t.vaultId}/membership`]);
     const chain = (await owner.api.keys(t.vaultId)).membership.sort((a, b) => a.version - b.version);
     expect(chain.at(-1)!.record).toMatchObject({
@@ -1319,7 +1492,7 @@ describe("roles, removal and transfer", () => {
     expect(handed).toMatchObject({ role: "owner", ownerId: alice.userId, needsRotation: true, takeoverVersion: 4 });
     expect(canWrite(handed)).toBe(false);
     expect(alice.ring.pins.has(bob.userId)).toBe(false);
-    const rotated = await rotateEpoch(alice.d.account.api, alice.d.account, alice.ring, handed);
+    const rotated = await rotateEpoch(alice.d.account.api, alice.d.account, alice.ring, handed, []);
     expect(rotated).toMatchObject({ role: "owner", needsRotation: false, currentEpoch: 2 });
     expect(canWrite(rotated)).toBe(true);
     const records = await epochRecords(owner.api, t.vaultId);
@@ -1345,7 +1518,7 @@ describe("roles, removal and transfer", () => {
       alice.d.account,
       alice.ring,
       await memberKeys(alice.d, alice.ring, t.vaultId),
-      owner.userId,
+      owner.userId, [],
     );
     expect(after).toMatchObject({ needsRotation: false, currentEpoch: 3 });
     expect(sorted([...after.members.keys()])).toEqual(sorted([alice.userId, bob.userId, carol.userId]));
@@ -1362,7 +1535,7 @@ describe("roles, removal and transfer", () => {
     // Keys the UI loaded before Carol joined (head 3).
     const stale = await t.ownerKeys();
     const carol = await join(t.owner, t.keyring, t.vaultId, "editor", "Carol");
-    const rotated = await rotateEpoch(owner.api, owner, t.keyring, stale);
+    const rotated = await rotateEpoch(owner.api, owner, t.keyring, stale, []);
     expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 2, membershipVersion: 4 });
     const second = (await epochRecords(owner.api, t.vaultId))[1]!;
     expect(second).toMatchObject({ membershipVersion: 4, membershipHash: rotated.headHash });
@@ -1377,7 +1550,7 @@ describe("roles, removal and transfer", () => {
     const daveRing = await Keyring.load(dave.account.api, dave.account);
     await acceptInvite(dave.account.api, dave.account, daveRing, link);
     expect(await activatePending(owner.api, owner, t.keyring, await t.ownerKeys())).toEqual({ activated: 1, warnings: [], keyChanges: [] });
-    const joined = await revokeInvite(owner.api, owner, t.keyring, rotated, inviteId).catch((e: unknown) => e);
+    const joined = await revokeInvite(owner.api, owner, t.keyring, rotated, inviteId, []).catch((e: unknown) => e);
     expect(joined).toBeInstanceOf(InviteAlreadyJoinedError);
     expect((joined as InviteAlreadyJoinedError).userIds).toEqual([dave.account.userId]);
     expect(await t.ownerKeys()).toMatchObject({ needsRotation: false, currentEpoch: 3, membershipVersion: 5 });
@@ -1409,7 +1582,7 @@ describe("roles, removal and transfer", () => {
     };
     const racing = new SyncApi(owner.api.baseUrl, f);
     racing.token = owner.api.token;
-    const rotated = await rotateEpoch(racing, owner, t.keyring, await t.ownerKeys());
+    const rotated = await rotateEpoch(racing, owner, t.keyring, await t.ownerKeys(), []);
     expect(posts).toHaveLength(2);
     expect(rotated).toMatchObject({ needsRotation: false, currentEpoch: 3, membershipVersion: 4 });
     const records = await epochRecords(owner.api, t.vaultId);
@@ -1430,28 +1603,28 @@ describe("roles, removal and transfer", () => {
     const flaky = hostile(owner.api, {
       intercept: (method, path) => (method === "POST" && path.endsWith("/epochs") ? json({ error: "internal" }, 500) : undefined),
     });
-    await expect(revokeInvite(flaky, owner, t.keyring, keys, failing)).rejects.toBeInstanceOf(SyncApiError);
+    await expect(revokeInvite(flaky, owner, t.keyring, keys, failing, [])).rejects.toBeInstanceOf(SyncApiError);
     expect((await owner.api.listInvites(t.vaultId)).map((i) => i.id)).toEqual([pinned]);
     expect(t.keyring.invites.has(failing)).toBe(true);
     expect((await Keyring.load(owner.api, owner)).invites.has(failing)).toBe(true);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
-    const retried = await revokeInvite(owner.api, owner, t.keyring, keys, failing);
+    const retried = await revokeInvite(owner.api, owner, t.keyring, keys, failing, []);
     expect(retried).toMatchObject({ needsRotation: false, currentEpoch: 2 });
     expect(t.keyring.invites.has(failing)).toBe(false);
     expect((await Keyring.load(owner.api, owner)).invites.has(failing)).toBe(false);
 
     // A changed pin: refused before anything is deleted.
     const real = t.keyring.pins.get(t.bob.userId)!;
-    t.keyring.replacePin(t.bob.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
+    pinOther(t.keyring, t.bob.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
     const log: string[] = [];
-    await expect(revokeInvite(hostile(owner.api, { log }), owner, t.keyring, retried, pinned)).rejects.toBeInstanceOf(
+    await expect(revokeInvite(hostile(owner.api, { log }), owner, t.keyring, retried, pinned, [])).rejects.toBeInstanceOf(
       KeyChangedError,
     );
     expect(notGets(log)).toEqual([]);
     expect((await owner.api.listInvites(t.vaultId)).map((i) => i.id)).toEqual([pinned]);
     expect(t.keyring.invites.has(pinned)).toBe(true);
     t.keyring.replacePin(t.bob.userId, real, "safety-code");
-    const done = await revokeInvite(owner.api, owner, t.keyring, retried, pinned);
+    const done = await revokeInvite(owner.api, owner, t.keyring, retried, pinned, []);
     expect(done).toMatchObject({ needsRotation: false, currentEpoch: 3 });
     expect(await owner.api.listInvites(t.vaultId)).toEqual([]);
     expect(t.keyring.invites.size).toBe(0);
@@ -1477,7 +1650,7 @@ describe("roles, removal and transfer", () => {
             ? json({ error: "internal" }, 500)
             : undefined,
     });
-    await expect(revokeInvite(evil, owner, o.keyring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    await expect(revokeInvite(evil, owner, o.keyring, keys, inviteId, [])).rejects.toBeInstanceOf(SyncApiError);
     expect(o.keyring.invites.get(inviteId)?.revoking).toBe(true);
     expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBe(true);
     expect((await owner.api.listInvites(o.vaultId)).map((i) => i.status)).toEqual(["accepted"]);
@@ -1505,7 +1678,7 @@ describe("roles, removal and transfer", () => {
     expect(ring.invites.get(inviteId)?.revoking).toBe(true);
 
     // A retry completes the rotation, even on keys that wait for one, and drops the entry.
-    const done = await revokeInvite(owner.api, owner, ring, { ...keys, needsRotation: true }, inviteId);
+    const done = await revokeInvite(owner.api, owner, ring, { ...keys, needsRotation: true }, inviteId, []);
     expect(done).toMatchObject({ needsRotation: false, currentEpoch: 2 });
     expect(ring.invites.has(inviteId)).toBe(false);
     expect((await Keyring.load(owner.api, owner)).invites.has(inviteId)).toBe(false);
@@ -1531,7 +1704,7 @@ describe("roles, removal and transfer", () => {
       return undefined;
     });
     const ring = await Keyring.load(racing, owner);
-    const err = await revokeInvite(racing, owner, ring, keys, inviteId).catch((e: unknown) => e);
+    const err = await revokeInvite(racing, owner, ring, keys, inviteId, []).catch((e: unknown) => e);
     expect(raced).toBe(true);
     expect(err).toBeInstanceOf(InviteAlreadyJoinedError);
     expect((err as InviteAlreadyJoinedError).userIds).toEqual([eve.account.userId]);
@@ -1569,11 +1742,11 @@ describe("roles, removal and transfer", () => {
       },
     });
     const ring = await Keyring.load(evil, owner);
-    await expect(revokeInvite(evil, owner, ring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    await expect(revokeInvite(evil, owner, ring, keys, inviteId, [])).rejects.toBeInstanceOf(SyncApiError);
     // Nothing was deleted before the mark was stored.
     expect(log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
     expect((await Keyring.load(owner.api, owner)).invites.get(inviteId)?.revoking).toBeUndefined();
-    await expect(revokeInvite(evil, owner, ring, keys, inviteId)).rejects.toBeInstanceOf(SyncApiError);
+    await expect(revokeInvite(evil, owner, ring, keys, inviteId, [])).rejects.toBeInstanceOf(SyncApiError);
     expect(log.filter((l) => l.startsWith("DELETE"))).toHaveLength(1);
 
     // Every device now sees the mark, and none activates Eve.
@@ -1586,7 +1759,7 @@ describe("roles, removal and transfer", () => {
     });
     expect(await head(owner.api, o.vaultId)).toBe(1);
     expect((await eve.account.api.vaults()).some((v) => v.id === o.vaultId)).toBe(false);
-    expect((await revokeInvite(owner.api, owner, other, keys, inviteId)).currentEpoch).toBe(2);
+    expect((await revokeInvite(owner.api, owner, other, keys, inviteId, [])).currentEpoch).toBe(2);
     expect(other.invites.has(inviteId)).toBe(false);
   });
 
@@ -1653,7 +1826,7 @@ describe("roles, removal and transfer", () => {
           phone.invites.set(eveId, { ...phone.invites.get(eveId)!, revoking: true });
           await phone.save();
         } else {
-          await revokeInvite(owner.api, owner, phone, await memberKeys(o.owner, phone, o.vaultId), eveId);
+          await revokeInvite(owner.api, owner, phone, await memberKeys(o.owner, phone, o.vaultId), eveId, []);
         }
       });
       const ring = await Keyring.load(racing, owner);
@@ -1677,7 +1850,7 @@ describe("roles, removal and transfer", () => {
     const before = await owner.api.keys(t.vaultId);
     const inviteId = parseInviteLink(await createInvite(owner.api, owner, t.keyring, stale, "Team notes", "reader")).inviteId;
     // Alice is removed (head 4, epoch 2) after the UI loaded its keys.
-    await removeMember(owner.api, owner, t.keyring, await t.ownerKeys(), t.alice.userId);
+    await removeMember(owner.api, owner, t.keyring, await t.ownerKeys(), t.alice.userId, []);
 
     // The first load is honest; every later one is the chain from before the removal.
     let loads = 0;
@@ -1686,7 +1859,7 @@ describe("roles, removal and transfer", () => {
       log,
       edit: (method, path) => (method === "GET" && path.endsWith("/keys") && ++loads > 1 ? before : undefined),
     });
-    await expect(revokeInvite(rollback, owner, t.keyring, stale, inviteId)).rejects.toBeInstanceOf(TrustError);
+    await expect(revokeInvite(rollback, owner, t.keyring, stale, inviteId, [])).rejects.toBeInstanceOf(TrustError);
     expect(log.filter((l) => l.startsWith("POST"))).toEqual([]);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(2);
   });
@@ -1694,7 +1867,7 @@ describe("roles, removal and transfer", () => {
   it("a rotation refuses keys that lost an epoch", async () => {
     const t = await team();
     const owner = t.owner.account;
-    const rotated = await rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys());
+    const rotated = await rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), []);
     expect(rotated.currentEpoch).toBe(2);
     // The server hides epoch 2 behind the same chain.
     const log: string[] = [];
@@ -1707,7 +1880,7 @@ describe("roles, removal and transfer", () => {
         k.envelopes = k.envelopes.filter((e) => e.epoch < 2);
       },
     });
-    await expect(rotateEpoch(hiding, owner, t.keyring, rotated)).rejects.toBeInstanceOf(TrustError);
+    await expect(rotateEpoch(hiding, owner, t.keyring, rotated, [])).rejects.toBeInstanceOf(TrustError);
     expect(notGets(log)).toEqual([]);
   });
 
@@ -1721,10 +1894,10 @@ describe("roles, removal and transfer", () => {
     const watched = hostile(owner.api, { log });
     const all = (api: SyncApi, account: SyncAccount, ring: Keyring, k: VaultKeys) => [
       () => changeRole(api, account, k, bob.userId, "editor"),
-      () => removeMember(api, account, ring, k, bob.userId),
-      () => transferOwnership(api, account, ring, k, alice.userId),
-      () => revokeInvite(api, account, ring, k, inviteId),
-      () => rotateEpoch(api, account, ring, k),
+      () => removeMember(api, account, ring, k, bob.userId, []),
+      () => transferOwnership(api, account, ring, k, alice.userId, []),
+      () => revokeInvite(api, account, ring, k, inviteId, []),
+      () => rotateEpoch(api, account, ring, k, []),
     ];
     const refuses = async (fns: (() => Promise<unknown>)[]) => {
       for (const f of fns) await expect(f()).rejects.toThrow(Error);
@@ -1744,20 +1917,215 @@ describe("roles, removal and transfer", () => {
       () => changeRole(watched, owner, keys, owner.userId, "reader"),
       () => changeRole(watched, owner, keys, randomId(), "reader"),
       () => changeRole(watched, owner, keys, bob.userId, "owner" as "editor"),
-      () => removeMember(watched, owner, t.keyring, keys, owner.userId),
-      () => removeMember(watched, owner, t.keyring, keys, randomId()),
-      () => transferOwnership(watched, owner, t.keyring, keys, bob.userId),
-      () => transferOwnership(watched, owner, t.keyring, keys, owner.userId),
-      () => transferOwnership(watched, owner, t.keyring, keys, randomId()),
+      () => removeMember(watched, owner, t.keyring, keys, owner.userId, []),
+      () => removeMember(watched, owner, t.keyring, keys, randomId(), []),
+      () => transferOwnership(watched, owner, t.keyring, keys, bob.userId, []),
+      () => transferOwnership(watched, owner, t.keyring, keys, owner.userId, []),
+      () => transferOwnership(watched, owner, t.keyring, keys, randomId(), []),
     ]);
     // A transfer to keys other than the pinned ones.
-    t.keyring.replacePin(alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) }, "safety-code");
-    await expect(transferOwnership(watched, owner, t.keyring, keys, alice.userId)).rejects.toBeInstanceOf(KeyChangedError);
+    pinOther(t.keyring, alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
+    await expect(transferOwnership(watched, owner, t.keyring, keys, alice.userId, [])).rejects.toBeInstanceOf(KeyChangedError);
     expect(t.keyring.pinFor(t.vaultId)).toBeUndefined();
 
     expect(notGets(log)).toEqual([]);
     expect(await head(owner.api, t.vaultId)).toBe(3);
     expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
     expect((await owner.api.listInvites(t.vaultId)).map((i) => i.id)).toEqual([inviteId]);
+  });
+
+  it("an owner waiting for its own rekey signs nothing", async () => {
+    const t = await team();
+    const owner = t.owner.account;
+    const link = await createInvite(owner.api, owner, t.keyring, await t.ownerKeys(), "Team notes", "reader");
+    const member = await memberDevice();
+    await acceptInvite(member.account.api, member.account, await Keyring.load(member.account.api, member.account), link);
+    // Its own vault anchors through the pin of its old key.
+    const pin = { ownerId: owner.userId, ownerSignPublic: owner.keys.signPublic };
+    await owner.replaceKeys(t.user.password, "the owner's new password");
+    const keys = await loadVaultKeys(owner.api, owner, t.vaultId, pin);
+    expect(keys.role).toBe("owner");
+    expect(keys.awaitingRekey).toBe(true);
+
+    // The chain still names the old owner key: anything the new key signed
+    // would break the vault for every member.
+    const log: string[] = [];
+    const watched = hostile(owner.api, { log });
+    const { inviteId } = parseInviteLink(link);
+    for (const f of [
+      () => createInvite(watched, owner, t.keyring, keys, "Team notes", "editor"),
+      () => changeRole(watched, owner, keys, t.bob.userId, "editor"),
+      () => removeMember(watched, owner, t.keyring, keys, t.bob.userId, []),
+      () => transferOwnership(watched, owner, t.keyring, keys, t.alice.userId, []),
+      () => revokeInvite(watched, owner, t.keyring, keys, inviteId, []),
+      () => rotateEpoch(watched, owner, t.keyring, keys, []),
+    ]) {
+      await expect(f()).rejects.toThrow(Error);
+    }
+    expect(await activatePending(watched, owner, t.keyring, keys)).toEqual({ activated: 0, warnings: [], keyChanges: [] });
+    expect(await ownerDuties(watched, owner, t.keyring, keys, [])).toEqual({ changed: false, warnings: [], keyChanges: [], notices: [] });
+    expect(notGets(log)).toEqual([]);
+    expect(await head(owner.api, t.vaultId)).toBe(3);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+  });
+});
+
+describe("members' key changes", () => {
+  /** A team whose reader Bob is also an editor in a second vault of the
+   * owner's. Bob replaces his keys and only the first vault records it. */
+  async function rekeyedInOne() {
+    const t = await team();
+    const owner = t.owner.account;
+    const second = await createRemoteVault(owner.api, owner, "Second");
+    const link = await createInvite(owner.api, owner, t.keyring, second.keys, "Second", "editor");
+    const bob = t.bob.d.account;
+    await acceptInvite(bob.api, bob, t.bob.ring, link);
+    const fresh = await memberKeys(t.owner, t.keyring, second.vaultId);
+    expect(await activatePending(owner.api, owner, t.keyring, fresh)).toMatchObject({ activated: 1 });
+
+    const old = memberOf(bob);
+    await bob.replaceKeys("engine test password", "bob's new password");
+    const entry = rekeyRecord(await headRecord(owner.api, t.vaultId), old, memberOf(bob), "reader", bob.keys, owner.keys);
+    await owner.api.appendMembership(t.vaultId, entry);
+    const was = { boxPublic: old.boxPublic, signPublic: old.signPublic };
+    return { t, owner, bob, was, now: memberKeysOf(bob), second: second.vaultId };
+  }
+
+  it("a key still named by a not-yet-rekeyed vault is accepted as waiting", async () => {
+    const { t, owner, bob, was, now, second } = await rekeyedInOne();
+    // The owner's duties make the epoch the rekey waits for, and follow it.
+    const duties = await ownerDuties(owner.api, owner, t.keyring, await t.ownerKeys(), []);
+    expect(duties).toMatchObject({ changed: true, warnings: [], keyChanges: [] });
+    expect(duties.notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, via: "chain", previous: [was] });
+    expect((await Keyring.load(owner.api, owner)).pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+    const first = await t.ownerKeys();
+    expect(first).toMatchObject({ currentEpoch: 2, needsRotation: false });
+
+    // The second vault still names Bob's old keys: waiting, not a change.
+    const notices: KeyNotice[] = [];
+    const rotated = await rotateEpoch(owner.api, owner, t.keyring, await memberKeys(t.owner, t.keyring, second), notices);
+    expect(notices).toEqual([]);
+    expect(rotated.currentEpoch).toBe(2);
+    expect(rotated.members.get(bob.userId)).toMatchObject(was);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+    // Sealed to the old box key that chain names: Bob reads it with his
+    // previous keys, and the first vault's with his new ones.
+    const asBob = await loadVaultKeys(bob.api, bob, second, t.bob.ring.pinFor(second));
+    expect(asBob.awaitingRekey).toBe(true);
+    expect(asBob.epochs.get(2)).toEqual(rotated.epochs.get(2));
+    const inFirst = await loadVaultKeys(bob.api, bob, t.vaultId, t.bob.ring.pinFor(t.vaultId));
+    expect(inFirst.awaitingRekey).toBe(false);
+    expect(inFirst.epochs.get(2)).toEqual(first.epochs.get(2));
+
+    // Once: later rotations of the first vault, here or on another owner
+    // device reading the advanced pin, raise no notice.
+    const again: KeyNotice[] = [];
+    await rotateEpoch(owner.api, owner, t.keyring, first, again);
+    const phone = await newDevice(t.user, "Owner phone");
+    const phoneRing = await Keyring.load(phone.account.api, phone.account);
+    await rotateEpoch(phone.account.api, phone.account, phoneRing, await memberKeys(phone, phoneRing, t.vaultId), again);
+    expect(again).toEqual([]);
+  });
+
+  it("two rekeys in a row move the pin once and keep the keys between", async () => {
+    const { t, owner, bob, was } = await rekeyedInOne();
+    const middle = memberOf(bob);
+    await bob.replaceKeys("bob's new password", "bob's newest password");
+    const entry = rekeyRecord(await headRecord(owner.api, t.vaultId), middle, memberOf(bob), "reader", bob.keys, owner.keys);
+    await owner.api.appendMembership(t.vaultId, entry);
+
+    const notices: KeyNotice[] = [];
+    await rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
+    const now = memberKeysOf(bob);
+    expect(notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    const between = { boxPublic: middle.boxPublic, signPublic: middle.signPublic };
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject({ ...now, via: "chain", previous: [was, between] });
+  });
+
+  it("a pin moved forward goes back when its save fails, and the notice comes again", async () => {
+    const { t, owner, bob, was, now } = await rekeyedInOne();
+    let failing = true;
+    const flaky = hostile(owner.api, {
+      intercept: (method, path) =>
+        failing && method === "PUT" && path === "/me/keyring"
+          ? new Response(JSON.stringify({ error: "internal" }), { status: 500, headers: { "Content-Type": "application/json" } })
+          : undefined,
+    });
+    const ring = await Keyring.load(flaky, owner);
+    const notices: KeyNotice[] = [];
+    await expect(rotateEpoch(owner.api, owner, ring, await t.ownerKeys(), notices)).rejects.toBeInstanceOf(SyncApiError);
+    expect(notices).toEqual([]);
+    expect(ring.pins.get(bob.userId)).toEqual(t.keyring.pins.get(bob.userId));
+    expect(ring.pins.get(bob.userId)).toMatchObject(was);
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+
+    failing = false;
+    await rotateEpoch(owner.api, owner, ring, await t.ownerKeys(), notices);
+    expect(notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    expect((await Keyring.load(owner.api, owner)).pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+  });
+
+  it("a notice is kept when the check after its save throws", async () => {
+    const { t, owner, bob, was, now } = await rekeyedInOne();
+    // Another owner device holds other keys for Alice, saved after this
+    // keyring was loaded: the merge brings them in.
+    const phone = await Keyring.load(owner.api, owner);
+    pinOther(phone, t.alice.userId, { boxPublic: randomBytes(32), signPublic: randomBytes(32) });
+    await phone.save();
+    const notices: KeyNotice[] = [];
+    const refused = rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
+    await expect(refused).rejects.toMatchObject({ name: "KeyChangedError", userId: t.alice.userId });
+    expect(notices).toEqual([{ userId: bob.userId, old: was, new: now, at: expect.any(Number) }]);
+    expect((await Keyring.load(owner.api, owner)).pins.get(bob.userId)).toMatchObject({ ...now, previous: [was] });
+  });
+
+  it("an unrelated key change still throws KeyChangedError", async () => {
+    // A rekey from keys other than the pinned ones.
+    const { t, owner, bob, now } = await rekeyedInOne();
+    const other = { boxPublic: randomBytes(32), signPublic: randomBytes(32) };
+    pinOther(t.keyring, bob.userId, other);
+    const notices: KeyNotice[] = [];
+    const refused = rotateEpoch(owner.api, owner, t.keyring, await t.ownerKeys(), notices);
+    await expect(refused).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(refused).rejects.toMatchObject({ userId: bob.userId, keys: now });
+    expect(notices).toEqual([]);
+    expect(t.keyring.pins.get(bob.userId)).toMatchObject(other);
+    expect(t.keyring.pins.get(bob.userId)!.previous).toBeUndefined();
+    expect(await epochRecords(owner.api, t.vaultId)).toHaveLength(1);
+
+    // New keys without a rekey: removed, then added again with them.
+    const u = await team();
+    const owner2 = u.owner.account;
+    const alice = u.alice.d.account;
+    const was = memberKeysOf(alice);
+    await alice.replaceKeys("engine test password", "alice's new password");
+    const after = await removeMember(owner2.api, owner2, u.keyring, await u.ownerKeys(), alice.userId, []);
+    await addMember(owner2, u.vaultId, after.epochs, alice, "editor");
+    const changed = rotateEpoch(owner2.api, owner2, u.keyring, await u.ownerKeys(), []);
+    await expect(changed).rejects.toBeInstanceOf(KeyChangedError);
+    await expect(changed).rejects.toMatchObject({ userId: alice.userId, keys: memberKeysOf(alice) });
+    expect(u.keyring.pins.get(alice.userId)).toMatchObject(was);
+    expect(u.keyring.pins.get(alice.userId)!.previous).toBeUndefined();
+  });
+
+  it("an own vault waiting for its own rekey keeps the old key's pin and loads", async () => {
+    const { owner, user, vaultId, keyring } = await ownerVault();
+    await owner.engine?.stop();
+    owner.engine = null;
+    await verifyListedVaults(owner.account.api, owner.account, keyring);
+    const oldPin = self(owner.account);
+    expect(keyring.pinFor(vaultId)).toEqual(oldPin);
+
+    await owner.account.replaceKeys(user.password, "the owner's new password");
+    // The keyring, saved under the old keys, opens and keeps the pin.
+    const ring = await Keyring.load(owner.account.api, owner.account);
+    expect(ring.pinFor(vaultId)).toEqual(oldPin);
+    const listed = (await verifyListedVaults(owner.account.api, owner.account, ring)).find((v) => v.summary.id === vaultId)!;
+    expect(listed.keys).toMatchObject({ role: "owner", awaitingRekey: true });
+    expect(ring.pinFor(vaultId)).toEqual(oldPin);
+    const { keys } = await loadEngineKeys(owner.account.api, owner.account, vaultId, ring, undefined, []);
+    expect(keys).toMatchObject({ role: "owner", awaitingRekey: true });
+    expect((await Keyring.load(owner.account.api, owner.account)).pinFor(vaultId)).toEqual(oldPin);
   });
 });

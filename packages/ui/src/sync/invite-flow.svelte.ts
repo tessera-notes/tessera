@@ -22,11 +22,15 @@ import {
   SyncApiError,
   type InviteRole,
   type Keyring,
+  type PublicKeys,
 } from "@tessera-notes/sync";
 import type { TesseraApp } from "../app.svelte";
 import type { Platform } from "../platform";
 import { loadConnection } from "./idb-sync-state";
-import { loadKeyring, type KeyringSaveResult } from "./keyring-tools";
+import { loadKeyring, namesOtherOwner, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
+
+export const OTHER_OWNER =
+  "This invite says the vault now belongs to someone else. Ask the person you know as its owner whether they handed it over, and for a new invite from them.";
 import { describeError } from "./sync-controller.svelte";
 
 export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "share-files" | "error";
@@ -70,6 +74,9 @@ export class InviteFlow {
   message = $state("");
   recoveryWords = $state.raw<string[] | null>(null);
   busy = $state(false);
+  /** The owner's keys in the invite differ from the pinned ones: the user
+   * may trust them once they compared the safety code with the owner. */
+  changed = $state.raw<{ userId: string; keys: PublicKeys; vaultId?: string } | null>(null);
 
   private link: string | null = null;
   /** Bumped on every start and close: work for an older link stops. */
@@ -99,6 +106,7 @@ export class InviteFlow {
     this.message = "";
     this.recoveryWords = null;
     this.busy = false;
+    this.changed = null;
     this.link = null;
     this.account = null;
     this.keyring = null;
@@ -111,7 +119,11 @@ export class InviteFlow {
   }
 
   private fail(e: unknown) {
-    this.link = null;
+    // Kept for changed owner keys only, to read the invite again once the
+    // user confirms them; dropped on close like any other.
+    if (e instanceof KeyChangedError && e.keys && !namesOtherOwner(this.keyring, e.userId, e.vaultId)) {
+      this.changed = { userId: e.userId, keys: e.keys, ...(e.vaultId && { vaultId: e.vaultId }) };
+    } else this.link = null;
     this.error = this.explain(e);
     this.step = "error";
     this.busy = false;
@@ -119,6 +131,7 @@ export class InviteFlow {
 
   private explain(e: unknown): string {
     if (e instanceof InviteError) return e.message;
+    if (e instanceof KeyChangedError && namesOtherOwner(this.keyring, e.userId, e.vaultId)) return OTHER_OWNER;
     if (e instanceof KeyChangedError) {
       const pinned = this.keyring?.pins.get(e.userId);
       const now = e.keys ? safetyCode(e.keys.boxPublic, e.keys.signPublic) : this.vault?.ownerCode;
@@ -128,7 +141,10 @@ export class InviteFlow {
       ]
         .filter(Boolean)
         .join(" ");
-      return `The owner's keys in this invite differ from the ones pinned for them earlier, so nothing was accepted.${codes ? ` ${codes}` : ""} Compare safety codes with the owner and ask for a new invite.`;
+      const check = e.keys
+        ? 'Compare the safety code in this invite with the owner, in person or on a call. If it matches, choose "I checked the new safety code with them" to trust their new keys and read the invite again.'
+        : "Compare safety codes with the owner, in person or on a call.";
+      return `The owner's keys in this invite differ from the ones pinned for them earlier, so nothing was accepted.${codes ? ` ${codes}` : ""} ${check}`;
     }
     return describeError(e);
   }
@@ -210,6 +226,31 @@ export class InviteFlow {
 
   private async persist(account: SyncAccount) {
     if (this.platform.secrets) await account.save(this.platform.secrets);
+  }
+
+  /** The user compared the owner's new safety code with them: pin the
+   * owner's keys from the invite (and its vault's owner), then read the
+   * invite again. */
+  async confirmChangedKeys(): Promise<void> {
+    const changed = this.changed;
+    const account = this.account;
+    if (!changed || !account || !this.link || this.step !== "error") return;
+    this.busy = true;
+    const generation = this.generation;
+    try {
+      const keyring = await loadKeyring(account, (r) => this.conflicts.push(r));
+      if (generation !== this.generation) return;
+      await pinConfirmedKeys(keyring, changed.userId, changed.keys, changed.vaultId);
+    } catch (e) {
+      if (generation !== this.generation) return;
+      this.busy = false;
+      this.error = this.explain(e);
+      return;
+    }
+    if (generation !== this.generation) return;
+    this.changed = null;
+    this.error = null;
+    await this.preview();
   }
 
   /** After sign-up, once the user saved the recovery words. */

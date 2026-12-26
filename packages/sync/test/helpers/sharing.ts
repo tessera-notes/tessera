@@ -7,12 +7,16 @@ import { SyncAccount } from "../../src/account";
 import { SyncApi } from "../../src/api";
 import { b64u, canonicalJson, encrypt, randomBytes, randomId, seal, sha256, sign, type UserKeys } from "../../src/crypto";
 import type { KeysResponse, VaultSummary } from "../../src/protocol";
+import { acceptanceRecord } from "../../src/sharing";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
+  KEYCHANGE_DOMAIN,
   MEMBERSHIP_DOMAIN,
   type EpochRecord,
   type GrantRecord,
+  type KeyChangeRecord,
   type MembershipRecord,
   type Role,
 } from "../../src/records";
@@ -32,13 +36,30 @@ export interface MemberKeys {
   userId: string;
   boxPublic: Uint8Array;
   signPublic: Uint8Array;
+  /** The member's next-key commitment, carried by `create` and `add`. */
+  nextSignHash?: string;
+  /** The member's sign key, when the test holds it: an `add` committing a
+   * next key embeds an acceptance signed with it. */
+  signPrivate?: Uint8Array;
 }
 
 export const memberOf = (a: SyncAccount): MemberKeys => ({
   userId: a.userId,
   boxPublic: a.keys.boxPublic,
   signPublic: a.keys.signPublic,
+  ...(a.nextSignHash && { nextSignHash: a.nextSignHash }),
+  signPrivate: a.keys.signPrivate,
 });
+
+type Acceptance = NonNullable<MembershipRecord["acceptance"]>;
+
+/** The acceptance `member` signs for `inviteId` (any id for a chain the
+ * server never sees), or undefined without a commitment. */
+export function signedAcceptance(vaultId: string, member: MemberKeys, inviteId = randomId()): Acceptance | undefined {
+  if (!member.nextSignHash || !member.signPrivate) return undefined;
+  const record = acceptanceRecord(vaultId, inviteId, member.userId, member, member.nextSignHash);
+  return { record, signature: b64u(sign(ACCEPTANCE_DOMAIN, record, member.signPrivate)) };
+}
 
 let users = 0;
 
@@ -58,14 +79,17 @@ export async function headRecord(api: SyncApi, vaultId: string): Promise<Members
   return [...k.membership].sort((a, b) => b.version - a.version)[0]!.record;
 }
 
-/** Build the record that follows `prev`, signed with `signer`. */
+/** Build the record that follows `prev`, signed with `signer`. An `add`
+ * committing a next key embeds `acceptance`, or one `member` signs. */
 export function nextRecord(
   prev: MembershipRecord,
   op: MembershipRecord["op"],
   member: MemberKeys,
   role: Role,
   signer: UserKeys,
+  acceptance?: Acceptance,
 ): { version: number; record: MembershipRecord; signature: string } {
+  const embedded = op === "add" ? (acceptance ?? signedAcceptance(prev.vaultId, member)) : undefined;
   const record: MembershipRecord = {
     vaultId: prev.vaultId,
     version: prev.version + 1,
@@ -75,8 +99,106 @@ export function nextRecord(
     role,
     boxPublic: b64u(member.boxPublic),
     signPublic: b64u(member.signPublic),
+    ...((op === "create" || op === "add") && member.nextSignHash && { nextSignHash: member.nextSignHash }),
+    ...(embedded && { acceptance: embedded }),
   };
   return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
+}
+
+type Entry = { version: number; record: MembershipRecord; signature: string };
+
+/** Sign a membership record with `signer`, as an entry of the chain. */
+export function signedEntry(record: MembershipRecord, signer: Pick<UserKeys, "signPrivate">): Entry {
+  return { version: record.version, record, signature: b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate)) };
+}
+
+/** A member's key-change request, signed with `signer`. */
+export function keyChangeRequest(
+  record: KeyChangeRecord,
+  signer: Pick<UserKeys, "signPrivate">,
+): { record: KeyChangeRecord; signature: string } {
+  return { record, signature: b64u(sign(KEYCHANGE_DOMAIN, record, signer.signPrivate)) };
+}
+
+/** Build the `rekey` that follows `prev`, signed by `owner` (the owner as of
+ * `prev`). `old` is the member as the chain names it, `now` its new keys and
+ * commitment. The embedded request reveals `nextKey` and is signed with it;
+ * `edit` changes the request before it is signed. */
+export function rekeyRecord(
+  prev: MembershipRecord,
+  old: MemberKeys,
+  now: MemberKeys,
+  role: Role,
+  nextKey: Pick<UserKeys, "signPublic" | "signPrivate">,
+  owner: Pick<UserKeys, "signPrivate">,
+  edit?: (request: KeyChangeRecord) => void,
+): Entry {
+  const request: KeyChangeRecord = {
+    vaultId: prev.vaultId,
+    userId: old.userId,
+    kind: "rekey",
+    oldSignPublic: b64u(old.signPublic),
+    nextSignPublic: b64u(nextKey.signPublic),
+    newBoxPublic: b64u(now.boxPublic),
+    newSignPublic: b64u(now.signPublic),
+    ...(now.nextSignHash && { newNextSignHash: now.nextSignHash }),
+    reason: "lost-device",
+    at: Date.now(),
+  };
+  edit?.(request);
+  const record: MembershipRecord = {
+    vaultId: prev.vaultId,
+    version: prev.version + 1,
+    prev: recordHash(MEMBERSHIP_DOMAIN, prev),
+    op: "rekey",
+    userId: old.userId,
+    role,
+    boxPublic: b64u(now.boxPublic),
+    signPublic: b64u(now.signPublic),
+    ...(now.nextSignHash && { nextSignHash: now.nextSignHash }),
+    request: keyChangeRequest(request, nextKey),
+  };
+  return signedEntry(record, owner);
+}
+
+/** Build the `commit-next` that follows `prev`, signed by `owner`: `member`
+ * with its keys unchanged, committing to `nextSignHash`, optionally with the
+ * member's embedded request. */
+export function commitNextRecord(
+  prev: MembershipRecord,
+  member: MemberKeys,
+  role: Role,
+  nextSignHash: string,
+  owner: Pick<UserKeys, "signPrivate">,
+  request?: { record: KeyChangeRecord; signature: string },
+): Entry {
+  const record: MembershipRecord = {
+    vaultId: prev.vaultId,
+    version: prev.version + 1,
+    prev: recordHash(MEMBERSHIP_DOMAIN, prev),
+    op: "commit-next",
+    userId: member.userId,
+    role,
+    boxPublic: b64u(member.boxPublic),
+    signPublic: b64u(member.signPublic),
+    nextSignHash,
+    ...(request && { request }),
+  };
+  return signedEntry(record, owner);
+}
+
+/** A member's `commit-next` request for `nextSignHash`, signed with the
+ * member's chain key `signer`. */
+export function commitNextRequest(
+  vaultId: string,
+  member: MemberKeys,
+  nextSignHash: string,
+  signer: Pick<UserKeys, "signPrivate">,
+): { record: KeyChangeRecord; signature: string } {
+  return keyChangeRequest(
+    { vaultId, userId: member.userId, kind: "commit-next", oldSignPublic: b64u(member.signPublic), nextSignHash, at: Date.now() },
+    signer,
+  );
 }
 
 /** Append a membership record signed by `owner`; returns its version. */
@@ -86,8 +208,9 @@ export async function appendRecord(
   op: MembershipRecord["op"],
   member: MemberKeys,
   role: Role,
+  acceptance?: Acceptance,
 ): Promise<number> {
-  const entry = nextRecord(await headRecord(owner.api, vaultId), op, member, role, owner.keys);
+  const entry = nextRecord(await headRecord(owner.api, vaultId), op, member, role, owner.keys, acceptance);
   await owner.api.appendMembership(vaultId, entry);
   return entry.version;
 }
@@ -101,14 +224,24 @@ export async function invite(owner: SyncAccount, vaultId: string, role: "editor"
 }
 
 /** Accept an invite with the invitee's real keys, sealing each epoch key to
- * itself. The server does not check the MAC, so it is random. */
-export async function accept(invitee: SyncAccount, inviteId: string, epochKeys: Map<number, Uint8Array>): Promise<void> {
+ * itself, and return the signed acceptance sent with a commitment. The
+ * server does not check the MAC, so it is random. */
+export async function accept(
+  invitee: SyncAccount,
+  inviteId: string,
+  epochKeys: Map<number, Uint8Array>,
+  vaultId: string,
+): Promise<Acceptance | undefined> {
+  const acceptance = signedAcceptance(vaultId, memberOf(invitee), inviteId);
   await invitee.api.acceptInvite(inviteId, {
     boxPublic: b64u(invitee.keys.boxPublic),
     signPublic: b64u(invitee.keys.signPublic),
+    ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
+    ...(acceptance && { acceptanceSignature: acceptance.signature }),
     mac: b64u(randomBytes(32)),
     envelopes: [...epochKeys].map(([epoch, key]) => ({ epoch, sealed: b64u(seal(key, invitee.keys.boxPublic)) })),
   });
+  return acceptance;
 }
 
 export function grantRecord(
@@ -153,8 +286,8 @@ export async function addMember(
   invitee: SyncAccount,
   role: "editor" | "reader",
 ): Promise<number> {
-  await accept(invitee, await invite(owner, vaultId, role), epochKeys);
-  const version = await appendRecord(owner, vaultId, "add", memberOf(invitee), role);
+  const acceptance = await accept(invitee, await invite(owner, vaultId, role), epochKeys, vaultId);
+  const version = await appendRecord(owner, vaultId, "add", memberOf(invitee), role, acceptance);
   await grant(owner, vaultId, memberOf(invitee), version, epochKeys);
   return version;
 }
@@ -204,6 +337,7 @@ export async function createLegacyVault(owner: SyncAccount, name: string): Promi
     role: "owner",
     boxPublic: b64u(owner.keys.boxPublic),
     signPublic: b64u(owner.keys.signPublic),
+    ...(owner.nextSignHash && { nextSignHash: owner.nextSignHash }),
   };
   const epoch: EpochRecord = { vaultId, epoch: 1, members: [owner.userId], envelopeHashes: { [owner.userId]: envelopeHash(sealed) } };
   await owner.api.createVault({

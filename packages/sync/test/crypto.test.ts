@@ -7,17 +7,24 @@ import {
   deriveAccountKeys,
   encrypt,
   fromB64u,
+  hashNextKey,
   newAccount,
   openSealed,
   randomId,
   recoveryKeyFromWords,
   recoveryWordsFromKey,
+  recoveryWrapKey,
+  rewrapForPassword,
   seal,
   sha256,
   sign,
   unlockPrivateKeys,
   unlockWithRecovery,
+  unwrapNextKey,
+  unwrapPreviousKeys,
   verify,
+  wrapNextKey,
+  wrapPreviousKeys,
 } from "../src/crypto";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
@@ -46,6 +53,68 @@ describe("account keys", () => {
     const viaRecovery = unlockWithRecovery(fromB64u(signup.encPrivateRecovery), recoveryKeyFromWords(recoveryWords));
     expect(hex(viaRecovery.signPrivate)).toBe(hex(keys.signPrivate));
     expect(() => unlockPrivateKeys(fromB64u(signup.encPrivateMaster), new Uint8Array(32))).toThrow(DecryptError);
+  });
+});
+
+describe("next and previous keys", () => {
+  it("wrapNextKey round-trips and refuses another master key", async () => {
+    const { next } = await newAccount("next key password");
+    const masterKey = new Uint8Array(32).fill(3);
+    const data = wrapNextKey(next.signPrivate, masterKey);
+    const got = unwrapNextKey(data, masterKey);
+    expect(hex(got.signPrivate)).toBe(hex(next.signPrivate));
+    expect(hex(got.signPublic)).toBe(hex(next.signPublic));
+    expect(() => unwrapNextKey(data, new Uint8Array(32))).toThrow(DecryptError);
+    // The AD keeps it apart from the other wrapped blobs: decryption itself
+    // fails under any other AD (not just the size check after it), and a
+    // previous-keys blob does not open as a next key.
+    expect(hex(decrypt(masterKey, data, "tessera-next-key-v1"))).toBe(hex(next.signPrivate));
+    for (const ad of ["tessera-previous-keys-v1", "tessera-next-key-v2", ""]) {
+      expect(() => decrypt(masterKey, data, ad)).toThrow(DecryptError);
+    }
+    expect(() => unwrapPreviousKeys(data, masterKey)).toThrow(DecryptError);
+    const { keys } = await newAccount("other keys");
+    const previous = wrapPreviousKeys([keys], masterKey);
+    expect(() => decrypt(masterKey, previous, "tessera-next-key-v1")).toThrow(DecryptError);
+    expect(() => unwrapNextKey(previous, masterKey)).toThrow(DecryptError);
+  });
+
+  it("previous keys round-trip in order", async () => {
+    const { keys: a } = await newAccount("first keys");
+    const { keys: b } = await newAccount("second keys");
+    const key = new Uint8Array(32).fill(5);
+    const data = wrapPreviousKeys([a, b], key);
+    expect(data.length).toBe(24 + 2 * 96 + 16);
+    const got = unwrapPreviousKeys(data, key);
+    expect(got.map((k) => Object.values(k).map(hex))).toEqual(
+      [a, b].map((k) => [k.boxPrivate, k.boxPublic, k.signPrivate, k.signPublic].map(hex)),
+    );
+    expect(() => unwrapPreviousKeys(data, new Uint8Array(32))).toThrow(DecryptError);
+    expect(() => unwrapPreviousKeys(encrypt(key, new Uint8Array(97), "tessera-previous-keys-v1"), key)).toThrow(DecryptError);
+    expect(() => wrapPreviousKeys([], key)).toThrow();
+  });
+
+  it("newAccount commits to its next key", async () => {
+    const { signup, next, keys, recoveryWords } = await newAccount("committing password");
+    expect(signup.nextSignHash).toBe(hashNextKey(next.signPublic));
+    expect(signup.nextSignHash).toBe(b64u(sha256(next.signPublic)));
+    expect(hex(next.signPublic)).not.toBe(hex(keys.signPublic));
+    const { masterKey } = await deriveAccountKeys("committing password", fromB64u(signup.kdfSalt));
+    expect(hex(unwrapNextKey(fromB64u(signup.encNextKey), masterKey).signPublic)).toBe(hex(next.signPublic));
+    const recovery = recoveryWrapKey(recoveryKeyFromWords(recoveryWords));
+    expect(hex(unwrapNextKey(fromB64u(signup.encNextKeyRecovery), recovery).signPublic)).toBe(hex(next.signPublic));
+  });
+
+  it("rewraps the next and previous keys under a new password only when given", async () => {
+    const { keys, next } = await newAccount("old password");
+    const plain = await rewrapForPassword(keys, "new password");
+    expect(plain.encNextKey).toBeUndefined();
+    expect(plain.encPreviousKeys).toBeUndefined();
+    expect((await rewrapForPassword(keys, "new password", { previous: [] })).encPreviousKeys).toBeUndefined();
+    const full = await rewrapForPassword(keys, "new password", { next, previous: [keys] });
+    const { masterKey } = await deriveAccountKeys("new password", fromB64u(full.kdfSalt));
+    expect(hex(unwrapNextKey(fromB64u(full.encNextKey!), masterKey).signPrivate)).toBe(hex(next.signPrivate));
+    expect(unwrapPreviousKeys(fromB64u(full.encPreviousKeys!), masterKey).map((k) => hex(k.boxPrivate))).toEqual([hex(keys.boxPrivate)]);
   });
 });
 

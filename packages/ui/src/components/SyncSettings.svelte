@@ -2,7 +2,8 @@
   import type { DeviceInfo } from "@tessera-notes/sync";
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
-  import type { RemoteVault } from "../sync/sync-controller.svelte";
+  import { KEYS_UNSAVED, type RemoteVault } from "../sync/sync-controller.svelte";
+  import LostDeviceModal from "./LostDeviceModal.svelte";
   import SyncChoices from "./SyncChoices.svelte";
   import SyncMembers from "./SyncMembers.svelte";
 
@@ -18,7 +19,23 @@
   let vaultName = $state(untrack(() => app.name));
   let remote = $state.raw<RemoteVault[] | null>(null);
   let devices = $state.raw<DeviceInfo[] | null>(null);
+  /** The device the "I lost this device" flow is open for, or "any" for
+   * the account-level "I lost a device" (a device signed out already is
+   * no longer listed). */
+  let lost = $state.raw<DeviceInfo | "any" | null>(null);
   let inviteLink = $state("");
+  let protectPassword = $state("");
+
+  async function protect(e: Event) {
+    e.preventDefault();
+    await sync.protectAccount(protectPassword);
+    protectPassword = "";
+  }
+
+  async function closeLost() {
+    lost = null;
+    await loadDevices();
+  }
 
   function join(e: Event) {
     e.preventDefault();
@@ -62,7 +79,10 @@
     Notes are encrypted on this device before they leave it. The server cannot read your notes, file names or folder names.
   </p>
 
-  {#if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+  {#if sync.keysUnsaved}
+    <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}
+      <button disabled={sync.busy} onclick={() => void sync.saveNewKeys()}>Try again</button></div>
+  {:else if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
 
   <form class="setting-item sync-join" onsubmit={join}>
     <div class="setting-item-info"><div class="setting-item-name">Join a shared vault</div>
@@ -100,7 +120,7 @@
       <div class="setting-item"><div class="setting-item-info"></div><div class="setting-item-control">
         <button class="mod-cta sync-submit" type="submit" disabled={sync.busy}>{sync.busy ? "Working..." : mode === "signup" ? "Create account" : "Log in"}</button></div></div>
     </form>
-  {:else if sync.recoveryWords}
+  {:else if sync.recoveryWords && !lost}
     <div class="sync-recovery">
       <div class="setting-item-name">Your recovery key</div>
       <p>Write these 24 words down and keep them somewhere safe. If you forget your password, they are the only way to get your notes back. Nobody else, not even the server's owner, can recover them for you.</p>
@@ -116,6 +136,17 @@
         <div class="setting-item-description">{sync.serverUrl}</div></div>
       <div class="setting-item-control"><button onclick={() => void sync.logOut()}>Log out</button></div>
     </div>
+
+    {#if sync.nextKeyMissing}
+      <form class="setting-item sync-protect" onsubmit={protect}>
+        <div class="setting-item-info"><div class="setting-item-name">Protect your account against a lost device</div>
+          <div class="setting-item-description">Enter your password once. This prepares the key that lets you cut off a lost or stolen device later.</div></div>
+        <div class="setting-item-control">
+          <input name="protectPassword" type="password" autocomplete="current-password" bind:value={protectPassword} aria-label="Password" required />
+          <button class="mod-cta" type="submit" disabled={sync.busy}>Protect</button>
+        </div>
+      </form>
+    {/if}
 
     {#if sync.connection}
       <div class="sync-connected">
@@ -161,6 +192,11 @@
     {/if}
 
     <div class="setting-item setting-item-heading"><div class="setting-item-name">Devices</div></div>
+    <div class="setting-item sync-lost-any">
+      <div class="setting-item-info"><div class="setting-item-name">Lost or stolen device</div>
+        <div class="setting-item-description">Replaces your keys and password, so the device can no longer read what is written from now on or make changes as you, even if it was signed out already.</div></div>
+      <div class="setting-item-control"><button class="mod-warning" onclick={() => (lost = "any")}>I lost a device</button></div>
+    </div>
     {#if devices === null}
       <button onclick={loadDevices}>Show devices</button>
     {:else}
@@ -168,9 +204,14 @@
         <div class="setting-item sync-device">
           <div class="setting-item-info"><div class="setting-item-name">{d.name}{d.current ? " (this device)" : ""}</div>
             <div class="setting-item-description">{d.platform}, last seen {new Date(d.lastSeen).toLocaleString()}</div></div>
-          {#if !d.current}<div class="setting-item-control"><button onclick={async () => { await sync.signOutDevice(d.id); await loadDevices(); }}>Sign out</button></div>{/if}
+          {#if !d.current}<div class="setting-item-control">
+            <button onclick={async () => { await sync.signOutDevice(d.id); await loadDevices(); }}>Sign out</button>
+            <button class="mod-warning" onclick={() => (lost = d)}>I lost this device</button>
+          </div>{/if}
         </div>
       {/each}
+      <p class="setting-item-description">Signing a device out ends its session only. If a device was lost or stolen, choose "I lost this device": it also replaces your keys, so the device can no longer read what is written from now on or make changes as you.</p>
     {/if}
+    {#if lost}<LostDeviceModal {app} device={lost === "any" ? undefined : lost} onclose={() => void closeLost()} />{/if}
   {/if}
 </div>

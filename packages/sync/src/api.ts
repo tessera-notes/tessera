@@ -15,14 +15,19 @@ import type {
   DeviceInput,
   InviteInfo,
   InviteSummary,
+  KeyChangeRequest,
   KeyringBlob,
   KeysResponse,
   LoginResponse,
   Me,
   MemberInfo,
+  NextKeyRequest,
   PasswordRequest,
+  PostKeyChangeRequest,
   PutGrantRequest,
   RemoteChange,
+  ReplaceKeysRequest,
+  SecretsResponse,
   SignupRequest,
   SignupResponse,
   VaultSummary,
@@ -199,6 +204,21 @@ export class SyncApi {
     return this.empty("POST", "/auth/password", req);
   }
 
+  /** The account's wrapped next and previous keys; needs the password. */
+  secrets(authKey: Uint8Array): Promise<SecretsResponse> {
+    return this.json("POST", "/auth/secrets", { authKey: b64u(authKey) });
+  }
+
+  /** Register a first next key; 409 `already_set` when there is one. */
+  setNextKey(body: NextKeyRequest): Promise<void> {
+    return this.empty("POST", "/auth/next-key", body);
+  }
+
+  /** Replace every account key and the password; signs out other devices. */
+  replaceKeys(body: ReplaceKeysRequest): Promise<void> {
+    return this.empty("POST", "/auth/keys", body);
+  }
+
   me(): Promise<Me> {
     return this.json("GET", "/me");
   }
@@ -285,6 +305,20 @@ export class SyncApi {
 
   acceptInvite(inviteId: string, req: AcceptInviteRequest): Promise<void> {
     return this.empty("POST", `/invites/${enc(inviteId)}/accept`, req);
+  }
+
+  /** The members' pending key changes, oldest first (owner only). */
+  keyChanges(vaultId: string): Promise<KeyChangeRequest[]> {
+    return this.json("GET", `/vaults/${enc(vaultId)}/key-changes`);
+  }
+
+  /** Ask the owner to record a key change; replaces any earlier request. */
+  postKeyChange(vaultId: string, body: PostKeyChangeRequest): Promise<void> {
+    return this.empty("POST", `/vaults/${enc(vaultId)}/key-changes`, body);
+  }
+
+  deleteKeyChange(vaultId: string, userId: string): Promise<void> {
+    return this.empty("DELETE", `/vaults/${enc(vaultId)}/key-changes/${enc(userId)}`);
   }
 
   getKeyring(): Promise<KeyringBlob> {

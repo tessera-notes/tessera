@@ -90,6 +90,9 @@
           <div class="setting-item-description">
             {ROLE[m.role]}{#if m.safetyCode}, safety code <span class="sync-safety-code">{m.safetyCode}</span>{:else}: the owner's device adds them on its next sync{/if}
           </div>
+          {#if sync.keyNotices.some((n) => n.userId === m.userId)}
+            <div class="setting-item-description sync-member-key-changed">Changed keys after losing a device. Compare the new safety code with them{view.isOwner && !m.self ? ", and remove them if the change was not theirs" : ""}.</div>
+          {/if}
         </div>
         {#if view.isOwner && !m.self && m.role !== "owner" && m.role !== "pending"}
           <div class="setting-item-control">

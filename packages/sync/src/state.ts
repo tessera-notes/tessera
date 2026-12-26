@@ -54,9 +54,10 @@ export interface VaultSyncState {
   localOnly?: string[];
   /** Changes rejected here, oldest first (at most `MAX_REJECTED`). */
   rejected?: RejectedChange[];
-  /** The highest membership version and epoch verified for the vault: keys
-   * from the server behind either are refused. */
-  chainHead?: { membershipVersion: number; epoch: number };
+  /** The highest membership version and epoch verified for the vault, and
+   * the hash of the record at that version: keys from the server behind
+   * either, or with another record there, are refused. */
+  chainHead?: { membershipVersion: number; epoch: number; headHash?: string };
 }
 
 export interface SyncState {

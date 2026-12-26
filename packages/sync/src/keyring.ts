@@ -15,6 +15,7 @@ import {
   fromB64u,
   sha256,
   sodiumReady,
+  type UserKeys,
 } from "./crypto";
 import type { Role } from "./records";
 import type { OwnerPin } from "./vault-keys";
@@ -30,12 +31,38 @@ export interface Pin extends PublicKeys {
   via: PinSource;
   /** When it was pinned, in ms. */
   at: number;
+  /** The user's earlier keys, oldest first, each replaced by a verified
+   * `rekey`. A chain still naming one waits for its owner to record the
+   * change; none of them ever becomes current again. Absent when empty. */
+  previous?: PublicKeys[];
+  /** The next-key commitment (b64u) a verified chain named with these keys,
+   * once one was seen: a `rekey` from them is followed only when it
+   * reveals this commitment's key. */
+  nextSignHash?: string;
+  /** The keys a verified `rekey` last moved this pin from: its notice's old
+   * keys, the same on every device. */
+  movedFrom?: PublicKeys;
+}
+
+/** A pinned user's keys moved forward through a verified `rekey`: shown once
+ * per change. */
+export interface KeyNotice {
+  userId: string;
+  old: PublicKeys;
+  new: PublicKeys;
+  /** When the pin moved, in ms. */
+  at: number;
 }
 
 /** An invitee's keys whose MAC an owner device verified, recorded before
  * it appends their `add` record so that any owner device can finish. */
 export interface AcceptedKeys extends PublicKeys {
   userId: string;
+  /** The invitee's next-key commitment (b64u), when the account had one. */
+  nextSignHash?: string;
+  /** With a commitment: the invitee's signature (b64u) of its acceptance,
+   * which the `add` embeds. */
+  acceptanceSignature?: string;
 }
 
 export interface InviteSecret {
@@ -56,6 +83,8 @@ export class KeyChangedError extends Error {
   constructor(
     readonly userId: string,
     readonly keys?: PublicKeys,
+    /** The vault whose owner pin disagrees as well, for an invite's owner. */
+    readonly vaultId?: string,
   ) {
     super("This user's keys differ from the ones pinned earlier");
     this.name = "KeyChangedError";
@@ -97,19 +126,66 @@ const te = new TextEncoder();
 const sameKeys = (a: PublicKeys, b: PublicKeys) =>
   equalBytes(a.boxPublic, b.boxPublic) && equalBytes(a.signPublic, b.signPublic);
 
+const publicOnly = (k: PublicKeys): PublicKeys => ({ boxPublic: k.boxPublic, signPublic: k.signPublic });
+
+/** Whether `keys` are among the pin's earlier keys. */
+export const inHistory = (pin: Pin, keys: PublicKeys): boolean => (pin.previous ?? []).some((p) => sameKeys(p, keys));
+
+/** `list` without repeats, in first-seen order, and without `current`. */
+function history(list: PublicKeys[], current: PublicKeys): PublicKeys[] {
+  const out: PublicKeys[] = [];
+  for (const k of list) if (!sameKeys(k, current) && !out.some((o) => sameKeys(o, k))) out.push(publicOnly(k));
+  return out;
+}
+
+/** The pin with `previous` set, or left out when empty. */
+function withHistory(pin: Pin, previous: PublicKeys[]): Pin {
+  const out: Pin = {
+    boxPublic: pin.boxPublic,
+    signPublic: pin.signPublic,
+    via: pin.via,
+    at: pin.at,
+    ...(pin.nextSignHash !== undefined && { nextSignHash: pin.nextSignHash }),
+    ...(pin.movedFrom && { movedFrom: publicOnly(pin.movedFrom) }),
+  };
+  return previous.length > 0 ? { ...out, previous } : out;
+}
+
+/** The notice for the last change of a pin a verified chain moved forward,
+ * from the keys it moved from to its current ones; null for any other pin.
+ * Any device finds the same one in the keyring. */
+export function pinNotice(userId: string, pin: Pin): KeyNotice | null {
+  const old = pin.movedFrom ?? pin.previous?.at(-1);
+  if (pin.via !== "chain" || !old) return null;
+  return { userId, old: publicOnly(old), new: publicOnly(pin), at: pin.at };
+}
+
 interface Contents {
   pins: Map<string, Pin>;
   vaults: Map<string, OwnerPin>;
   invites: Map<string, InviteSecret>;
 }
 
+type EncodedKeys = { boxPublic: string; signPublic: string };
+
 interface Encoded {
-  pins: Record<string, { at: number; boxPublic: string; signPublic: string; via: PinSource }>;
+  pins: Record<
+    string,
+    {
+      at: number;
+      boxPublic: string;
+      movedFrom?: EncodedKeys;
+      nextSignHash?: string;
+      previous?: EncodedKeys[];
+      signPublic: string;
+      via: PinSource;
+    }
+  >;
   vaults: Record<string, { ownerId: string; ownerSignPublic: string }>;
   invites: Record<
     string,
     {
-      accepted?: { boxPublic: string; signPublic: string; userId: string };
+      accepted?: { acceptanceSignature?: string; boxPublic: string; nextSignHash?: string; signPublic: string; userId: string };
       expiresAt: number;
       revoking?: true;
       role: InviteSecret["role"];
@@ -132,7 +208,7 @@ interface Extras {
 
 const KNOWN = {
   top: ["invites", "pins", "vaults"],
-  pins: ["at", "boxPublic", "signPublic", "via"],
+  pins: ["at", "boxPublic", "movedFrom", "nextSignHash", "previous", "signPublic", "via"],
   vaults: ["ownerId", "ownerSignPublic"],
   invites: ["accepted", "expiresAt", "revoking", "role", "secret", "vaultId"],
 };
@@ -170,14 +246,34 @@ function fromRecord<A, B>(record: Record<string, A>, f: (a: A) => B): Map<string
   return new Map(Object.entries(record).map(([k, v]) => [k, f(v)]));
 }
 
+function encodePin(p: Pin): Encoded["pins"][string] {
+  return {
+    at: p.at,
+    boxPublic: b64u(p.boxPublic),
+    ...(p.movedFrom && { movedFrom: { boxPublic: b64u(p.movedFrom.boxPublic), signPublic: b64u(p.movedFrom.signPublic) } }),
+    ...(p.nextSignHash !== undefined && { nextSignHash: p.nextSignHash }),
+    ...(p.previous?.length && {
+      previous: p.previous.map((k) => ({ boxPublic: b64u(k.boxPublic), signPublic: b64u(k.signPublic) })),
+    }),
+    signPublic: b64u(p.signPublic),
+    via: p.via,
+  };
+}
+
 function encode(c: Contents, x: Extras = noExtras()): Encoded {
   return {
     ...x.top,
-    pins: mapValues(c.pins, x.pins, (p) => ({ at: p.at, boxPublic: b64u(p.boxPublic), signPublic: b64u(p.signPublic), via: p.via })),
+    pins: mapValues(c.pins, x.pins, encodePin),
     vaults: mapValues(c.vaults, x.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: b64u(v.ownerSignPublic) })),
     invites: mapValues(c.invites, x.invites, (i) => ({
       ...(i.accepted && {
-        accepted: { boxPublic: b64u(i.accepted.boxPublic), signPublic: b64u(i.accepted.signPublic), userId: i.accepted.userId },
+        accepted: {
+          ...(i.accepted.acceptanceSignature && { acceptanceSignature: i.accepted.acceptanceSignature }),
+          boxPublic: b64u(i.accepted.boxPublic),
+          ...(i.accepted.nextSignHash && { nextSignHash: i.accepted.nextSignHash }),
+          signPublic: b64u(i.accepted.signPublic),
+          userId: i.accepted.userId,
+        },
       }),
       expiresAt: i.expiresAt,
       ...(i.revoking && { revoking: true as const }),
@@ -190,7 +286,18 @@ function encode(c: Contents, x: Extras = noExtras()): Encoded {
 
 function decode(e: Encoded): Contents {
   return {
-    pins: fromRecord(e.pins, (p) => ({ at: p.at, via: p.via, boxPublic: fromB64u(p.boxPublic), signPublic: fromB64u(p.signPublic) })),
+    pins: fromRecord(e.pins, (p) => ({
+      at: p.at,
+      via: p.via,
+      boxPublic: fromB64u(p.boxPublic),
+      signPublic: fromB64u(p.signPublic),
+      ...(Array.isArray(p.previous) &&
+        p.previous.length > 0 && {
+          previous: p.previous.map((k) => ({ boxPublic: fromB64u(k.boxPublic), signPublic: fromB64u(k.signPublic) })),
+        }),
+      ...(typeof p.nextSignHash === "string" && { nextSignHash: p.nextSignHash }),
+      ...(p.movedFrom && { movedFrom: { boxPublic: fromB64u(p.movedFrom.boxPublic), signPublic: fromB64u(p.movedFrom.signPublic) } }),
+    })),
     vaults: fromRecord(e.vaults, (v) => ({ ownerId: v.ownerId, ownerSignPublic: fromB64u(v.ownerSignPublic) })),
     invites: fromRecord(e.invites, (i) => ({
       vaultId: i.vaultId,
@@ -199,7 +306,13 @@ function decode(e: Encoded): Contents {
       ...(i.revoking === true && { revoking: true as const }),
       secret: fromB64u(i.secret),
       ...(i.accepted && {
-        accepted: { userId: i.accepted.userId, boxPublic: fromB64u(i.accepted.boxPublic), signPublic: fromB64u(i.accepted.signPublic) },
+        accepted: {
+          userId: i.accepted.userId,
+          boxPublic: fromB64u(i.accepted.boxPublic),
+          signPublic: fromB64u(i.accepted.signPublic),
+          ...(typeof i.accepted.nextSignHash === "string" && { nextSignHash: i.accepted.nextSignHash }),
+          ...(typeof i.accepted.acceptanceSignature === "string" && { acceptanceSignature: i.accepted.acceptanceSignature }),
+        },
       }),
     })),
   };
@@ -207,7 +320,10 @@ function decode(e: Encoded): Contents {
 
 /** Fetch and decrypt the stored keyring; version 0 is an empty one. A version
  * below `floor` or the newest one in `seen` is refused. A device with no
- * history (a new one, or without a store) cannot detect such a rollback. */
+ * history (a new one, or without a store) cannot detect such a rollback.
+ * Only the current keys' key opens it: a key replacement stores it
+ * re-encrypted (`reencryptKeyring`), and a previous key, which a lost device
+ * still holds, must never vouch for its contents. */
 async function read(
   api: SyncApi,
   account: SyncAccount,
@@ -232,6 +348,28 @@ async function read(
   const stored = JSON.parse(new TextDecoder().decode(plain)) as Encoded;
   await seen?.set(version);
   return { version, stored };
+}
+
+/** The keyring key of a box private key. */
+const keyringKey = (boxPrivate: Uint8Array) => sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), boxPrivate);
+
+/** The stored keyring re-encrypted for `newKeys` as its next version, for a
+ * key replacement to store along with the new keys; null when there is none
+ * (version 0). It is read with the account's current keys, never behind
+ * `seen`, and its contents, fields this client does not know included, are
+ * kept as they are. */
+export async function reencryptKeyring(
+  api: SyncApi,
+  account: SyncAccount,
+  newKeys: Pick<UserKeys, "boxPrivate">,
+  seen?: KeyringVersionStore,
+): Promise<{ version: number; data: string } | null> {
+  await sodiumReady();
+  const { version, stored } = await read(api, account, keyringKey(account.keys.boxPrivate), seen);
+  if (version === 0) return null;
+  const next = version + 1;
+  const plain = te.encode(canonicalJson(stored));
+  return { version: next, data: b64u(encrypt(keyringKey(newKeys.boxPrivate), plain, `keyring|${account.userId}|${next}`)) };
 }
 
 const sameEntry = (a: unknown, b: unknown) =>
@@ -295,7 +433,7 @@ export class Keyring {
    * cannot later hand out an older keyring (`KeyringRollbackError`). */
   static async load(api: SyncApi, account: SyncAccount, seen?: KeyringVersionStore): Promise<Keyring> {
     await sodiumReady();
-    const key = sodium.crypto_generichash(32, te.encode("tessera-keyring-v1"), account.keys.boxPrivate);
+    const key = keyringKey(account.keys.boxPrivate);
     const { version, stored } = await read(api, account, key, seen);
     const c = decode(stored);
     return new Keyring(api, account, key, seen, version, stored, c.pins, c.vaults, c.invites);
@@ -306,24 +444,91 @@ export class Keyring {
     return this.version;
   }
 
-  /** Pin a user's keys on first sight. "changed" keeps the stored pin: the
-   * caller must not use the new keys (throw `KeyChangedError`). */
-  pin(userId: string, keys: PublicKeys, via: PinSource): "new" | "same" | "changed" {
+  /** Pin a user's keys on first sight, with the next-key commitment seen
+   * with them, if any. "changed" keeps the stored pin: the caller must not
+   * use the new keys (throw `KeyChangedError`). */
+  pin(userId: string, keys: PublicKeys, via: PinSource, nextSignHash?: string): "new" | "same" | "changed" {
     const pinned = this.pins.get(userId);
     if (pinned) return sameKeys(pinned, keys) ? "same" : "changed";
-    this.replacePin(userId, keys, via);
+    this.replacePin(userId, keys, via, nextSignHash);
     return "new";
   }
 
-  /** Overwrite a pin. Only for a replacement the user has confirmed. */
-  replacePin(userId: string, keys: PublicKeys, via: PinSource): void {
-    this.pins.set(userId, { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via, at: Date.now() });
+  /** Overwrite a pin. Only for a replacement the user has confirmed. The
+   * user's earlier keys stay in its history and the replaced keys join it,
+   * without the new ones: a vault still naming any of them is waiting, not
+   * changed, so no confirmation is needed again for it and none undoes
+   * another. The same keys keep the commitment recorded with them unless
+   * one is given. */
+  replacePin(userId: string, keys: PublicKeys, via: PinSource, nextSignHash?: string): void {
+    const pinned = this.pins.get(userId);
+    const previous = history([...(pinned?.previous ?? []), ...(pinned ? [pinned] : [])], keys);
+    const next = nextSignHash ?? (pinned && sameKeys(pinned, keys) ? pinned.nextSignHash : undefined);
+    const pin: Pin = { boxPublic: keys.boxPublic, signPublic: keys.signPublic, via, at: Date.now(), ...(next !== undefined && { nextSignHash: next }) };
+    this.pins.set(userId, withHistory(pin, previous));
+  }
+
+  /** Record the next-key commitment a verified chain names with a user's
+   * pinned `keys`, when the pin has none yet. Returns whether it did; the
+   * caller saves the keyring. A different one already recorded stays. */
+  noteCommitment(userId: string, keys: PublicKeys, nextSignHash: string): boolean {
+    const pinned = this.pins.get(userId);
+    if (!pinned || !sameKeys(pinned, keys) || pinned.nextSignHash !== undefined) return false;
+    this.pins.set(userId, { ...pinned, nextSignHash });
+    return true;
+  }
+
+  /** Move a pin forward to keys a verified chain reached through `rekey`
+   * records, committing to `nextSignHash`: the pinned keys, then `between`
+   * (keys the chain held in between, oldest first), join its history, and
+   * the pinned keys are kept as the ones it moved from. Returns the notice
+   * for the change (`pinNotice`), or null when the keys are already
+   * current; a user not pinned yet is pinned with no notice. Keys from the
+   * history never become current again (`KeyChangedError`). The caller
+   * saves the keyring. */
+  advancePin(userId: string, keys: PublicKeys, between: PublicKeys[] = [], nextSignHash?: string): KeyNotice | null {
+    const pinned = this.pins.get(userId);
+    if (!pinned) {
+      this.replacePin(userId, keys, "chain", nextSignHash);
+      return null;
+    }
+    if (sameKeys(pinned, keys)) return null;
+    if (inHistory(pinned, keys)) throw new KeyChangedError(userId, keys);
+    const previous = history([...(pinned.previous ?? []), pinned, ...between], keys);
+    const pin: Pin = {
+      boxPublic: keys.boxPublic,
+      signPublic: keys.signPublic,
+      via: "chain",
+      at: Date.now(),
+      previous,
+      ...(nextSignHash !== undefined && { nextSignHash }),
+      movedFrom: publicOnly(pinned),
+    };
+    this.pins.set(userId, pin);
+    return pinNotice(userId, pin);
+  }
+
+  /** Undo `advancePin` for a save that failed, so that the next check finds
+   * the change, and its notice, again: the pin goes back to `before` only if
+   * it still holds the `advanced` keys and the stored keyring, as last read,
+   * still holds `before`. Otherwise the change is kept: it is stored, or
+   * merged with another device's, and moving it back would write an old key
+   * over a newer one. */
+  revertPin(userId: string, before: Pin, advanced: PublicKeys): void {
+    const now = this.pins.get(userId);
+    if (!now || !sameKeys(now, advanced)) return;
+    const stored = Object.hasOwn(this.base.pins, userId) ? this.base.pins[userId] : undefined;
+    const known = stored && Object.fromEntries(Object.entries(stored).filter(([k]) => KNOWN.pins.includes(k)));
+    if (!known || canonicalJson(known) !== canonicalJson(encodePin(before))) return;
+    this.pins.set(userId, before);
   }
 
   /** Record a vault this account owns, so that no invite can name another
- * owner for it. */
-  pinOwnVault(vaultId: string, account: SyncAccount): void {
-    this.vaults.set(vaultId, { ownerId: account.userId, ownerSignPublic: account.keys.signPublic });
+   * owner for it. `signPublic` is the owner key its verified chain names:
+   * one of this account's previous keys while the vault waits for its
+   * rekey. */
+  pinOwnVault(vaultId: string, account: SyncAccount, signPublic = account.keys.signPublic): void {
+    this.vaults.set(vaultId, { ownerId: account.userId, ownerSignPublic: signPublic });
   }
 
   /** The `pin` argument of `loadVaultKeys` for this vault. */
@@ -382,11 +587,36 @@ export class Keyring {
   private merge({ version, stored }: { version: number; stored: Encoded }): void {
     const local = encode(this, this.extras);
     const remote = decode(stored);
+    const before = new Map(this.pins);
+    // Pins agree when their keys are the same, or one side's keys are in the
+    // other's history (that side is behind): no disagreement to report.
+    const encodedIn = (list: EncodedKeys[] | undefined, k: EncodedKeys) =>
+      (list ?? []).some((p) => p.boxPublic === k.boxPublic && p.signPublic === k.signPublic);
+    // The same keys recorded with different commitments disagree.
+    const sameCommitment = (a: Encoded["pins"][string], b: Encoded["pins"][string]) =>
+      a.nextSignHash === undefined || b.nextSignHash === undefined || a.nextSignHash === b.nextSignHash;
     mergeMap(this.pins, local.pins, this.base.pins, stored.pins, remote.pins, {
-      agree: (a, b) => a.boxPublic === b.boxPublic && a.signPublic === b.signPublic,
+      agree: (a, b) =>
+        (a.boxPublic === b.boxPublic && a.signPublic === b.signPublic && sameCommitment(a, b)) ||
+        encodedIn(a.previous, b) ||
+        encodedIn(b.previous, a),
       keep: "theirs",
       conflicts: this.conflicts,
     });
+    // Histories are joined, and a pin never goes back to keys either side
+    // has already moved past.
+    for (const [id, merged] of this.pins) {
+      const mine = before.get(id);
+      const theirs = remote.pins.get(id);
+      if (!mine || !theirs) continue;
+      let pick = merged;
+      if (sameKeys(merged, theirs) && inHistory(mine, theirs) && !inHistory(theirs, mine)) pick = mine;
+      else if (sameKeys(merged, mine) && inHistory(theirs, mine) && !inHistory(mine, theirs)) pick = theirs;
+      // A commitment one side recorded for the picked keys is kept.
+      const next = [pick, theirs, mine].find((p) => sameKeys(p, pick) && p.nextSignHash !== undefined)?.nextSignHash;
+      if (next !== undefined) pick = { ...pick, nextSignHash: next };
+      this.pins.set(id, withHistory(pick, history([...(mine.previous ?? []), ...(theirs.previous ?? [])], pick)));
+    }
     mergeMap(this.vaults, local.vaults, this.base.vaults, stored.vaults, remote.vaults, {
       agree: sameEntry,
       keep: "mine",

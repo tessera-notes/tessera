@@ -24,13 +24,17 @@ import {
   sha256,
   sign,
   sodiumReady,
+  verify,
+  type UserKeys,
 } from "./crypto";
-import { KeyChangedError, type AcceptedKeys, type Keyring, type PublicKeys } from "./keyring";
+import { inHistory, KeyChangedError, type AcceptedKeys, type KeyNotice, type Keyring, type Pin, type PublicKeys } from "./keyring";
 import type { InviteAcceptance, InviteRole, InviteSummary, VaultSummary } from "./protocol";
 import {
+  ACCEPTANCE_DOMAIN,
   EPOCH_DOMAIN,
   GRANT_DOMAIN,
   MEMBERSHIP_DOMAIN,
+  type AcceptanceRecord,
   type EpochRecord,
   type GrantRecord,
   type MembershipRecord,
@@ -91,10 +95,35 @@ const derive = (secret: Uint8Array, label: string) => sodium.crypto_generichash(
 
 const inviteAd = (vaultId: string, inviteId: string) => `${vaultId}|invite|${inviteId}`;
 
-/** The MAC an invitee sends with its keys, binding them to the invite. */
-function inviteMac(secret: Uint8Array, inviteId: string, userId: string, keys: PublicKeys): Uint8Array {
-  const input = canonicalJson({ inviteId, userId, boxPublic: b64u(keys.boxPublic), signPublic: b64u(keys.signPublic) });
+/** The MAC an invitee sends with its keys and next-key commitment (null
+ * when the account has none), binding them to the invite. */
+function inviteMac(
+  secret: Uint8Array,
+  inviteId: string,
+  userId: string,
+  keys: PublicKeys,
+  nextSignHash: string | null,
+): Uint8Array {
+  const input = canonicalJson({
+    inviteId,
+    userId,
+    boxPublic: b64u(keys.boxPublic),
+    nextSignHash,
+    signPublic: b64u(keys.signPublic),
+  });
   return sodium.crypto_generichash(32, te.encode(input), derive(secret, INVITE_MAC_LABEL));
+}
+
+/** The acceptance an invitee with a next-key commitment signs, and the
+ * `add` committing that key embeds: the commitment is the invitee's own. */
+export function acceptanceRecord(
+  vaultId: string,
+  inviteId: string,
+  userId: string,
+  keys: PublicKeys,
+  nextSignHash: string,
+): AcceptanceRecord {
+  return { vaultId, userId, inviteId, boxPublic: b64u(keys.boxPublic), signPublic: b64u(keys.signPublic), nextSignHash };
 }
 
 const recordHash = (domain: string, record: object) => b64u(sha256(te.encode(`${domain}\n${canonicalJson(record)}`)));
@@ -105,16 +134,19 @@ function decodeB64u(s: string): Uint8Array {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
-/** 32 bytes of key from untrusted b64u, or null. */
-function key32(s: unknown): Uint8Array | null {
+/** `n` bytes from untrusted b64u, or null. */
+function bytesOf(s: unknown, n: number): Uint8Array | null {
   if (typeof s !== "string") return null;
   try {
     const k = fromB64u(s);
-    return k.length === 32 ? k : null;
+    return k.length === n ? k : null;
   } catch {
     return null;
   }
 }
+
+/** 32 bytes of key from untrusted b64u, or null. */
+const key32 = (s: unknown) => bytesOf(s, 32);
 
 // ----- links -----
 
@@ -223,6 +255,7 @@ export async function createInvite(
 ): Promise<string> {
   await sodiumReady();
   if (keys.role !== "owner" || keys.ownerId !== account.userId) throw new Error("Only the vault's owner can invite people.");
+  if (keys.awaitingRekey) throw new Error(AWAITING_OWN_REKEY);
   if (keys.needsRotation || keys.pendingKeys) {
     throw new Error("This vault needs a new key before anyone can be invited. Let the owner's device sync first.");
   }
@@ -327,10 +360,10 @@ export async function previewInvite(api: SyncApi, account: SyncAccount, keyring:
   const { payload } = await openInvite(api, account, link);
   const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
   const known = keyring.vaults.get(payload.vaultId);
-  if (known && !sameOwnerAs(payload)(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (known && !sameOwnerAs(payload)(known)) throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   const pinned = keyring.pins.get(payload.ownerId);
   if (pinned && !(equalBytes(pinned.boxPublic, ownerKeys.boxPublic) && equalBytes(pinned.signPublic, ownerKeys.signPublic))) {
-    throw new KeyChangedError(payload.ownerId, ownerKeys);
+    throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   }
   const listed = await api.vaults();
   if (Array.isArray(listed) && listed.some((v) => v?.id === payload.vaultId && v.status === "active")) {
@@ -359,6 +392,8 @@ export async function acceptInvite(
   keyring: Keyring,
   link: string,
 ): Promise<{ vaultId: string; vaultName: string; role: InviteRole }> {
+  // The server requires the account's commitment with the acceptance: none
+  // while this session has not verified one (see `commitNextKey`).
   const { inviteId, secret, payload } = await openInvite(api, account, link);
   const vaultId = payload.vaultId;
 
@@ -370,13 +405,13 @@ export async function acceptInvite(
   const ownerKeys = { boxPublic: payload.ownerBoxPublic, signPublic: payload.ownerSignPublic };
   const known = keyring.vaults.get(vaultId);
   const sameOwner = sameOwnerAs(payload);
-  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (known && !sameOwner(known)) throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   const listed = await api.vaults();
   if (Array.isArray(listed) && listed.some((v) => v?.id === vaultId && v.status === "active")) {
     throw new InviteError("already_member", SERVER_REFUSALS.already_member);
   }
   const pinned = keyring.pin(payload.ownerId, ownerKeys, "invite");
-  if (pinned === "changed") throw new KeyChangedError(payload.ownerId, ownerKeys);
+  if (pinned === "changed") throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   keyring.vaults.set(vaultId, { ownerId: payload.ownerId, ownerSignPublic: payload.ownerSignPublic });
   const { vaultConflicts } = await keyring.save();
   if (vaultConflicts.includes(vaultId)) {
@@ -385,16 +420,21 @@ export async function acceptInvite(
     keyring.vaults.delete(vaultId);
     if (pinned === "new") keyring.pins.delete(payload.ownerId);
     await keyring.save().catch(() => {});
-    throw new KeyChangedError(payload.ownerId, ownerKeys);
+    throw new KeyChangedError(payload.ownerId, ownerKeys, payload.vaultId);
   }
 
   const mine = { boxPublic: account.keys.boxPublic, signPublic: account.keys.signPublic };
+  const next = account.nextSignHash;
+  // With a commitment, the signed acceptance that the `add` embeds.
+  const acceptance = next && acceptanceRecord(vaultId, inviteId, account.userId, mine, next);
   try {
     await inviteCall(() =>
       api.acceptInvite(inviteId, {
         boxPublic: b64u(mine.boxPublic),
         signPublic: b64u(mine.signPublic),
-        mac: b64u(inviteMac(secret, inviteId, account.userId, mine)),
+        ...(next && { nextSignHash: next }),
+        ...(acceptance && { acceptanceSignature: b64u(sign(ACCEPTANCE_DOMAIN, acceptance, account.keys.signPrivate)) }),
+        mac: b64u(inviteMac(secret, inviteId, account.userId, mine, account.nextSignHash)),
         envelopes: [...payload.epochs].map(([epoch, k]) => ({ epoch, sealed: b64u(seal(k, account.keys.boxPublic)) })),
       }),
     );
@@ -434,12 +474,37 @@ function acceptedKeys(a: InviteAcceptance | undefined): AcceptedKeys | null {
   if (!a || typeof a.userId !== "string" || a.userId === "") return null;
   const boxPublic = key32(a.boxPublic);
   const signPublic = key32(a.signPublic);
-  return boxPublic && signPublic ? { userId: a.userId, boxPublic, signPublic } : null;
+  if (!boxPublic || !signPublic) return null;
+  // Empty or absent when the invitee's account had none.
+  const next = a.nextSignHash;
+  if (next === undefined || next === null || next === "") return { userId: a.userId, boxPublic, signPublic };
+  if (!key32(next)) return null;
+  // A commitment comes with the invitee's signed acceptance.
+  const sig = a.acceptanceSignature;
+  if (typeof sig !== "string" || !bytesOf(sig, 64)) return null;
+  return { userId: a.userId, boxPublic, signPublic, nextSignHash: next, acceptanceSignature: sig };
+}
+
+/** The `acceptance` an `add` of `invitee` embeds: none without a
+ * commitment. */
+function embeddedAcceptance(vaultId: string, inviteId: string, invitee: AcceptedKeys): MembershipRecord["acceptance"] {
+  if (!invitee.nextSignHash || !invitee.acceptanceSignature) return undefined;
+  return { record: acceptanceRecord(vaultId, inviteId, invitee.userId, invitee, invitee.nextSignHash), signature: invitee.acceptanceSignature };
+}
+
+/** The invitee's commitment, if any, comes with its own acceptance, signed
+ * with its sign key: otherwise every verifier refuses the `add`. */
+function acceptanceVerifies(vaultId: string, inviteId: string, invitee: AcceptedKeys): boolean {
+  if (!invitee.nextSignHash) return true;
+  const a = embeddedAcceptance(vaultId, inviteId, invitee);
+  const sig = a && bytesOf(a.signature, 64);
+  return !!a && !!sig && verify(ACCEPTANCE_DOMAIN, a.record, sig, invitee.signPublic);
 }
 
 function macMatches(secret: Uint8Array, inviteId: string, invitee: AcceptedKeys, mac: unknown): boolean {
   const got = key32(mac);
-  return !!got && sodium.memcmp(got, inviteMac(secret, inviteId, invitee.userId, invitee));
+  const want = inviteMac(secret, inviteId, invitee.userId, invitee, invitee.nextSignHash ?? null);
+  return !!got && sodium.memcmp(got, want);
 }
 
 const newestEpoch = (k: VaultKeys) => Math.max(0, ...k.epochSigners.keys());
@@ -451,6 +516,63 @@ const ACCEPTED_GRACE_MS = 7 * 86_400_000;
 const GRANT_ATTEMPTS = 3;
 
 const is4xx = (e: unknown) => e instanceof SyncApiError && e.status >= 400 && e.status < 500;
+
+/** Delete an invite on the server; one already gone (404) counts as deleted. */
+export async function deleteInviteOnServer(api: SyncApi, vaultId: string, inviteId: string): Promise<void> {
+  try {
+    await api.deleteInvite(vaultId, inviteId);
+  } catch (e) {
+    if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
+  }
+}
+
+/** A membership record without its place in the chain. */
+export type MembershipFields = Omit<MembershipRecord, "vaultId" | "version" | "prev">;
+
+/** Sign the record that follows the verified `head` with `signer` (the owner
+ * as of `head`) and append it. Returns the record. A stale head throws: the
+ * caller reloads and decides again. */
+export async function appendMembership(
+  api: SyncApi,
+  vaultId: string,
+  head: { version: number; hash: string },
+  fields: MembershipFields,
+  signer: Pick<UserKeys, "signPrivate">,
+): Promise<MembershipRecord> {
+  const record: MembershipRecord = { vaultId, version: head.version + 1, prev: head.hash, ...fields };
+  const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, signer.signPrivate));
+  await api.appendMembership(vaultId, { version: record.version, record, signature });
+  return record;
+}
+
+/** Seal each of `epochs` to `boxPublic` and post this owner's grant for them
+ * to `userId`, vouched for at `membershipVersion`, which must be at or after
+ * every epoch's own version (the head is). Posting it again replaces the same
+ * envelopes. Returns the epochs granted. */
+export async function grantEpochs(
+  api: SyncApi,
+  account: SyncAccount,
+  vaultId: string,
+  userId: string,
+  boxPublic: Uint8Array,
+  epochs: Map<number, Uint8Array>,
+  membershipVersion: number,
+): Promise<number[]> {
+  const sealed = [...epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, boxPublic) }));
+  const record: GrantRecord = {
+    vaultId,
+    userId,
+    membershipVersion,
+    envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
+  };
+  await api.putGrant(vaultId, {
+    userId,
+    record,
+    signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
+    envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
+  });
+  return sealed.map((x) => x.epoch);
+}
 
 /** Add the members who accepted this owner's invites: for each accepted
  * invite whose secret is in the keyring, check the MAC over the invitee's
@@ -480,7 +602,7 @@ export async function activatePending(
   const keyChanges: ChangedInvitee[] = [];
   let activated = 0;
   const vaultId = keys.vaultId;
-  const fit = (k: VaultKeys) => k.role === "owner" && k.ownerId === account.userId && !k.needsRotation;
+  const fit = (k: VaultKeys) => k.role === "owner" && k.ownerId === account.userId && !k.needsRotation && !k.awaitingRekey;
   const entries = () => [...keyring.invites].filter(([, i]) => i.vaultId === vaultId);
   if (!fit(keys) || entries().length === 0) return { activated, warnings, keyChanges };
 
@@ -490,14 +612,8 @@ export async function activatePending(
       warnings.push("Another of your devices pinned different keys for someone. Compare safety codes before sharing further.");
     }
   };
-  const deleteInvite = async (inviteId: string) => {
-    try {
-      await api.deleteInvite(vaultId, inviteId);
-    } catch (e) {
-      // After an `add` the server has already deleted it.
-      if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
-    }
-  };
+  // After an `add` the server has already deleted it.
+  const deleteInvite = (inviteId: string) => deleteInviteOnServer(api, vaultId, inviteId);
   /** Withdraw an invite on the server first, so a failure retries later. */
   const withdraw = async (inviteId: string, warning?: string) => {
     await deleteInvite(inviteId);
@@ -521,21 +637,20 @@ export async function activatePending(
   };
 
   /** Append the `add` record; on a stale head, reload and retry once. */
-  const append = async (invitee: AcceptedKeys, role: InviteRole): Promise<"added" | "same" | "other" | "unfit"> => {
+  const append = async (inviteId: string, invitee: AcceptedKeys, role: InviteRole): Promise<"added" | "same" | "other" | "unfit"> => {
+    const acceptance = embeddedAcceptance(vaultId, inviteId, invitee);
     for (let attempt = 1; ; attempt++) {
-      const record: MembershipRecord = {
-        vaultId,
-        version: head.version + 1,
-        prev: head.hash,
+      const fields: MembershipFields = {
         op: "add",
         userId: invitee.userId,
         role,
         boxPublic: b64u(invitee.boxPublic),
         signPublic: b64u(invitee.signPublic),
+        ...(invitee.nextSignHash && { nextSignHash: invitee.nextSignHash }),
+        ...(acceptance && { acceptance }),
       };
-      const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
       try {
-        await api.appendMembership(vaultId, { version: record.version, record, signature });
+        const record = await appendMembership(api, vaultId, head, fields, account.keys);
         head = { version: record.version, hash: recordHash(MEMBERSHIP_DOMAIN, record) };
         return "added";
       } catch (e) {
@@ -559,21 +674,9 @@ export async function activatePending(
    * grants; past that the entry stays and the next pass finishes it). */
   const finish = async (inviteId: string, invitee: AcceptedKeys) => {
     for (let attempt = 1; ; attempt++) {
-      const sealed = [...current.epochs].map(([epoch, k]) => ({ epoch, sealed: seal(k, invitee.boxPublic) }));
-      const record: GrantRecord = {
-        vaultId,
-        userId: invitee.userId,
-        membershipVersion: head.version,
-        envelopeHashes: Object.fromEntries(sealed.map((x) => [String(x.epoch), b64u(sha256(x.sealed))])),
-      };
-      await api.putGrant(vaultId, {
-        userId: invitee.userId,
-        record,
-        signature: b64u(sign(GRANT_DOMAIN, record, account.keys.signPrivate)),
-        envelopes: sealed.map((x) => ({ epoch: x.epoch, sealed: b64u(x.sealed) })),
-      });
+      const sealed = await grantEpochs(api, account, vaultId, invitee.userId, invitee.boxPublic, current.epochs, head.version);
       const fresh = await loadVaultKeys(api, account, vaultId, keyring.pinFor(vaultId));
-      if (!fit(fresh) || sealed.some((x) => x.epoch === newestEpoch(fresh))) break;
+      if (!fit(fresh) || sealed.includes(newestEpoch(fresh))) break;
       current = fresh;
       head = { version: current.membershipVersion, hash: current.headHash };
       // Removed or replaced meanwhile: nothing more to grant.
@@ -624,7 +727,7 @@ export async function activatePending(
     }
     const who = typeof inv.accepted?.email === "string" ? inv.accepted.email : "someone";
     const invitee = acceptedKeys(inv.accepted);
-    if (!invitee || !macMatches(stored.secret, id, invitee, inv.accepted?.mac)) {
+    if (!invitee || !macMatches(stored.secret, id, invitee, inv.accepted?.mac) || !acceptanceVerifies(vaultId, id, invitee)) {
       await withdraw(
         id,
         `The keys sent for the invite accepted by ${who} do not match the invite, so it was withdrawn. The server may have changed them. Send a new invite if you still want to share.`,
@@ -646,7 +749,7 @@ export async function activatePending(
       await withdraw(id, otherKeys(who));
       continue;
     }
-    if (keyring.pin(invitee.userId, invitee, "invite") === "changed") {
+    if (keyring.pin(invitee.userId, invitee, "invite", invitee.nextSignHash) === "changed") {
       warnings.push(`${who} accepted an invite with keys that differ from the ones pinned for them earlier. They were not added.`);
       keyChanges.push({
         userId: invitee.userId,
@@ -669,7 +772,7 @@ export async function activatePending(
     }
     let outcome: Awaited<ReturnType<typeof append>>;
     try {
-      outcome = await append(invitee, stored.role);
+      outcome = await append(id, invitee, stored.role);
     } catch (e) {
       if (!is4xx(e)) throw e;
       warnings.push(`${who} could not be added: the server refused (${(e as SyncApiError).code}).`);
@@ -709,7 +812,7 @@ export async function verifyListedVaults(api: SyncApi, account: SyncAccount, key
       // Shown as a vault that could not be verified.
     }
     if (keys && !pin && keys.ownerId === account.userId) {
-      keyring.pinOwnVault(summary.id, account);
+      keyring.pinOwnVault(summary.id, account, keys.ownerSignPublic);
       pinned = true;
     }
     out.push({ summary, keys });
@@ -722,6 +825,10 @@ export async function verifyListedVaults(api: SyncApi, account: SyncAccount, key
 
 const isStale = (e: unknown) => e instanceof SyncApiError && e.code === "stale";
 
+/** The chain still names this owner's previous key: whatever the current key
+ * signed there would not verify. */
+const AWAITING_OWN_REKEY = "This vault still names your old keys. Sync first to move it to your new keys.";
+
 /** Refuse unless this account owns the vault by the verified chain and holds
  * only owner-issued keys. `settled` also refuses a vault that waits for a
  * rotation. */
@@ -730,6 +837,7 @@ function requireOwner(account: SyncAccount, keys: VaultKeys, settled: boolean): 
     throw new Error("Only the vault's owner can change who is in it.");
   }
   if (keys.pendingKeys) throw new Error("This vault's keys are not all issued by its owner yet. Sync first.");
+  if (keys.awaitingRekey) throw new Error(AWAITING_OWN_REKEY);
   if (settled && keys.needsRotation) {
     throw new Error("This vault needs a new key before its members can change. Let the owner's device sync first.");
   }
@@ -756,43 +864,149 @@ async function appendChange(
   member: VaultMember,
   role: MembershipRecord["role"],
 ): Promise<MembershipRecord> {
-  const record: MembershipRecord = {
-    vaultId: keys.vaultId,
-    version: keys.membershipVersion + 1,
-    prev: keys.headHash,
-    op,
-    userId,
-    role,
-    boxPublic: b64u(member.boxPublic),
-    signPublic: b64u(member.signPublic),
-  };
-  const signature = b64u(sign(MEMBERSHIP_DOMAIN, record, account.keys.signPrivate));
-  await api.appendMembership(keys.vaultId, { version: record.version, record, signature });
-  return record;
+  const head = { version: keys.membershipVersion, hash: keys.headHash };
+  const fields = { op, userId, role, boxPublic: b64u(member.boxPublic), signPublic: b64u(member.signPublic) };
+  return appendMembership(api, keys.vaultId, head, fields, account.keys);
 }
 
-/** Check each member's chain keys against the keyring's pins: a pin that
- * differs throws `KeyChangedError` before anything changes; members not
- * pinned yet are pinned from the chain and the keyring saved. */
-async function checkPins(account: SyncAccount, keyring: Keyring, members: Map<string, VaultMember>): Promise<void> {
+/** The member as the verified chain held it before its current keys,
+ * through consecutive `rekey` records, newest first, each with the
+ * commitment the next `rekey` revealed: empty unless its current keys came
+ * from a verified `rekey`. */
+function rekeyedFrom(keys: VaultKeys, userId: string, m: VaultMember): VaultMember[] {
+  const out: VaultMember[] = [];
+  for (let cur = m; cur.rekeyedAt !== undefined; ) {
+    const before = keys.membersAt.get(cur.rekeyedAt - 1)?.get(userId);
+    if (!before) break;
+    out.push(before);
+    cur = before;
+  }
+  return out;
+}
+
+type Advance = { userId: string; member: VaultMember; between: PublicKeys[] };
+
+const samePublic = (a: PublicKeys, b: PublicKeys) => equalBytes(a.boxPublic, b.boxPublic) && equalBytes(a.signPublic, b.signPublic);
+
+/** How each member's chain keys (`others`, from the verified `keys`) stand
+ * against the keyring's pins. Keys from the pin's history (waiting: that
+ * vault's owner has not recorded the change yet) and members not pinned yet
+ * are left out; keys equal to the pin are too, but give the pin the chain's
+ * commitment when it has none recorded (`commitments`). A member whose
+ * chain reached its current keys from the pinned ones through verified
+ * `rekey` records is an advance, with the keys the chain held in between,
+ * oldest first, but only when the `rekey` from the pinned keys revealed the
+ * key of the commitment recorded with the pin (both none: the bootstrap
+ * window). Otherwise the pinned keys may have been added again with a
+ * commitment someone else chose (a lost device's key signs the acceptance),
+ * and the difference is unexplained, as is any other. */
+function pinStanding(keyring: Keyring, keys: VaultKeys, others: [string, VaultMember][]) {
+  const advances: Advance[] = [];
+  const unexplained: [string, VaultMember][] = [];
+  const commitments: [string, VaultMember][] = [];
+  for (const [userId, m] of others) {
+    const pinned = keyring.pins.get(userId);
+    if (!pinned || inHistory(pinned, m)) continue;
+    if (samePublic(pinned, m)) {
+      if (pinned.nextSignHash === undefined && m.nextSignHash !== undefined) commitments.push([userId, m]);
+      continue;
+    }
+    const earlier = rekeyedFrom(keys, userId, m);
+    const from = earlier.findIndex((k) => samePublic(k, pinned));
+    if (from < 0 || earlier[from]!.nextSignHash !== pinned.nextSignHash) unexplained.push([userId, m]);
+    else advances.push({ userId, member: m, between: earlier.slice(0, from).reverse().map(publicKeys) });
+  }
+  return { advances, unexplained, commitments };
+}
+
+/** No pin yet, the pinned keys, or keys from the pin's history. */
+function acceptedByPin(keyring: Keyring, userId: string, m: VaultMember): boolean {
+  const p = keyring.pins.get(userId);
+  return !p || samePublic(p, m) || inHistory(p, m);
+}
+
+/** Move the pins of `standing.advances` forward, record the commitments of
+ * `standing.commitments`, pin `others` not pinned yet from the chain (with
+ * their commitment), and save the keyring when anything changed. The
+ * notices go into `notices` once the keyring holding them is saved; a failed
+ * save moves the pins back (so that the next check finds the change and its
+ * notice again) and throws. */
+async function movePins(
+  keyring: Keyring,
+  others: [string, VaultMember][],
+  standing: { advances: Advance[]; commitments: [string, VaultMember][] },
+  notices: KeyNotice[],
+): Promise<void> {
+  const moved: { before: Pin; notice: KeyNotice }[] = [];
+  for (const { userId, member, between } of standing.advances) {
+    const before = keyring.pins.get(userId)!;
+    const notice = keyring.advancePin(userId, publicKeys(member), between, member.nextSignHash);
+    if (notice) moved.push({ before, notice });
+  }
+  let changed = standing.advances.length > 0;
+  for (const [userId, m] of standing.commitments) if (keyring.noteCommitment(userId, m, m.nextSignHash!)) changed = true;
+  for (const [userId, m] of others) if (keyring.pin(userId, m, "chain", m.nextSignHash) === "new") changed = true;
+  if (!changed) return;
+  try {
+    await keyring.save();
+  } catch (e) {
+    for (const { before, notice } of moved) keyring.revertPin(notice.userId, before, notice.new);
+    throw e;
+  }
+  notices.push(...moved.map((x) => x.notice));
+}
+
+/** Check each member's chain keys (`members`, from the verified `keys`)
+ * against the keyring's pins. Keys equal to the pin pass; keys from the pin's
+ * history pass as waiting (that vault's owner has not recorded the change
+ * yet), and the pin stays. A member whose chain reached its current keys
+ * from the pinned ones through verified `rekey` records, the first of them
+ * revealing the commitment recorded with the pin, moves the pin forward
+ * (`pinStanding`). Any other difference throws `KeyChangedError` before anything
+ * changes. Members not pinned yet are pinned from the chain, and the keyring
+ * saved when anything changed. A notice for each pin moved forward is added
+ * to `notices` once the keyring holding it is saved, before the check after
+ * the save (which may still throw); a failed save moves the pins back, so
+ * the next check finds the change and its notice again. */
+export async function checkPins(
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+  notices: KeyNotice[],
+  members: Map<string, VaultMember> = keys.members,
+): Promise<void> {
   const others = [...members].filter(([userId]) => userId !== account.userId);
-  const same = (userId: string, m: VaultMember) => {
-    const p = keyring.pins.get(userId);
-    return !p || (equalBytes(p.boxPublic, m.boxPublic) && equalBytes(p.signPublic, m.signPublic));
-  };
-  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
-  let pinned = false;
-  for (const [userId, m] of others) if (keyring.pin(userId, m, "chain") === "new") pinned = true;
-  if (!pinned) return;
-  await keyring.save();
+  const standing = pinStanding(keyring, keys, others);
+  const [changed] = standing.unexplained;
+  if (changed) throw new KeyChangedError(changed[0], publicKeys(changed[1]));
+  await movePins(keyring, others, standing, notices);
   // The merge keeps a pin another device made meanwhile: check again.
-  for (const [userId, m] of others) if (!same(userId, m)) throw new KeyChangedError(userId, publicKeys(m));
+  for (const [userId, m] of others) if (!acceptedByPin(keyring, userId, m)) throw new KeyChangedError(userId, publicKeys(m));
+}
+
+/** On every load of a vault's verified keys, on member and owner devices
+ * alike: follow the other members' verified key changes, as `checkPins`
+ * does, without its refusals. A pin moves forward only along verified
+ * `rekey` records that start at the pinned keys through the commitment
+ * recorded with the pin, adding a notice to `notices`; a pin with none
+ * recorded takes the one the chain names with its keys, and members not
+ * pinned yet are pinned from the chain (with their commitment), with no
+ * notice. Keys that differ any other way are left alone here: the owner's
+ * operations refuse them (`checkPins`). Never throws: a keyring that cannot
+ * be saved has its pins moved back, and the next load tries again. */
+export async function followPins(account: SyncAccount, keyring: Keyring, keys: VaultKeys, notices: KeyNotice[]): Promise<void> {
+  const others = [...keys.members].filter(([userId]) => userId !== account.userId);
+  try {
+    await movePins(keyring, others, pinStanding(keyring, keys, others), notices);
+  } catch {
+    // Moved back by `movePins`: found again on the next load.
+  }
 }
 
 /** Reload the keys with the keyring's pin, as owner, never behind `floor`:
  * a chain or epoch set that went back could bring back a removed member or
  * an epoch the removed member holds. */
-async function reloadOwnerKeys(
+export async function reloadOwnerKeys(
   api: SyncApi,
   account: SyncAccount,
   vaultId: string,
@@ -801,6 +1015,11 @@ async function reloadOwnerKeys(
 ): Promise<VaultKeys> {
   const k = await loadVaultKeys(api, account, vaultId, pin);
   requireOwner(account, k, false);
+  return notBehind(k, floor);
+}
+
+/** Refuse keys whose chain or epochs went back from `floor`. */
+export function notBehind(k: VaultKeys, floor: VaultKeys): VaultKeys {
   if (k.membershipVersion < floor.membershipVersion) {
     throw new TrustError("The vault's membership went back to an older version");
   }
@@ -823,8 +1042,16 @@ const ROTATION_ATTEMPTS = 3;
  * recipients and the new epoch the one to write with; otherwise (a stale
  * epoch number, a member added or removed meanwhile) it rotates again from
  * there, at most `ROTATION_ATTEMPTS` times in all. Returns the reloaded keys,
- * fit for writing. Allowed while `needsRotation`, which it clears. */
-export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: Keyring, keys: VaultKeys): Promise<VaultKeys> {
+ * fit for writing. Allowed while `needsRotation`, which it clears. A pin
+ * moved forward by a member's verified `rekey` adds its notice to
+ * `notices`, which the caller keeps even when this throws. */
+export async function rotateEpoch(
+  api: SyncApi,
+  account: SyncAccount,
+  keyring: Keyring,
+  keys: VaultKeys,
+  notices: KeyNotice[],
+): Promise<VaultKeys> {
   await sodiumReady();
   requireOwner(account, keys, false);
   const vaultId = keys.vaultId;
@@ -834,7 +1061,7 @@ export async function rotateEpoch(api: SyncApi, account: SyncAccount, keyring: K
   for (let attempt = 1; attempt <= ROTATION_ATTEMPTS; attempt++) {
     const epoch = newestEpoch(current) + 1;
     const recipients = current.members;
-    await checkPins(account, keyring, recipients);
+    await checkPins(account, keyring, current, notices);
     const key = randomBytes(32);
     const sealed = [...recipients]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -895,13 +1122,15 @@ export async function changeRole(
 
 /** Remove a member: append an owner-signed `remove` record naming the keys
  * the verified chain holds for them, then rotate to a new epoch sealed only
- * to the remaining members. Returns the keys after the rotation. */
+ * to the remaining members. Returns the keys after the rotation; notices of
+ * pins moved forward are added to `notices`. */
 export async function removeMember(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
   userId: string,
+  notices: KeyNotice[],
 ): Promise<VaultKeys> {
   await sodiumReady();
   // A vault already waiting for a rotation may still lose members: the
@@ -909,7 +1138,7 @@ export async function removeMember(
   requireOwner(account, keys, false);
   const member = otherMember(account, keys, userId);
   // Refuse before the record if the rotation could not seal to everyone left.
-  await checkPins(account, keyring, new Map([...keys.members].filter(([id]) => id !== userId)));
+  await checkPins(account, keyring, keys, notices, new Map([...keys.members].filter(([id]) => id !== userId)));
   const record = await appendChange(api, account, keys, "remove", userId, member, member.role);
   // If anything below fails, the removal stands without its rotation. The
   // removed member still holds the newest key, so every load reports
@@ -919,7 +1148,7 @@ export async function removeMember(
   if (reloaded.membershipVersion < record.version || reloaded.members.has(userId)) {
     throw new TrustError("The server does not show the removal that was just made");
   }
-  return rotateEpoch(api, account, keyring, reloaded);
+  return rotateEpoch(api, account, keyring, reloaded, notices);
 }
 
 /** Revoke an invite: delete it on the server (which drops a pending member
@@ -933,13 +1162,15 @@ export async function removeMember(
  * keys report `needsRotation`. The rotation starts from keys reloaded no
  * older than `keys`. A member already
  * activated from the invite stays a member: remove them with `removeMember`.
- * Returns the keys after the rotation. */
+ * Returns the keys after the rotation; notices of pins moved forward are
+ * added to `notices`. */
 export async function revokeInvite(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
   inviteId: string,
+  notices: KeyNotice[],
 ): Promise<VaultKeys> {
   await sodiumReady();
   const vaultId = keys.vaultId;
@@ -948,7 +1179,7 @@ export async function revokeInvite(
   requireOwner(account, keys, !stored?.revoking);
   if (stored && stored.vaultId !== vaultId) throw new Error("That invite is for another vault.");
   const fresh = await reloadOwnerKeys(api, account, vaultId, keyring.pinFor(vaultId), keys);
-  await checkPins(account, keyring, fresh.members);
+  await checkPins(account, keyring, fresh, notices);
   // Marked and stored first, so that no owner device activates it meanwhile
   // and the entry stays to retry from until the new epoch exists. Saved even
   // when already marked: an earlier save of the mark may have failed.
@@ -959,12 +1190,8 @@ export async function revokeInvite(
   // The save merged in what other devices wrote: a recorded acceptance, or
   // the entry gone because one of them finished activating it.
   const merged = keyring.invites.get(inviteId);
-  try {
-    await api.deleteInvite(vaultId, inviteId);
-  } catch (e) {
-    if (!(e instanceof SyncApiError && e.code === "not_found")) throw e;
-  }
-  const rotated = await rotateEpoch(api, account, keyring, fresh);
+  await deleteInviteOnServer(api, vaultId, inviteId);
+  const rotated = await rotateEpoch(api, account, keyring, fresh, notices);
   if (keyring.invites.delete(inviteId)) await keyring.save();
   // Someone activated from it meanwhile is a member, sealed the new key: say
   // so rather than report the invite as revoked. Without any record of who
@@ -992,19 +1219,21 @@ export async function revokeInvite(
  * the new owner would anchor nothing until the new owner signs an epoch. The
  * pin advances once such an epoch anchors the chain. A vault with no keyring
  * entry gets this account's own entry first, since without a pin a vault
- * owned by someone else does not load. */
+ * owned by someone else does not load. A notice for the editor's pin moved
+ * forward is added to `notices`. */
 export async function transferOwnership(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
   toUserId: string,
+  notices: KeyNotice[],
 ): Promise<void> {
   await sodiumReady();
   requireOwner(account, keys, true);
   const member = otherMember(account, keys, toUserId);
   if (member.role !== "editor") throw new Error("Only an editor can become the vault's owner.");
-  await checkPins(account, keyring, new Map([[toUserId, member]]));
+  await checkPins(account, keyring, keys, notices, new Map([[toUserId, member]]));
   // Only this account's devices could activate or revoke them afterwards,
   // and as a former owner they no longer may: the invites would be stranded.
   if ([...keyring.invites.values()].some((i) => i.vaultId === keys.vaultId)) {

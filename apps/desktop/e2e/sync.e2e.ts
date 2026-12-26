@@ -576,7 +576,8 @@ describe("sharing in the app", () => {
     const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
     const ring = await Keyring.load(aOutside.api, aOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(bOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await joinWith(link, "paste", b);
@@ -590,6 +591,11 @@ describe("sharing in the app", () => {
     expect(text).toContain(safetyCode(earlier.boxPublic, earlier.signPublic));
     expect(text).toContain(safetyCode(bOutside.keys.boxPublic, bOutside.keys.signPublic));
     expect(await syncRole(b.win)).toBe("pending");
+
+    // Once the owner checked the new safety code with B, B is added.
+    await a.win.click(`${entry} button:has-text('I checked the new safety code with them')`);
+    await waitFor(async () => (await a.win.locator(entry).count()) === 0, 10_000, "the warning gone");
+    await roleBecomes(b, "editor");
   });
 
   test("an invite whose owner keys differ from the pinned ones shows both safety codes", async () => {
@@ -602,7 +608,8 @@ describe("sharing in the app", () => {
     const bOutside = await SyncAccount.logIn(new SyncApi(server.url), b.email, "e2e password long", device);
     const ring = await Keyring.load(bOutside.api, bOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(aOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(aOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await b.win.fill(".sync-settings input[name=inviteLink]", link);
@@ -613,6 +620,13 @@ describe("sharing in the app", () => {
     expect(text).toContain(safetyCode(aOutside.keys.boxPublic, aOutside.keys.signPublic));
     expect(await b.win.locator(".invite-accept .invite-confirm").count()).toBe(0);
     expect(await bOutside.api.vaults()).toEqual([]);
+
+    // Once B checked the new safety code with the owner, the invite reads.
+    await b.win.click(".invite-accept button:has-text('I checked the new safety code with them')");
+    await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 15_000 });
+    const pin = (await Keyring.load(bOutside.api, bOutside)).pins.get(aOutside.userId)!;
+    expect(pin.via).toBe("safety-code");
+    expect(safetyCode(pin.boxPublic, pin.signPublic)).toBe(safetyCode(aOutside.keys.boxPublic, aOutside.keys.signPublic));
   });
 
   test("a revocation refused for changed keys says so once and is not retried", async () => {
@@ -626,7 +640,8 @@ describe("sharing in the app", () => {
     const aOutside = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", device);
     const ring = await Keyring.load(aOutside.api, aOutside);
     const earlier = { boxPublic: new Uint8Array(randomBytes(32)), signPublic: new Uint8Array(randomBytes(32)) };
-    ring.replacePin(bOutside.userId, earlier, "safety-code");
+    // Pinned earlier by another device: no history, unlike a confirmed replacement.
+    ring.pins.set(bOutside.userId, { ...earlier, via: "safety-code", at: Date.now() });
     await ring.save();
 
     await invite(a, "reader");
@@ -648,6 +663,99 @@ describe("sharing in the app", () => {
     expect(text).toContain(b.email);
     expect(text).toContain(safetyCode(earlier.boxPublic, earlier.signPublic));
     expect(text).toContain(safetyCode(bOutside.keys.boxPublic, bOutside.keys.signPublic));
+  });
+
+  test("lost device: another member's app shows the notice and keeps syncing", async () => {
+    // B owns the vault; A is an editor in it, with a second device that is lost.
+    const b = await owner({ "Start.md": "start\n" });
+    const a = await member();
+    const { folder } = await joinWith(await invite(b, "editor"), "paste", a);
+    await roleBecomes(a, "editor");
+    await waitFor(() => fileExists(path.join(folder, "Start.md")), 15_000, "Start.md for A");
+    const lost = await SyncAccount.logIn(new SyncApi(server.url), a.email, "e2e password long", {
+      name: "Old laptop",
+      platform: "test",
+    });
+    const oldCode = safetyCode(lost.keys.boxPublic, lost.keys.signPublic);
+
+    // A replaces its keys from the devices list.
+    await openSyncSettings(a.win);
+    await a.win.click(".sync-settings button:has-text('Show devices')");
+    await a.win.click(".sync-device:has-text('Old laptop') button:has-text('I lost this device')");
+    const modal = ".modal.lost-device";
+    await a.win.waitForSelector(modal);
+    expect(await a.win.textContent(modal)).toContain(
+      "This signs out all your other devices, replaces your keys and password, and moves every vault you are in to new keys. Log in again on your other devices with the new password.",
+    );
+    expect(await a.win.locator(".sync-device:has-text('(this device)') button:has-text('I lost this device')").count()).toBe(0);
+    await a.win.fill(`${modal} input[name=currentPassword]`, "e2e password long");
+    await a.win.fill(`${modal} input[name=newPassword]`, "new e2e password long");
+    await a.win.fill(`${modal} input[name=repeatPassword]`, "new e2e password long");
+    await a.win.click(`${modal} button[type=submit]`);
+    await a.win.waitForSelector(`${modal} .sync-recovery-words`, { timeout: 30_000 });
+    expect(await a.win.locator(`${modal} .sync-recovery-words li`).count()).toBe(24);
+    expect(await a.win.isDisabled(`${modal} .sync-continue`)).toBe(true);
+    await a.win.check(`${modal} input[name=recoverySaved]`);
+    await a.win.click(`${modal} .sync-continue`);
+    await a.win.waitForSelector(modal, { state: "detached" });
+    // The lost device is signed out, and the new password logs in.
+    await expect(lost.api.vaults()).rejects.toMatchObject({ status: 401 });
+    const now = await SyncAccount.logIn(new SyncApi(server.url), a.email, "new e2e password long", { name: "Check", platform: "test" });
+    const newCode = safetyCode(now.keys.boxPublic, now.keys.signPublic);
+    expect(newCode).not.toBe(oldCode);
+
+    // B's owner app accepts the change and shows the notice, once.
+    const entry = ".sync-panel .sync-key-notice";
+    const end = Date.now() + 30_000;
+    while ((await b.win.locator(entry).count()) === 0) {
+      if (Date.now() > end) throw new Error("Timed out waiting for the key notice on B");
+      await syncNow(b.win);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(await b.win.locator(entry).count()).toBe(1);
+    const text = (await b.win.textContent(entry)) ?? "";
+    expect(text).toContain(`${a.email} changed keys after losing a device`);
+    expect(text).toContain(oldCode);
+    expect(text).toContain(newCode);
+    expect(await b.win.locator(`${entry} button:has-text('Remove')`).count()).toBe(1);
+
+    // A keeps syncing: an edit made after B accepted reaches B.
+    await waitFor(async () => (await syncState(a.win)) === "idle", 20_000, "A idle");
+    await syncNow(a.win);
+    await waitFor(async () => (await syncState(a.win)) === "idle", 20_000, "A idle after its key change");
+    await fsp.writeFile(path.join(folder, "After the loss.md"), "written by A with new keys\n");
+    await waitFor(() => fileExists(path.join(b.vault, "After the loss.md")), 30_000, "A's edit on B");
+    expect(await fsp.readFile(path.join(b.vault, "After the loss.md"), "utf8")).toBe("written by A with new keys\n");
+  });
+  test("I lost a device is offered with no other device listed, and replaces the keys", async () => {
+    const email = nextEmail();
+    const a = await instance({ "Start.md": "start\n" });
+    await signUp(a.win, email);
+    await confirmRecovery(a.win);
+    // The lost device was signed out already: only this one is listed.
+    const lost = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Stolen phone", platform: "test" });
+    const oldCode = safetyCode(lost.keys.boxPublic, lost.keys.signPublic);
+    await lost.api.logout();
+    await a.win.click(".sync-settings button:has-text('Show devices')");
+    await a.win.waitForSelector(".sync-device");
+    expect(await a.win.locator(".sync-device").count()).toBe(1);
+    expect(await a.win.locator(".sync-device button:has-text('I lost this device')").count()).toBe(0);
+
+    await a.win.click(".sync-settings .sync-lost-any button:has-text('I lost a device')");
+    const modal = ".modal.lost-device";
+    await a.win.waitForSelector(modal);
+    expect(await a.win.textContent(`${modal} .modal-title`)).toBe("I lost a device");
+    await a.win.fill(`${modal} input[name=currentPassword]`, "e2e password long");
+    await a.win.fill(`${modal} input[name=newPassword]`, "new e2e password long");
+    await a.win.fill(`${modal} input[name=repeatPassword]`, "new e2e password long");
+    await a.win.click(`${modal} button[type=submit]`);
+    await a.win.waitForSelector(`${modal} .sync-recovery-words`, { timeout: 30_000 });
+    await a.win.check(`${modal} input[name=recoverySaved]`);
+    await a.win.click(`${modal} .sync-continue`);
+    await a.win.waitForSelector(modal, { state: "detached" });
+    await expect(SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" })).rejects.toThrow();
+    const now = await SyncAccount.logIn(new SyncApi(server.url), email, "new e2e password long", { name: "Check", platform: "test" });
+    expect(safetyCode(now.keys.boxPublic, now.keys.signPublic)).not.toBe(oldCode);
   });
 });
 

@@ -6,8 +6,9 @@
 import type { SyncAccount } from "./account";
 import { SyncApiError, type SyncApi } from "./api";
 import { equalBytes } from "./crypto";
-import type { Keyring } from "./keyring";
-import { activatePending, rotateEpoch, type ChangedInvitee } from "./sharing";
+import type { KeyNotice, Keyring } from "./keyring";
+import { acceptKeyChanges, ownRekeyUnrotated, selfRekey } from "./keychange";
+import { activatePending, followPins, reloadOwnerKeys, rotateEpoch, type ChangedInvitee } from "./sharing";
 import { loadVaultKeys, TrustError, type OwnerPin, type VaultKeys } from "./vault-keys";
 
 /** The server no longer knows this account as a member of the vault: it
@@ -29,11 +30,24 @@ export class ChainRollbackError extends TrustError {
   }
 }
 
-/** The highest chain version and epoch verified for a vault, kept in its
- * sync state. */
+/** The server sent a chain whose record at a version this device verified
+ * before differs from the one verified then: another branch of the chain,
+ * which only a holder of an owner key can sign (a lost device's, say). */
+export class ChainForkError extends ChainRollbackError {
+  constructor() {
+    super();
+    this.message = "The server sent another version of this vault's members than the one seen before";
+    this.name = "ChainForkError";
+  }
+}
+
+/** The highest chain version and epoch verified for a vault, and the hash
+ * of the chain record at that version, kept in its sync state. */
 export interface ChainHead {
   membershipVersion: number;
   epoch: number;
+  /** Absent in heads saved before it was kept: those check versions only. */
+  headHash?: string;
 }
 
 export const newestEpoch = (k: VaultKeys): number => Math.max(0, ...k.epochSigners.keys());
@@ -56,11 +70,14 @@ function keysAsMember(api: SyncApi): SyncApi {
   return scoped;
 }
 
-/** Refuse keys behind `seen`; returns the new highest head. */
+/** Refuse keys behind `seen` (`ChainRollbackError`), or whose record at
+ * the version of `seen` is not the one seen then (`ChainForkError`);
+ * returns the new highest head. */
 export function checkHead(keys: VaultKeys, seen: ChainHead | undefined): ChainHead {
-  const head = { membershipVersion: keys.membershipVersion, epoch: newestEpoch(keys) };
+  const head = { membershipVersion: keys.membershipVersion, epoch: newestEpoch(keys), headHash: keys.headHash };
   if (!seen) return head;
   if (head.membershipVersion < seen.membershipVersion || head.epoch < seen.epoch) throw new ChainRollbackError();
+  if (seen.headHash !== undefined && keys.hashAt.get(seen.membershipVersion) !== seen.headHash) throw new ChainForkError();
   return head;
 }
 
@@ -76,10 +93,10 @@ function anchoredByHeadOwner(keys: VaultKeys): boolean {
  * nothing else), and gets its entry; a pinned owner who handed the vault on
  * is replaced by the head owner once the head owner's epoch anchors the
  * chain. Saved before the keys are used. */
-async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
+export async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, pin: OwnerPin | undefined): Promise<void> {
   if (!pin) {
     if (keys.role !== "owner" || keys.ownerId !== account.userId) return;
-    keyring.pinOwnVault(keys.vaultId, account);
+    keyring.pinOwnVault(keys.vaultId, account, keys.ownerSignPublic);
   } else {
     const same = pin.ownerId === keys.ownerId && equalBytes(pin.ownerSignPublic, keys.ownerSignPublic);
     if (same || !anchoredByHeadOwner(keys)) return;
@@ -90,36 +107,57 @@ async function keepPin(keyring: Keyring, account: SyncAccount, keys: VaultKeys, 
 
 /** Load and verify the vault's keys with the keyring's pin (none without a
  * keyring: own vaults only), refuse them when behind `seen`, then keep the
- * keyring's pin current. A 404 on the keys throws `RemovedError`. */
+ * keyring's pins current: the vault's owner pin (`keepPin`) and the other
+ * members' pins (`followPins`, whose notices go into `notices`). A 404 on
+ * the keys throws `RemovedError`. */
 export async function loadEngineKeys(
   api: SyncApi,
   account: SyncAccount,
   vaultId: string,
   keyring: Keyring | undefined,
   seen: ChainHead | undefined,
+  notices: KeyNotice[],
 ): Promise<{ keys: VaultKeys; head: ChainHead }> {
   const pin = keyring?.pinFor(vaultId);
   const keys = await loadVaultKeys(keysAsMember(api), account, vaultId, pin);
   const head = checkHead(keys, seen);
-  if (keyring) await keepPin(keyring, account, keys, pin);
+  if (keyring) {
+    await keepPin(keyring, account, keys, pin);
+    await followPins(account, keyring, keys, notices);
+  }
   return { keys, head };
 }
 
-/** An owner device's duties on each sync: make the new epoch the vault waits
- * for (after a transfer to this account, or a removal whose rotation did not
- * happen), then add the members who accepted invites. `changed` says the
- * keys must be loaded again. Needs a freshly loaded keyring. */
+/** An owner device's duties on each sync: record the members' key changes
+ * (`acceptKeyChanges`, before any rotation of its own, so that a member
+ * whose `rekey` no epoch follows yet is granted every key first), make the
+ * new epoch the vault waits for (after a transfer to this account, a
+ * removal whose rotation did not happen, or a `rekey`; for this owner's own
+ * `rekey` through `selfRekey`, which also revokes the vault's invites and
+ * moves the pin), then add the members who accepted invites. `changed` says
+ * the keys must be loaded again. Members' key changes the keyring's pins
+ * followed are added to `notices` (kept by the caller even when this
+ * throws) and returned as `notices` too. Needs a freshly loaded keyring. */
 export async function ownerDuties(
   api: SyncApi,
   account: SyncAccount,
   keyring: Keyring,
   keys: VaultKeys,
-): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[] }> {
-  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys) {
-    return { changed: false, warnings: [], keyChanges: [] };
+  notices: KeyNotice[],
+): Promise<{ changed: boolean; warnings: string[]; keyChanges: ChangedInvitee[]; notices: KeyNotice[] }> {
+  // While the chain names this owner's previous key, the current key signs
+  // nothing there: the vault's rekey comes first (`finishKeyChange`).
+  if (keys.role !== "owner" || keys.ownerId !== account.userId || keys.pendingKeys || keys.awaitingRekey) {
+    return { changed: false, warnings: [], keyChanges: [], notices };
   }
   let current = keys;
-  if (current.needsRotation) current = await rotateEpoch(api, account, keyring, current);
+  const accepted = await acceptKeyChanges(api, account, keyring, current, notices);
+  if (accepted.changed) current = await reloadOwnerKeys(api, account, keys.vaultId, keyring.pinFor(keys.vaultId), current);
+  if (current.needsRotation) {
+    current = ownRekeyUnrotated(account, current)
+      ? await selfRekey(api, account, keyring, current, notices)
+      : await rotateEpoch(api, account, keyring, current, notices);
+  }
   const { activated, warnings, keyChanges } = await activatePending(api, account, keyring, current);
-  return { changed: current !== keys || activated > 0, warnings, keyChanges };
+  return { changed: current !== keys || activated > 0, warnings: [...accepted.warnings, ...warnings], keyChanges, notices };
 }
