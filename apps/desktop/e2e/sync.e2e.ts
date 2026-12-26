@@ -11,6 +11,8 @@ import { startServer, type TestServer } from "../../../packages/sync/test/helper
 import { SyncAccount } from "../../../packages/sync/src/account";
 import { SyncApi } from "../../../packages/sync/src/api";
 import { Keyring, safetyCode } from "../../../packages/sync/src/keyring";
+import { SERVER_RESTORED_MESSAGE } from "../../../packages/sync/src/engine";
+import { device, joinRemote, snapshot } from "../../../packages/sync/test/helpers/devices";
 
 const APP_DIR = path.resolve(__dirname, "..");
 const ELECTRON = createRequire(import.meta.url)("electron") as string;
@@ -1092,5 +1094,149 @@ describe("server admin and password reset in the app", () => {
     // The first device was signed out by the reset.
     await syncNow(a.win);
     await waitFor(async () => (await syncState(a.win)) === "signed-out", 10_000, "A signed out");
+  });
+});
+
+// ----- a server restored from a backup -----
+
+describe("a server restored from a backup", () => {
+  test("restore: the app shows the restored message, and Reconnect syncs again keeping local edits", async () => {
+    // A server of its own, which the restore takes back to the backup.
+    const s = await startServer();
+    try {
+      const email = nextEmail();
+      const password = "e2e password long";
+      const a = await instance({ "Start.md": "start\n" });
+      await openSyncSettings(a.win);
+      await a.win.fill(".sync-settings input[name=server]", s.url);
+      await a.win.click(".sync-auth-mode button:has-text('Create account')");
+      await a.win.fill(".sync-settings input[name=email]", email);
+      await a.win.fill(".sync-settings input[name=password]", password);
+      await a.win.fill(".sync-settings input[name=setupCode]", s.setupCode);
+      await a.win.click(".sync-settings .sync-submit");
+      await a.win.waitForSelector(".sync-recovery-words");
+      await confirmRecovery(a.win);
+      await a.win.fill(".sync-connect input[name=vaultName]", "Kept notes");
+      await a.win.click(".sync-connect button:has-text('Create remote vault')");
+      await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "idle");
+      await closeSettings(a.win);
+
+      // The server's head for the vault, read in a session of its own (a
+      // restore signs every session out).
+      let check = await SyncAccount.logIn(new SyncApi(s.url), email, password, { name: "Check", platform: "test" });
+      const [info] = await check.api.vaults();
+      const vaultId = info!.id;
+      const head = async () => (await check.api.changes(vaultId, 0, 1)).headSeq;
+      const uploaded = async (after: number) => {
+        await waitFor(async () => (await head()) > after && (await syncState(a.win)) === "idle", 20_000, "uploaded");
+        // Settled: nothing more arrives.
+        let h = await head();
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const next = await head();
+          if (next === h && (await syncState(a.win)) === "idle") return next;
+          h = next;
+        }
+      };
+
+      await fsp.writeFile(path.join(a.vault, "Before.md"), "before the backup\n");
+      const atBackup = await uploaded(await head());
+      const backup = await s.backup();
+
+      // Edits the backup does not have.
+      await fsp.appendFile(path.join(a.vault, "Start.md"), "edited after the backup\n");
+      await fsp.writeFile(path.join(a.vault, "After.md"), "written after the backup\n");
+      const beforeRestore = await uploaded(atBackup);
+
+      await s.restore(backup);
+      check = await SyncAccount.logIn(new SyncApi(s.url), email, password, { name: "Check", platform: "test" });
+      const restoredHead = await head();
+      // The database really went back to the older copy.
+      expect(restoredHead).toBe(atBackup);
+      expect(restoredHead).toBeLessThan(beforeRestore);
+
+      // Every session was signed out by the restore.
+      await syncNow(a.win);
+      await waitFor(
+        async () => {
+          if ((await syncState(a.win)) === "signed-out") return true;
+          await a.win.click(".sync-panel button:has-text('Sync now')").catch(() => {});
+          return false;
+        },
+        30_000,
+        "signed out",
+      );
+      // Edits made while signed out.
+      await fsp.appendFile(path.join(a.vault, "Before.md"), "edited while signed out\n");
+      await fsp.writeFile(path.join(a.vault, "Signed out.md"), "written while signed out\n");
+
+      await a.win.click(".sync-panel [aria-label=Close]");
+      await openSyncSettings(a.win);
+      await a.win.waitForSelector(".sync-settings input[name=password]");
+      await a.win.fill(".sync-settings input[name=server]", s.url);
+      await a.win.fill(".sync-settings input[name=email]", email);
+      await a.win.fill(".sync-settings input[name=password]", password);
+      await a.win.click(".sync-settings .sync-submit");
+      await waitFor(async () => (await syncState(a.win)) === "restored", 20_000, "restored shown");
+      await closeSettings(a.win);
+      await a.win.click(".status-bar .sync-status");
+      const restored = ".sync-panel .sync-restored";
+      await a.win.waitForSelector(restored);
+      expect(await a.win.textContent(restored)).toContain(SERVER_RESTORED_MESSAGE);
+      // Nothing was uploaded, and nothing here changed.
+      expect(await head()).toBe(restoredHead);
+      expect(await readText(path.join(a.vault, "Start.md"))).toBe("start\nedited after the backup\n");
+      expect(await readText(path.join(a.vault, "After.md"))).toBe("written after the backup\n");
+
+      // Reconnect asks first.
+      await a.win.click(`${restored} button:has-text('Reconnect')`);
+      const modal = ".modal.mod-confirmation";
+      await a.win.waitForSelector(`${modal} :text('Only reconnect if you restored this server from a backup yourself')`);
+      await a.win.click(`${modal} button:has-text('Reconnect')`);
+      await a.win.waitForSelector(modal, { state: "detached" });
+      await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "idle after reconnecting");
+      await uploaded(restoredHead);
+      expect(await a.win.locator(restored).count()).toBe(0);
+
+      // No local edit was lost.
+      const notes = async () => {
+        const out: Record<string, string> = {};
+        for (const f of await fsp.readdir(a.vault)) if (f.endsWith(".md")) out[f] = (await readText(path.join(a.vault, f)))!;
+        return out;
+      };
+      const here = await notes();
+      const all = Object.values(here).join("\n");
+      for (const t of ["start", "before the backup", "edited while signed out", "edited after the backup", "written after the backup", "written while signed out"]) {
+        expect(all, t).toContain(t);
+      }
+      // And the server has them: another device of the account gets exactly
+      // these notes.
+      const other = await device(s, { email, password }, "Other");
+      await joinRemote(other, vaultId);
+      try {
+        let theirs: Record<string, string> = {};
+        await waitFor(
+          async () => {
+            await other.engine!.syncNow();
+            const snap = await snapshot(other.adapter);
+            theirs = Object.fromEntries(
+              Object.entries(snap)
+                .map(([p, t]) => [p.replace(/^\//, ""), t] as const)
+                .filter(([p]) => p.endsWith(".md") && !p.includes("/")),
+            );
+            return JSON.stringify(Object.entries(theirs).sort()) === JSON.stringify(Object.entries(here).sort());
+          },
+          20_000,
+          "the other device in sync",
+        ).catch((e: unknown) => {
+          expect(theirs).toEqual(here);
+          throw e;
+        });
+      } finally {
+        await other.engine?.stop();
+      }
+    } finally {
+      await s.stop();
+    }
   });
 });

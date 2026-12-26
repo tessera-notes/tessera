@@ -11,9 +11,18 @@
 // to the old keys or signed with them. Some users start with accounts from
 // before next keys and get one at a later password login: from then on every
 // vault they are in carries their commitment.
+//
+// The server keeps replaced versions for one second only, and the admin runs
+// housekeeping now and then, so devices that come back from offline find the
+// versions they last saw pruned. In each seed one device stays offline past
+// the retention period while writers on other devices edit a file twice and
+// delete another, and housekeeping prunes rows it never received. At the end
+// the server still holds every file's newest version, which is what the
+// devices hold, and no text is lost.
 
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import type { TFile } from "@tessera-notes/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
@@ -22,15 +31,27 @@ import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine
 import { finishKeyChange } from "../src/finish-keychange";
 import { KeyChangedError, Keyring, MemoryKeyringVersionStore, type KeyNotice } from "../src/keyring";
 import { CHANGE_DOMAIN, type ChangeRecord, type Role } from "../src/records";
+import type { RemoteChange } from "../src/protocol";
+import { openContent, verifyRecord } from "../src/verify";
 import { acceptInvite, changeRole, createInvite, parseInviteLink, removeMember, revokeInvite } from "../src/sharing";
 import { loadVaultKeys } from "../src/vault-keys";
 import { ALL_ON, device, newUser, snapshot, type Device } from "./helpers/devices";
 import { startServer, type TestServer } from "./helpers/server";
 
+/** How long the server keeps replaced versions, in seconds (a test-only
+ * setting of the server). */
+const RETENTION_S = 1;
+
 let server: TestServer;
+/** The server's admin, who runs housekeeping. */
+let admin: SyncAccount;
 beforeAll(async () => {
-  server = await startServer();
-  await SyncAccount.signUp(new SyncApi(server.url), "admin@example.com", "admin pw", server.setupCode, { name: "x", platform: "test" });
+  server = await startServer({ retentionSeconds: RETENTION_S });
+  // The first account spends the setup code and is the admin.
+  ({ account: admin } = await SyncAccount.signUp(new SyncApi(server.url), "admin@example.com", "admin pw", server.setupCode, {
+    name: "x",
+    platform: "test",
+  }));
 });
 afterAll(() => server.stop());
 
@@ -56,6 +77,14 @@ let thiefChecks = 0;
  * seed, among them users from before next keys. */
 let commitmentChecks = 0;
 let bootstrapChecks = 0;
+
+/** Change rows housekeeping pruned across the seeds. */
+let prunedRows = 0;
+/** Change rows a device offline past the retention period never received,
+ * because housekeeping pruned them before it came back. */
+let missedRows = 0;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let oldAccounts = 0;
 /** A user signed up the way clients before next keys did. */
@@ -127,8 +156,9 @@ interface SimDevice extends Device {
    * to upload (reader, pending or out), or created as a writer and not
    * uploaded when a demotion was seen; followed through renames. */
   ownNew: Set<string>;
-  /** Local copies renamed here while this device's engine was halted at a
-   * removal, followed through renames: a known limit (see the rename). */
+  /** Files and local copies renamed here while this device's engine was
+   * halted at a removal, followed through renames: a known limit (see the
+   * rename). */
   haltRenamed: Set<string>;
 }
 
@@ -148,19 +178,26 @@ function ungated(d: Device): SyncApi {
   return api;
 }
 
-/** Every envelope the server stores for a vault, read from its database: what
- * a server colluding with a removed member could hand out. */
-function storedEnvelopes(vaultId: string): { epoch: number; userId: string; sealed: string }[] {
+/** Rows read from the server's database. */
+function fromDb<T>(sql: string, ...params: (string | number)[]): T[] {
   const db = new DatabaseSync(join(server.dataDir, "tessera.db"), { readOnly: true });
   try {
-    return db.prepare("SELECT epoch, user_id AS userId, sealed FROM envelopes WHERE vault_id = ?").all(vaultId) as {
-      epoch: number;
-      userId: string;
-      sealed: string;
-    }[];
+    return db.prepare(sql).all(...params) as T[];
   } finally {
     db.close();
   }
+}
+
+/** Every envelope the server stores for a vault, read from its database: what
+ * a server colluding with a removed member could hand out. */
+function storedEnvelopes(vaultId: string): { epoch: number; userId: string; sealed: string }[] {
+  return fromDb("SELECT epoch, user_id AS userId, sealed FROM envelopes WHERE vault_id = ?", vaultId);
+}
+
+/** The seqs of a vault's change rows after `since`, as the database holds
+ * them. */
+function storedSeqs(vaultId: string, since: number): number[] {
+  return fromDb<{ seq: number }>("SELECT seq FROM changes WHERE vault_id = ? AND seq > ?", vaultId, since).map((r) => r.seq);
 }
 
 /** The key an envelope holds, when one of `keys` opens it. */
@@ -484,10 +521,89 @@ async function runSeed(seed: number) {
 
   const isLocalOnly = (d: SimDevice, path: string) => path.includes("(local copy") || d.localOnly.has(path);
 
+  const append = async (d: SimDevice, f: TFile) => {
+    const text = `token-${seed}-${counter++}`;
+    tokens.push({ text, device: d, user: d.user, writable: writes(d.user.standing) && !isLocalOnly(d, f.path), tick: ++tick });
+    await d.vault.modify(f, (await d.vault.read(f)) + text + "\n");
+    trace(`${d.name} (${d.user.standing}) append ${text} to ${f.path}`);
+  };
+  const deleteFile = async (d: SimDevice, f: TFile) => {
+    for (const t of (await d.vault.read(f)).split("\n")) if (t.startsWith("token-")) knowinglyDeleted.add(t);
+    trace(`${d.name} delete ${f.path}`);
+    await d.vault.delete(f);
+  };
+
+  /** The admin runs housekeeping: versions replaced more than the retention
+   * period ago go, and so do the rows before a tombstone that old. */
+  const housekeeping = async () => {
+    const r = await admin.api.adminHousekeeping();
+    prunedRows += r.versions + r.tombstones;
+    trace(`housekeeping: ${r.versions} versions, ${r.tombstones} tombstones`);
+  };
+
+  /** A device goes offline. A writer on another device edits a file twice
+   * and deletes another; once the retention period has passed, housekeeping
+   * prunes rows the device never received. Then it comes back. */
+  const offlinePastRetention = async () => {
+    for (const x of all) x.online = true;
+    await revive();
+    // The owner's devices always qualify.
+    const away = pick(all.filter((x) => x.user.standing !== "out" && x.user.standing !== "pending"));
+    await away.engine!.syncNow();
+    away.online = false;
+    const known = await away.state.load(vaultId);
+    const cursor = known?.cursor ?? 0;
+    const knownPaths = new Set(Object.values(known?.files ?? {}).filter((f) => !f.deleted).map((f) => f.path));
+    trace(`${away.name} goes offline past the retention period at ${cursor}`);
+    // It writes while offline.
+    const mine = away.vault.getMarkdownFiles();
+    if (mine.length) await append(away, pick(mine));
+    // The owner's other device is always one.
+    const w = pick(all.filter((x) => x !== away && x.online && !x.relogin && writes(x.user.standing)));
+    const shared = () => w.vault.getMarkdownFiles().filter((f) => !isLocalOnly(w, f.path));
+    // Preferably files the device knows, so that versions it saw are pruned.
+    const choose = () => {
+      const xs = shared();
+      const seen = xs.filter((f) => knownPaths.has(f.path));
+      return seen.length ? pick(seen) : xs.length ? pick(xs) : null;
+    };
+    let f = choose();
+    if (!f) {
+      f = await w.vault.create(`past${seed}-${counter++}.md`, "");
+      w.created.add(f.path);
+      await w.engine!.syncNow();
+    }
+    for (let i = 0; i < 2; i++) {
+      await append(w, f);
+      await w.engine!.syncNow();
+    }
+    const others = shared().filter((x) => x !== f);
+    const g = others.length ? pick(others) : null;
+    if (g) {
+      await deleteFile(w, g);
+      await w.engine!.syncNow();
+    }
+    const before = storedSeqs(vaultId, cursor);
+    await sleep(RETENTION_S * 1000 + 300);
+    await housekeeping();
+    const left = new Set(storedSeqs(vaultId, cursor));
+    const missed = before.filter((x) => !left.has(x)).length;
+    expect(missed, `seed ${seed}: housekeeping pruned nothing ${away.name} missed`).toBeGreaterThan(0);
+    missedRows += missed;
+    trace(`${away.name} comes back, ${missed} rows since ${cursor} pruned`);
+    away.online = true;
+    await revive();
+    await away.engine!.syncNow();
+  };
+
   try {
     for (let round = 0; round < 40; round++) {
       await observe();
       await revive();
+      if (round === 20) {
+        await offlinePastRetention();
+        await observe();
+      }
       if (rand() < 0.3) await sharingAction();
       const d = pick(all);
       const action = rand();
@@ -500,32 +616,25 @@ async function runSeed(seed: number) {
         }
         trace(`${d.name} create ${p}`);
       } else if (action < 0.55 && files.length) {
-        const f = pick(files);
-        const text = `token-${seed}-${counter++}`;
-        tokens.push({ text, device: d, user: d.user, writable: writes(d.user.standing) && !isLocalOnly(d, f.path), tick: ++tick });
-        await d.vault.modify(f, (await d.vault.read(f)) + text + "\n");
-        trace(`${d.name} (${d.user.standing}) append ${text} to ${f.path}`);
+        await append(d, pick(files));
       } else if (action < 0.7 && files.length) {
         const f = pick(files);
         const to = `${pick(["", "notes/", "moved/"])}renamed${seed}-${counter++}.md`;
         trace(`${d.name} rename ${f.path} -> ${to}`);
         if (!d.vault.getAbstractFileByPath(to)) {
           for (const set of [d.created, d.ownNew, d.haltRenamed]) if (set.delete(f.path)) set.add(to);
-          if (isLocalOnly(d, f.path)) {
-            d.localOnly.add(to);
-            // Known limit (parked for milestone 3, like renames made outside
-            // Tessera): an engine halted at a removal does not follow the
-            // rename, so after a rejoin the new engine finds a new file there,
-            // which a writer uploads and a reader keeps only here.
-            if (d.engine!.status.state === "removed") d.haltRenamed.add(to);
-          }
+          if (isLocalOnly(d, f.path)) d.localOnly.add(to);
+          // Known limit (parked for milestone 3, like renames made outside
+          // Tessera): an engine halted at a removal does not follow the
+          // rename, so after a rejoin the new engine finds a new file there
+          // (unless its text is still the synced one, which it moves back),
+          // which a writer uploads and a reader keeps only here. That holds
+          // for a synced file as well as for a local copy.
+          if (d.engine!.status.state === "removed") d.haltRenamed.add(to);
           await d.vault.rename(f, to);
         }
       } else if (action < 0.8 && files.length) {
-        const f = pick(files);
-        for (const t of (await d.vault.read(f)).split("\n")) if (t.startsWith("token-")) knowinglyDeleted.add(t);
-        trace(`${d.name} delete ${f.path}`);
-        await d.vault.delete(f);
+        await deleteFile(d, pick(files));
       } else if (action < 0.9) {
         d.online = !d.online;
         trace(`${d.name} online=${d.online}`);
@@ -540,8 +649,13 @@ async function runSeed(seed: number) {
           await x.engine!.syncNow();
         }
       }
+      if (rand() < 0.15) await housekeeping();
     }
 
+    // Past the retention period, housekeeping runs once more: the devices
+    // still offline come back to pruned versions.
+    await sleep(RETENTION_S * 1000 + 300);
+    await housekeeping();
     // Everyone online; the owner's devices first, so activations happen.
     for (const d of all) d.online = true;
     await observe();
@@ -592,6 +706,9 @@ async function runSeed(seed: number) {
     const quiet = await headSeq();
     for (const d of all) await d.engine!.syncNow();
     expect(await headSeq(), `seed ${seed}: devices still upload`).toBe(quiet);
+    // Housekeeping once more, on the final state: it may prune only what is
+    // older than the newest versions.
+    await housekeeping();
 
     const snaps = new Map<SimDevice, Record<string, string>>();
     for (const d of all) snaps.set(d, await snapshot(d.adapter));
@@ -651,6 +768,44 @@ async function runSeed(seed: number) {
     const allChanges = page.changes;
     expect(Math.max(0, ...allChanges.map((c) => c.seq)), `seed ${seed}: the changes do not reach the head`).toBe(page.headSeq);
     const changes = allChanges.filter((c) => c.epoch === newest);
+
+    // Every remaining file has its newest version. The server holds the row
+    // its files row names (a deleted file's tombstone included), and it is
+    // the newest the changes offer for the file.
+    const filesRows = fromDb<{ fileId: string; version: number }>(
+      "SELECT file_id AS fileId, version FROM files WHERE vault_id = ?",
+      vaultId,
+    );
+    const newestOf = new Map<string, RemoteChange>();
+    for (const c of allChanges) if ((newestOf.get(c.fileId)?.version ?? -1) < c.version) newestOf.set(c.fileId, c);
+    expect(filesRows.length, `seed ${seed}: no files`).toBeGreaterThan(0);
+    expect(
+      Object.fromEntries([...newestOf].map(([id, c]) => [id, c.version])),
+      `seed ${seed}: the changes miss a file's newest version`,
+    ).toEqual(Object.fromEntries(filesRows.map((r) => [r.fileId, r.version])));
+    // Those versions, opened, are the shared files, and every device in the
+    // vault holds them.
+    const serverFiles: Record<string, string> = {};
+    for (const c of newestOf.values()) {
+      if (c.deleted) continue;
+      const record = await verifyRecord(ownerView, c, (blobId) => observer().getBlob(vaultId, blobId));
+      expect(record.ok, `seed ${seed}: the newest version of ${c.fileId} does not verify`).toBe(true);
+      if (!record.ok || record.meta.kind !== "file") continue;
+      const opened = openContent(ownerView, c, record.meta, record.contentCt);
+      expect(opened.ok && opened.content, `seed ${seed}: the newest version of ${record.meta.path} does not open`).toBeTruthy();
+      if (opened.ok && opened.content) serverFiles[record.meta.path] = Buffer.from(opened.content).toString("latin1");
+    }
+    expect(serverFiles, `seed ${seed}: the server's newest versions differ from the shared files`).toEqual(reference);
+    for (const u of users) {
+      if (u.standing === "out") continue;
+      for (const d of u.devices) {
+        const st = (await d.state.load(vaultId))!;
+        expect(st.cursor, `seed ${seed}: ${d.name} cursor`).toBe(page.headSeq);
+        for (const [id, c] of newestOf) {
+          expect(st.files[id]?.version, `seed ${seed}: ${d.name} holds another version of ${id}`).toBe(c.version);
+        }
+      }
+    }
     for (const u of members) {
       if (u.standing !== "out") continue;
       removedChecked++;
@@ -773,6 +928,10 @@ describe("sharing simulation", () => {
   });
   it("checked envelopes and changes against lost devices' keys across the seeds", () => {
     expect(thiefChecks).toBeGreaterThan(0);
+  });
+  it("pruned versions, some of them never received by a device offline past the retention period", () => {
+    expect(prunedRows).toBeGreaterThan(0);
+    expect(missedRows).toBeGreaterThan(0);
   });
   it("checked the commitments of users from before next keys across the seeds", () => {
     expect(commitmentChecks).toBeGreaterThan(0);

@@ -49,7 +49,15 @@ export interface TestServer {
 }
 
 export async function startServer(
-  opts: { signupMode?: string; maxFileMB?: number; port?: number } = {},
+  opts: {
+    signupMode?: string;
+    maxFileMB?: number;
+    port?: number;
+    /** The server's test-only TESSERA_RETENTION_SECONDS: housekeeping (run
+     * by an admin with `adminHousekeeping`) then prunes versions replaced
+     * this many seconds ago. Unreferenced blobs still wait a day. */
+    retentionSeconds?: number;
+  } = {},
 ): Promise<TestServer> {
   const bin = build();
   const dataDir = mkdtempSync(join(tmpdir(), "tessera-server-data-"));
@@ -64,6 +72,7 @@ export async function startServer(
     TESSERA_DATA_DIR: dataDir,
     TESSERA_SIGNUP_MODE: opts.signupMode ?? "open",
     TESSERA_MAX_FILE_MB: String(opts.maxFileMB ?? 200),
+    ...(opts.retentionSeconds !== undefined && { TESSERA_RETENTION_SECONDS: String(opts.retentionSeconds) }),
   };
   const launch = async () => {
     const proc = spawn(bin, [], { env, stdio: ["ignore", "pipe", "pipe"] });
