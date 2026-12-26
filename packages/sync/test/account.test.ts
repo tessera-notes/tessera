@@ -602,4 +602,18 @@ describe("SyncAccount.recover", () => {
     await again.replaceKeys("pw fresh next 2", "pw fresh next 3");
     expect(hashNextKey(again.keys.signPublic)).toBe(r.nextSignHash);
   });
+
+  it("recover gives an account without any next key one with a recovery copy, losing nothing", async () => {
+    const e = email();
+    // Never logged in since signing up without a next key: it has none.
+    const words = await signUpWithoutNextKey(e, "pw no next key");
+    const r = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw got next key", laptop);
+    expect(r.lostNextKeyProtection).toBe(false);
+    expect(r.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await r.api.me()).nextSignHash).toBe(r.nextSignHash);
+    // Its recovery copy opens with the words.
+    const again = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw got next key 2", laptop);
+    expect(again.lostNextKeyProtection).toBe(false);
+    expect(again.nextSignHash).toBe(r.nextSignHash);
+  });
 });

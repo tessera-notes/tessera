@@ -251,6 +251,10 @@ const heldForKey = (n: number) => `Waiting for the owner's new key; ${n} ${n ===
 
 const STILL_STALE = "Another device kept changing this file while it uploaded, so it is not uploaded yet. The next sync tries again.";
 
+/** The last push round's commit found the file's uploaded blob deleted on
+ * the server (`missing_blob`): the next cycle uploads it again. */
+const UPLOAD_LOST = "This file's upload was lost on the server; it will be sent again";
+
 /** A waiting member asks its owner again at least this often (the server
  * keeps the latest request; one may have been lost or deleted). */
 const REQUEST_AGAIN_MS = 10 * 60_000;
@@ -694,19 +698,21 @@ export class SyncEngine {
       await this.pull();
       if (this.k.role === "reader") await this.putBackReaderEdits(flush);
       let stuck: string[] = [];
+      let lost = new Set<string>();
       for (let round = 0; round < PUSH_ROUNDS; round++) {
-        const { stale, deferred, committed } = await this.push(flush);
+        const { stale, lostBlobs, deferred, committed } = await this.push(flush);
         if (deferred) this.schedule();
         // Pull again to move the cursor past our own commits (and anything
         // that raced them), so their push notices need no extra cycle.
         if (stale.length || committed) await this.pull();
         stuck = stale;
+        lost = lostBlobs;
         if (!stale.length) break;
       }
-      // Still stale after the last round: reported (until it uploads or
-      // needs no upload) rather than shown as synced.
+      // Still stale (or its blob lost) after the last round: reported
+      // (until it uploads or needs no upload) rather than shown as synced.
       for (const path of stuck) {
-        this.fileErrors.set(path, STILL_STALE);
+        this.fileErrors.set(path, lost.has(path) ? UPLOAD_LOST : STILL_STALE);
         this.refused.add(path);
       }
       this.status.errors = [
@@ -973,10 +979,20 @@ export class SyncEngine {
    * below this device's change cursor. The head never goes down otherwise
    * (pruning keeps it), and the cursor only takes seqs the server sent, so
    * a device that is new, or never synced past what the server still has,
-   * is never taken for one that did. */
+   * is never taken for one that did. A vault the server does not know
+   * (404) is the vault of a removed member, unless the keyring went back
+   * too: a vault created after the backup the server was restored from,
+   * which the keyring pinned. So with a keyring, that read-only check
+   * comes first (`KeyringRollbackError`). */
   private async checkNotRestored(): Promise<void> {
     if (this.st.cursor === 0) return;
-    const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1));
+    let res;
+    try {
+      res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1));
+    } catch (e) {
+      if (e instanceof RemovedError && this.useKeyring) await Keyring.load(this.api, this.account, this.keyringSeen);
+      throw e;
+    }
     if (res.headSeq < this.st.cursor) throw new ServerRestoredError("changes");
   }
 
@@ -1685,8 +1701,11 @@ export class SyncEngine {
     });
   }
 
-  /** `stale`: the paths whose commit was refused as stale. */
-  private async push(flush: boolean): Promise<{ stale: string[]; deferred: boolean; committed: boolean }> {
+  /** `stale`: the paths whose commit was refused as stale, or (`lostBlobs`,
+   * also in `stale`) whose blob the server no longer had. */
+  private async push(
+    flush: boolean,
+  ): Promise<{ stale: string[]; lostBlobs: Set<string>; deferred: boolean; committed: boolean }> {
     const local = await this.scanLocal();
     let ops = this.reconcile(local);
     // A vault folder that is suddenly empty (an unmounted drive, a broken
@@ -1725,7 +1744,7 @@ export class SyncEngine {
       }
     }
     this.setStatus({ pending: ops.length });
-    if (ops.length === 0) return { stale: [], deferred, committed: false };
+    if (ops.length === 0) return { stale: [], lostBlobs: new Set(), deferred, committed: false };
     // Encrypt only with the newest epoch, and only in a role that writes.
     if (!this.keysFresh && this.canReload()) await this.reloadKeys();
     // Pending, a reader, or waiting for the owner's new epoch: the edits
@@ -1734,13 +1753,14 @@ export class SyncEngine {
     if (!canWrite(this.k)) {
       const writer = this.k.role === "owner" || this.k.role === "editor";
       this.heldForKey = writer ? ops.length : 0;
-      return { stale: [], deferred, committed: false };
+      return { stale: [], lostBlobs: new Set(), deferred, committed: false };
     }
     this.heldForKey = 0;
 
     const epoch = this.k.currentEpoch;
     const key = this.k.epochs.get(epoch)!;
     const stale: string[] = [];
+    const lostBlobs = new Set<string>();
     let committed = false;
     /** The smallest file refused for the quota in this push: no larger one
      * is sent until the next cycle. */
@@ -1765,6 +1785,7 @@ export class SyncEngine {
           // (housekeeping keeps one without a commit for a day): the next
           // round uploads the content again under a new blob id.
           this.reuploaded.add(op.path);
+          lostBlobs.add(op.path);
           stale.push(op.path);
         } else if (r.error === "stale" || (r.error === "stale_epoch" && this.canReload())) {
           // `stale_epoch`: another owner device made a new key after these
@@ -1870,7 +1891,7 @@ export class SyncEngine {
       if (batch.length >= 100) await flushBatch();
     }
     await flushBatch();
-    return { stale, deferred, committed };
+    return { stale, lostBlobs, deferred, committed };
   }
 }
 

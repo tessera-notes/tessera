@@ -19,7 +19,6 @@ import {
   unwrapNextKey,
   unwrapPreviousKeys,
   wrapNextKey,
-  type NextKey,
   type UserKeys,
 } from "./crypto";
 import { reencryptKeyring, type KeyringVersionStore } from "./keyring";
@@ -200,7 +199,8 @@ export class SyncAccount {
    * too; every other session of the account is signed out. When the words
    * cannot open the account's next key (it has no recovery copy), a fresh
    * one with a recovery copy replaces it, and `lostNextKeyProtection` is
-   * set on the result. Words that check out but are not this account's
+   * set on the result; an account without any next key gets one too,
+   * losing nothing. Words that check out but are not this account's
    * (or an unknown email) throw `WRONG_WORDS`. */
   static async recover(
     api: SyncApi,
@@ -213,39 +213,59 @@ export class SyncAccount {
       throw new Error(`Use a new password of at least ${MIN_PASSWORD_LENGTH} characters.`);
     }
     const recoveryKey = recoveryKeyFromWords(words);
-    let start;
-    try {
-      start = await api.recoverStart(email.trim(), recoveryAuthKey(recoveryKey));
-    } catch (e) {
-      if (e instanceof SyncApiError && e.code === "bad_credentials") throw new Error(WRONG_WORDS, { cause: e });
-      throw e;
-    }
+    const start = async () => {
+      try {
+        return await api.recoverStart(email.trim(), recoveryAuthKey(recoveryKey));
+      } catch (e) {
+        if (e instanceof SyncApiError && e.code === "bad_credentials") throw new Error(WRONG_WORDS, { cause: e });
+        throw e;
+      }
+    };
+    const started = await start();
     const wrap = recoveryWrapKey(recoveryKey);
-    const keys = unlockWithRecovery(fromB64u(start.encPrivateRecovery), recoveryKey);
-    const previous = start.encPreviousKeysRecovery ? unwrapPreviousKeys(fromB64u(start.encPreviousKeysRecovery), wrap) : [];
+    const keys = unlockWithRecovery(fromB64u(started.encPrivateRecovery), recoveryKey);
+    const previous = started.encPreviousKeysRecovery ? unwrapPreviousKeys(fromB64u(started.encPreviousKeysRecovery), wrap) : [];
     // The words open the next key only through its recovery copy. Without
-    // one, the account's next key (if any) is out of reach: a fresh one,
+    // one, any next key the account has is out of reach, and a fresh one,
     // with a recovery copy, replaces it in the same step.
-    let next: NextKey;
-    let fresh = false;
-    if (start.encNextKeyRecovery) {
-      next = unwrapNextKey(fromB64u(start.encNextKeyRecovery), wrap);
-    } else {
-      next = await newNextKey();
-      fresh = true;
-    }
-    const wrapped = await rewrapForPassword(keys, newPassword, { next, previous, kdf: start.kdf });
-    await api.recoverFinish({
-      resetToken: start.resetToken,
+    const copied = !!started.encNextKeyRecovery;
+    const next = copied ? unwrapNextKey(fromB64u(started.encNextKeyRecovery), wrap) : await newNextKey();
+    const wrapped = await rewrapForPassword(keys, newPassword, { next, previous, kdf: started.kdf });
+    const base = {
       newKdfSalt: wrapped.kdfSalt,
       newAuthKey: wrapped.authKey,
       encPrivateMaster: wrapped.encPrivateMaster,
-      encNextKey: wrapped.encNextKey!,
       ...(wrapped.encPreviousKeys && { encPreviousKeys: wrapped.encPreviousKeys }),
-      ...(fresh && { nextSignHash: hashNextKey(next.signPublic), encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, wrap)) }),
-    });
+    };
+    const fresh = {
+      encNextKey: wrapped.encNextKey!,
+      nextSignHash: hashNextKey(next.signPublic),
+      encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, wrap)),
+    };
+    let lost = false;
+    if (copied) {
+      await api.recoverFinish({ resetToken: started.resetToken, ...base, encNextKey: wrapped.encNextKey! });
+    } else {
+      // Whether the account has a next key only the server knows. Finished
+      // without one first: the server refuses that (400, the token stays
+      // unused) exactly when the account has a next key, which the fresh
+      // one then replaces, losing what its vaults commit to. An account
+      // without any is finished, then gets the fresh one by a second reset
+      // with the same words, losing nothing.
+      try {
+        await api.recoverFinish({ resetToken: started.resetToken, ...base });
+      } catch (e) {
+        if (!(e instanceof SyncApiError && e.status === 400)) throw e;
+        await api.recoverFinish({ resetToken: started.resetToken, ...base, ...fresh });
+        lost = true;
+      }
+      if (!lost) {
+        const again = await start();
+        await api.recoverFinish({ resetToken: again.resetToken, ...base, ...fresh });
+      }
+    }
     const account = await SyncAccount.logIn(api, email, newPassword, device);
-    account.lostNextKeyProtection = fresh;
+    account.lostNextKeyProtection = lost;
     return account;
   }
 

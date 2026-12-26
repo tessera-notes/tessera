@@ -2664,9 +2664,23 @@ describe("SyncEngine storage quotas", () => {
     const user = await newUser(server);
     const log: string[] = [];
     let prune = 0;
+    /** Answers for the next commits: "stale" refuses every change as stale,
+     * "lost" as if its blob was pruned. */
+    const script: ("stale" | "lost")[] = [];
     // As if housekeeping deleted each uploaded blob before its commit came.
     const pruning: typeof fetch = async (input, init) => {
       log.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname.replace(/^\/api\/v1/, "")}`);
+      const next = String(input).endsWith("/commit") ? script.shift() : undefined;
+      if (next === "stale") {
+        const { changes } = JSON.parse(String(init!.body)) as { changes: { fileId: string }[] };
+        const results = changes.map((c) => ({ fileId: c.fileId, ok: false, error: "stale" }));
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (next === "lost") {
+        const body = JSON.parse(String(init!.body)) as { changes: { contentBlobId: string | null }[] };
+        for (const c of body.changes) if (c.contentBlobId) c.contentBlobId = randomId();
+        return fetch(input, { ...init, body: JSON.stringify(body) });
+      }
       if (prune > 0 && String(input).endsWith("/commit")) {
         prune--;
         const body = JSON.parse(String(init!.body)) as { changes: { contentBlobId: string | null }[] };
@@ -2709,6 +2723,25 @@ describe("SyncEngine storage quotas", () => {
     expect(a.engine!.status.state).toBe("idle");
     await b.engine!.syncNow();
     expect(await text(b, "again.md")).toBe("never kept\n");
+
+    // Lost in the last push round: said so, and sent again on the next cycle.
+    await a.engine!.stop();
+    const engine = new SyncEngine({
+      vault: a.vault, api: a.account.api, account: a.account, state: a.state, deviceName: a.name, options: ALL_ON, vaultId,
+      debounceMs: 20, pollMs: 3_600_000,
+    });
+    a.engine = engine;
+    await engine.start();
+    await engine.syncNow();
+    script.push("stale", "stale", "stale", "stale", "stale", "lost");
+    await a.vault.create("last.md", "lost in the last round\n");
+    await engine.syncNow();
+    expect(script).toEqual([]);
+    expect(engine.status.errors).toEqual([{ path: "last.md", message: "This file's upload was lost on the server; it will be sent again" }]);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    await b.engine!.syncNow();
+    expect(await text(b, "last.md")).toBe("lost in the last round\n");
   });
 });
 
@@ -2724,6 +2757,9 @@ describe("SyncEngine after a server restore", () => {
   let merge: { vaultId: string; desk: Device };
   // `gone`: created after the backup.
   let gone: { vaultId: string; spare: Device };
+  // `goneShared`: also created after the backup, by a device syncing with
+  // the keyring (as the app does), whose store saw the keyring's version.
+  let goneShared: { vaultId: string; device: Device; seen: MemoryKeyringVersionStore };
 
   /** The same device after the restore signed everyone out: logged in
    * again, with its files and sync state as they were. */
@@ -2764,6 +2800,15 @@ describe("SyncEngine after a server restore", () => {
     await desk.vault.create("new.md", "added after the backup\n");
     await desk.engine!.syncNow();
     gone = { vaultId: await createRemote(spare), spare };
+    const shared = await device(own, user, "Spare 2", { "k.md": "made with the keyring after the backup\n" });
+    kept.push(shared);
+    const seen = new MemoryKeyringVersionStore();
+    const made = await connectNewVault({
+      vault: shared.vault, api: shared.account.api, account: shared.account, state: shared.state, deviceName: shared.name,
+      options: ALL_ON, name: "Shared notes", keyring: await Keyring.load(shared.account.api, shared.account, seen), keyringSeen: seen, ...fast,
+    });
+    shared.engine = made.engine;
+    goneShared = { vaultId: made.vaultId, device: shared, seen };
     for (const d of kept) await d.engine?.stop();
     await own.restore(file);
   });
@@ -2856,5 +2901,22 @@ describe("SyncEngine after a server restore", () => {
     expect(err).toBeInstanceOf(VaultGoneError);
     expect((err as Error).message).toBe("This vault is not on the server any more");
     expect(await spare.state.load(goneId)).toEqual(before);
+
+    // With the keyring the engine shows such a vault as restored, not
+    // removed: the keyring went back too. Reconnecting then finds it gone.
+    const { vaultId: sharedId, device: shared, seen } = goneShared;
+    await relogin(shared);
+    const sharedBefore = await shared.state.load(sharedId);
+    shared.engine = new SyncEngine({
+      vault: shared.vault, api: shared.account.api, account: shared.account, state: shared.state, deviceName: shared.name,
+      options: ALL_ON, vaultId: sharedId, useKeyring: true, keyringSeen: seen, ...fast,
+    });
+    await shared.engine.start();
+    expect(shared.engine.status).toMatchObject({ state: "restored", restoredBy: "keyring", errors: [{ path: "", message: RESTORED }] });
+    const sharedErr = await reconnectVault({
+      ...connectOpts(shared, sharedId), cause: "keyring", useKeyring: true, keyringSeen: seen,
+    }).catch((e: unknown) => e);
+    expect(sharedErr).toBeInstanceOf(VaultGoneError);
+    expect(await shared.state.load(sharedId)).toEqual(sharedBefore);
   });
 });
