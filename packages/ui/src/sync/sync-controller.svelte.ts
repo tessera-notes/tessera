@@ -2,6 +2,7 @@
 // for the settings tab, status icon and panel (sync design 9).
 
 import {
+  b64u,
   changeRole,
   connectExistingVault,
   connectNewVault,
@@ -142,6 +143,8 @@ export interface DeletedRow extends DeletedEntry {
 }
 
 export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
+
+export const KEYS_REPLACED_ELSEWHERE = "This device's keys were replaced on another device. Log in with your new password.";
 
 export const KEYS_UNSAVED = "Your new keys are in use, but this device could not store them. Try again, or log out and log in with your new password.";
 
@@ -311,7 +314,9 @@ export class SyncController {
       const saved = this.secrets ? await SyncAccount.savedServer(this.secrets) : null;
       this.serverUrl = this.connection?.serverUrl ?? saved ?? "";
       if (saved && this.secrets) {
-        this.account = await SyncAccount.restore(new SyncApi(saved), this.secrets);
+        const restored = await SyncAccount.restore(new SyncApi(saved), this.secrets);
+        this.account = restored && (await this.withServerKeys(restored));
+        if (restored && !this.account) this.error = KEYS_REPLACED_ELSEWHERE;
         this.noteAccount();
       }
       if (this.account && this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
@@ -609,6 +614,23 @@ export class SyncController {
     return same ? "same" : saved;
   }
 
+  /** `account`, restored from this device, when the server holds its keys;
+   * the saved account when another window stored newer keys meanwhile that
+   * the server holds; null when the keys were replaced and never stored
+   * here (a session survives a replacement made with it). Offline or
+   * signed out, `account` as it is: the engine reports that. */
+  private async withServerKeys(account: SyncAccount): Promise<SyncAccount | null> {
+    let me;
+    try {
+      me = await account.api.me();
+    } catch {
+      return account;
+    }
+    if (me.signPublic === b64u(account.keys.signPublic)) return account;
+    const saved = this.secrets ? await SyncAccount.restore(new SyncApi(account.api.baseUrl), this.secrets) : null;
+    return saved && saved.userId === account.userId && me.signPublic === b64u(saved.keys.signPublic) ? saved : null;
+  }
+
   /** Something another window of this device could explain went wrong: it
    * may have replaced this account's keys (a lost device) or logged in or
    * out again. Follows the saved account: a newer one is adopted and sync
@@ -641,11 +663,19 @@ export class SyncController {
       this.noteAccount();
       return true;
     }
-    this.account = saved;
+    const checked = await this.withServerKeys(saved);
+    if (this.account !== account) return true;
+    if (!checked) {
+      this.account = null;
+      this.error = KEYS_REPLACED_ELSEWHERE;
+      this.noteAccount();
+      return true;
+    }
+    this.account = checked;
     this.accountState = "active";
     this.noteAccount();
     const c = this.connection;
-    if (c && c.serverUrl === saved.api.baseUrl) {
+    if (c && c.serverUrl === checked.api.baseUrl) {
       try {
         await this.startEngine(c.vaultId);
       } catch (e) {

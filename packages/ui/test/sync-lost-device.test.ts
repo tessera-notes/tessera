@@ -59,7 +59,7 @@ import {
   type SecretStore,
 } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
-import { KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
+import { KEYS_REPLACED_ELSEWHERE, KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { acceptKeyChanges, requestKeyChange } from "../../sync/src/keychange";
 import * as idb from "../src/sync/idb-sync-state";
@@ -106,13 +106,13 @@ const nextEmail = (who: string) => `${who}${++apps}-${Date.now()}@example.com`;
 
 /** A vault open in the app on a device with a keystore (`secrets`, shared
  * by the windows of one device). */
-async function appFor(name: string, secrets = new MemorySecrets()) {
+async function appFor(name: string, secrets = new MemorySecrets(), vaultPath = `/${name}-${++apps}`) {
   const vault = new Vault(new MemoryAdapter({ "Note.md": `from ${name}\n` }));
   await vault.load();
   const notices: string[] = [];
   const app = {
     vault,
-    vaultPath: `/${name}-${++apps}`,
+    vaultPath,
     name,
     platform: { isMobile: false, os: "linux", deviceName: name, secrets },
     notice: (text: string) => void notices.push(text),
@@ -376,6 +376,29 @@ describe("SyncController with a server", () => {
     expect(b.sync.account).toBeNull();
     expect(b.sync.foreignKeys).toBeNull();
     expect(b.notices.join(" ")).not.toMatch(/compromised/);
+  });
+
+  test("a start with stored keys the server no longer holds asks to log in instead of syncing", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    // The keys were replaced, but this device kept the old ones (its
+    // session survives the replacement), and the app starts again.
+    a.secrets.failSets = 1;
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.keysUnsaved).toBe(true);
+    a.sync.dispose();
+    const again = await appFor("owner", a.secrets, a.app.vaultPath);
+    expect(again.sync.connection).not.toBeNull();
+    expect(again.sync.account).toBeNull();
+    expect(again.sync.uiState).toBe("log-in");
+    expect(again.sync.error).toBe(KEYS_REPLACED_ELSEWHERE);
+    expect(again.sync.foreignKeys).toBeNull();
+    expect(again.notices.join(" ")).not.toMatch(/compromised/);
+
+    // The new password logs in and syncs.
+    await again.sync.logIn(server.url, a.email, "second password long");
+    expect(again.sync.error).toBeNull();
+    await again.sync.syncNow();
+    expect(again.sync.uiState).toBe("idle");
   });
 
   test("a failed save of the new keys stops there, and Try again saves them and finishes", { timeout: 60_000 }, async () => {
