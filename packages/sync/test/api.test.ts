@@ -14,6 +14,7 @@ import {
   unwrapPreviousKeys,
   wrapPreviousKeys,
 } from "../src/crypto";
+import { createRemoteVault } from "../src/vault-keys";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -375,6 +376,76 @@ describe("SyncApi request timeouts", () => {
     const e = await err;
     expect(e).toBeInstanceOf(SyncApiError);
     expect((e as SyncApiError).code).toBe("network");
+  });
+});
+
+describe("SyncApi admin, sign-up codes and quotas", () => {
+  let own: TestServer;
+  let admin: SyncAccount;
+  beforeAll(async () => {
+    own = await startServer();
+    ({ account: admin } = await SyncAccount.signUp(new SyncApi(own.url), "root@example.com", "admin password", own.setupCode));
+  });
+  afterAll(() => own.stop());
+
+  it("admin calls reach the admin endpoints", async () => {
+    const { account: sam } = await SyncAccount.signUp(new SyncApi(own.url), "sam@example.com", "sam password");
+    await expect(sam.api.adminUsers()).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+    const users = await admin.api.adminUsers();
+    expect(users.map((u) => u.email)).toEqual(["root@example.com", "sam@example.com"]);
+    expect(users[1]).toMatchObject({ id: sam.userId, quotaMB: null, disabled: false, admin: false, ownedBytes: 0 });
+    expect(users[1]!.lastSeen).toBeGreaterThan(0);
+    expect(await admin.api.adminUpdateUser(sam.userId, { quotaMB: 5 })).toMatchObject({ id: sam.userId, quotaMB: 5 });
+    expect(await admin.api.adminUpdateUser(sam.userId, { quotaMB: null })).toMatchObject({ quotaMB: null });
+    await expect(admin.api.adminUpdateUser(admin.userId, { disabled: true })).rejects.toMatchObject({ status: 409, code: "self" });
+
+    expect(await admin.api.adminSettings()).toEqual({
+      signupMode: { value: "open", source: "env" },
+      defaultQuotaMB: { value: 0, source: "env" },
+    });
+    expect((await admin.api.adminUpdateSettings({ signupMode: "invite" })).signupMode).toEqual({ value: "invite", source: "admin" });
+    await expect(SyncAccount.signUp(new SyncApi(own.url), "kim@example.com", "kim password")).rejects.toMatchObject({
+      status: 403,
+      code: "bad_signup_code",
+    });
+    const code = await admin.api.adminCreateSignupCode("for Kim", 3);
+    expect(code.expiresAt - Date.now()).toBeGreaterThan(2.9 * 86_400_000);
+    const unused = await admin.api.adminCreateSignupCode();
+    const { account: kim } = await SyncAccount.signUp(new SyncApi(own.url), "kim@example.com", "kim password", undefined, undefined, {
+      signupCode: code.code.toLowerCase(),
+    });
+    const codes = await admin.api.adminSignupCodes();
+    expect(codes.map((c) => [c.id, c.note, c.usedBy]).sort()).toEqual(
+      [
+        [unused.id, "", null],
+        [code.id, "for Kim", kim.userId],
+      ].sort(),
+    );
+    await admin.api.adminDeleteSignupCode(unused.id);
+    await expect(admin.api.adminDeleteSignupCode(unused.id)).rejects.toMatchObject({ status: 404 });
+    expect((await admin.api.adminUpdateSettings({ signupMode: null })).signupMode).toEqual({ value: "open", source: "env" });
+
+    const report = await admin.api.adminHousekeeping();
+    expect(report).toMatchObject({ versions: 0, tombstones: 0, blobs: 0, invites: 0, bytesFreed: 0 });
+    expect(report.at).toBeGreaterThan(0);
+    const stats = await admin.api.adminStats();
+    expect(stats).toMatchObject({ users: 3, vaults: 0, storedBytes: 0, blobs: 0 });
+    expect(stats.lastHousekeeping).toEqual(report);
+  });
+
+  it("an early quota refusal of a large upload is a quota_exceeded error, not a network error", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), "big@example.com", "big password");
+    await admin.api.adminUpdateUser(account.userId, { quotaMB: 1 });
+    const { vaultId } = await createRemoteVault(account.api, account, "Big");
+    // Far more than the server reads of a body it refuses before reading
+    // (filled, not random: libsodium takes seconds for this many random bytes).
+    const big = new Uint8Array(8 * 1024 * 1024).fill(7);
+    const err = await account.api.putBlob(vaultId, randomId(), big).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SyncApiError);
+    expect(err).toMatchObject({ status: 413, code: "quota_exceeded" });
+    // Under the quota it is stored.
+    expect(await account.api.putBlob(vaultId, randomId(), randomBytes(1000))).toBe(1000);
   });
 });
 

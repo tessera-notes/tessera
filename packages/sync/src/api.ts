@@ -3,6 +3,11 @@
 import { b64u, type KdfParams } from "./crypto";
 import type {
   AcceptInviteRequest,
+  AdminSettings,
+  AdminSettingsPatch,
+  AdminStats,
+  AdminUser,
+  AdminUserPatch,
   AppendEpochRequest,
   AppendMembershipRequest,
   ChangeInput,
@@ -13,6 +18,7 @@ import type {
   DeletedFile,
   DeviceInfo,
   DeviceInput,
+  HousekeepingReport,
   InviteInfo,
   InviteSummary,
   KeyChangeRequest,
@@ -21,13 +27,17 @@ import type {
   LoginResponse,
   Me,
   MemberInfo,
+  NewSignupCode,
   NextKeyRequest,
   PasswordRequest,
   PostKeyChangeRequest,
   PutGrantRequest,
+  RecoverFinishRequest,
+  RecoverStartResponse,
   RemoteChange,
   ReplaceKeysRequest,
   SecretsResponse,
+  SignupCodeInfo,
   SignupRequest,
   SignupResponse,
   VaultSummary,
@@ -222,6 +232,18 @@ export class SyncApi {
     return this.empty("POST", "/auth/keys", body);
   }
 
+  /** Start a password reset with the recovery words' `recoveryAuth`; no
+   * session needed. Wrong words and unknown emails both answer 401
+   * `bad_credentials`. */
+  recoverStart(email: string, recoveryAuth: Uint8Array): Promise<RecoverStartResponse> {
+    return this.json("POST", "/auth/recover/start", { email, recoveryAuth: b64u(recoveryAuth) });
+  }
+
+  /** Store the new password's keys; signs out every session of the account. */
+  recoverFinish(body: RecoverFinishRequest): Promise<void> {
+    return this.empty("POST", "/auth/recover/finish", body);
+  }
+
   me(): Promise<Me> {
     return this.json("GET", "/me");
   }
@@ -342,6 +364,52 @@ export class SyncApi {
   /** Files whose current version is a deletion. */
   deleted(vaultId: string): Promise<DeletedFile[]> {
     return this.json("GET", `/vaults/${enc(vaultId)}/deleted`);
+  }
+
+  // ----- admin: enabled admins only, 403 `forbidden` for anyone else -----
+
+  /** Every account, oldest first. */
+  adminUsers(): Promise<AdminUser[]> {
+    return this.json("GET", "/admin/users");
+  }
+
+  /** Disable or enable an account, set its quota, or make it an admin;
+   * answers the updated account. 409 `self` or `last_admin` when refused. */
+  adminUpdateUser(id: string, patch: AdminUserPatch): Promise<AdminUser> {
+    return this.json("PATCH", `/admin/users/${enc(id)}`, patch);
+  }
+
+  adminSettings(): Promise<AdminSettings> {
+    return this.json("GET", "/admin/settings");
+  }
+
+  /** Null hands a setting back to the environment. */
+  adminUpdateSettings(patch: AdminSettingsPatch): Promise<AdminSettings> {
+    return this.json("PATCH", "/admin/settings", patch);
+  }
+
+  /** Newest first. */
+  adminSignupCodes(): Promise<SignupCodeInfo[]> {
+    return this.json("GET", "/admin/signup-codes");
+  }
+
+  /** A code valid for `days` (1 to 30; 7 when left out). The code itself is
+   * only in this answer. */
+  adminCreateSignupCode(note?: string, days?: number): Promise<NewSignupCode> {
+    return this.json("POST", "/admin/signup-codes", { ...(note !== undefined && { note }), ...(days !== undefined && { days }) });
+  }
+
+  adminDeleteSignupCode(id: string): Promise<void> {
+    return this.empty("DELETE", `/admin/signup-codes/${enc(id)}`);
+  }
+
+  adminStats(): Promise<AdminStats> {
+    return this.json("GET", "/admin/stats");
+  }
+
+  /** Run housekeeping now; answers its report. */
+  adminHousekeeping(): Promise<HousekeepingReport> {
+    return this.json("POST", "/admin/housekeeping");
   }
 
   /** Open the push socket and keep it open (reconnecting with backoff up to

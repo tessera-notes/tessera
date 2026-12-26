@@ -23,6 +23,10 @@ export interface SignupRequest {
   encNextKey?: string;
   encNextKeyRecovery?: string;
   setupCode?: string;
+  /** In `invite` mode: a sign-up code from an admin, or the id of a vault
+   * invite (each at most 100 bytes). */
+  signupCode?: string;
+  inviteId?: string;
   device: DeviceInput;
 }
 
@@ -85,6 +89,32 @@ export interface ReplaceKeysRequest {
   /** The keyring re-encrypted for the new keys, as the next version of the
    * stored one; required when there is one. */
   keyring?: { version: number; data: string };
+}
+
+/** `POST /auth/recover/start`: each enc* field is empty when the account
+ * has none. */
+export interface RecoverStartResponse {
+  resetToken: string;
+  /** The account's password KDF, which the new password uses too. */
+  kdf: KdfParams;
+  encPrivateRecovery: string;
+  encNextKeyRecovery: string;
+  encPreviousKeysRecovery: string;
+}
+
+/** `POST /auth/recover/finish`. */
+export interface RecoverFinishRequest {
+  resetToken: string;
+  newKdfSalt: string;
+  newAuthKey: string;
+  encPrivateMaster: string;
+  /** Required when the account has the blob, refused when it has none. */
+  encNextKey?: string;
+  encPreviousKeys?: string;
+  /** With `encNextKey`, a fresh next key, only when `encNextKeyRecovery`
+   * was empty at start. */
+  nextSignHash?: string;
+  encNextKeyRecovery?: string;
 }
 
 export interface Me {
@@ -290,4 +320,82 @@ export interface RemoteChange {
 export interface ChangesResponse {
   changes: RemoteChange[];
   headSeq: number;
+}
+
+// ----- admin (`/admin/`, enabled admins only) -----
+
+export type SignupMode = "open" | "invite" | "closed";
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  created: number;
+  /** The newest device's, 0 without devices. */
+  lastSeen: number;
+  ownedBytes: number;
+  /** Null when the default applies. */
+  quotaMB: number | null;
+  disabled: boolean;
+  admin: boolean;
+}
+
+/** `PATCH /admin/users/{id}`: a missing field stays; a null `quotaMB` goes
+ * back to the default. */
+export interface AdminUserPatch {
+  disabled?: boolean;
+  quotaMB?: number | null;
+  admin?: boolean;
+}
+
+/** `source` is `admin` for a stored value, `env` for the environment's. */
+export interface AdminSetting<T> {
+  value: T;
+  source: "admin" | "env";
+}
+
+export interface AdminSettings {
+  signupMode: AdminSetting<SignupMode>;
+  /** 0 is unlimited. */
+  defaultQuotaMB: AdminSetting<number>;
+}
+
+/** `PATCH /admin/settings`: null hands a setting back to the environment. */
+export interface AdminSettingsPatch {
+  signupMode?: SignupMode | null;
+  defaultQuotaMB?: number | null;
+}
+
+export interface SignupCodeInfo {
+  id: string;
+  note: string;
+  created: number;
+  expiresAt: number;
+  /** The account that used it, or null. */
+  usedBy: string | null;
+}
+
+/** A new sign-up code: `code` is shown only here. */
+export interface NewSignupCode {
+  id: string;
+  code: string;
+  expiresAt: number;
+}
+
+export interface HousekeepingReport {
+  versions: number;
+  tombstones: number;
+  blobs: number;
+  invites: number;
+  signupCodes: number;
+  bytesFreed: number;
+  /** When the run started. */
+  at: number;
+}
+
+export interface AdminStats {
+  users: number;
+  vaults: number;
+  storedBytes: number;
+  blobs: number;
+  lastHousekeeping: HousekeepingReport | null;
 }

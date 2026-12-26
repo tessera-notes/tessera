@@ -106,7 +106,11 @@ export class KeyringRollbackError extends Error {
 export interface KeyringVersionStore {
   /** 0 when none has been seen. */
   get(): Promise<number>;
+  /** Never lowers the version kept. */
   set(version: number): Promise<void>;
+  /** Forget the version seen: only when the user reconnects after the
+   * server was restored from a backup (`reconnectVault`). */
+  clear(): Promise<void>;
 }
 
 export class MemoryKeyringVersionStore implements KeyringVersionStore {
@@ -117,6 +121,9 @@ export class MemoryKeyringVersionStore implements KeyringVersionStore {
   }
   async set(version: number) {
     this.version = Math.max(this.version, version);
+  }
+  async clear() {
+    this.version = 0;
   }
 }
 

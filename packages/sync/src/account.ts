@@ -9,12 +9,17 @@ import {
   hashNextKey,
   newAccount,
   newNextKey,
+  recoveryAuthKey,
+  recoveryKeyFromWords,
+  recoveryWrapKey,
   replacementAccount,
   rewrapForPassword,
   unlockPrivateKeys,
+  unlockWithRecovery,
   unwrapNextKey,
   unwrapPreviousKeys,
   wrapNextKey,
+  type NextKey,
   type UserKeys,
 } from "./crypto";
 import { reencryptKeyring, type KeyringVersionStore } from "./keyring";
@@ -57,6 +62,11 @@ interface Saved {
 }
 
 const DEFAULT_DEVICE: DeviceInput = { name: "Tessera", platform: "unknown" };
+
+/** The shortest password the app accepts at sign-up, and for a reset. */
+export const MIN_PASSWORD_LENGTH = 8;
+
+const WRONG_WORDS = "These recovery words do not match this account.";
 
 /** Every enc* blob the server stores is at most this many bytes, decoded. */
 const MAX_BLOB = 4096;
@@ -112,6 +122,11 @@ async function ensureNextKey(api: SyncApi, masterKey: Uint8Array, authKey: Uint8
 
 export class SyncAccount {
   state: AccountState = "active";
+  /** Set by `recover` when the words could not open the account's next key
+   * (one registered without a recovery copy), so a fresh one replaced it:
+   * the existing vaults' chains still commit to the old one, and lost
+   * their lost-device protection. */
+  lostNextKeyProtection = false;
 
   private constructor(
     readonly api: SyncApi,
@@ -128,19 +143,25 @@ export class SyncAccount {
     public previousKeys: UserKeys[],
   ) {}
 
-  /** Create an account. The recovery words are shown once to the user. */
+  /** Create an account. The recovery words are shown once to the user.
+   * `admission`: on a server in `invite` mode, a sign-up code or the id of
+   * the vault invite being followed. */
   static async signUp(
     api: SyncApi,
     email: string,
     password: string,
     setupCode?: string,
     device: DeviceInput = DEFAULT_DEVICE,
+    admission: { signupCode?: string; inviteId?: string } = {},
   ): Promise<{ account: SyncAccount; recoveryWords: string[] }> {
     const { signup, recoveryWords, keys } = await newAccount(password);
+    const signupCode = admission.signupCode?.trim();
     const res = await api.signup({
       ...signup,
       email: email.trim(),
       ...(setupCode ? { setupCode: setupCode.trim() } : {}),
+      ...(signupCode ? { signupCode } : {}),
+      ...(admission.inviteId ? { inviteId: admission.inviteId } : {}),
       device,
     });
     const account = new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, signup.nextSignHash, []);
@@ -172,6 +193,60 @@ export class SyncAccount {
       if ((e instanceof SyncApiError && e.status === 401) || e instanceof TrustError) throw e;
     }
     return new SyncAccount(api, res.userId, res.deviceId, email.trim().toLowerCase(), keys, nextSignHash, previous);
+  }
+
+  /** Set a new password with the 24 recovery words (design 5.6), then log
+   * in with it. The keys stay the same, so the keyring and the vaults do
+   * too; every other session of the account is signed out. When the words
+   * cannot open the account's next key (it has no recovery copy), a fresh
+   * one with a recovery copy replaces it, and `lostNextKeyProtection` is
+   * set on the result. Words that check out but are not this account's
+   * (or an unknown email) throw `WRONG_WORDS`. */
+  static async recover(
+    api: SyncApi,
+    email: string,
+    words: string[],
+    newPassword: string,
+    device: DeviceInput = DEFAULT_DEVICE,
+  ): Promise<SyncAccount> {
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Use a new password of at least ${MIN_PASSWORD_LENGTH} characters.`);
+    }
+    const recoveryKey = recoveryKeyFromWords(words);
+    let start;
+    try {
+      start = await api.recoverStart(email.trim(), recoveryAuthKey(recoveryKey));
+    } catch (e) {
+      if (e instanceof SyncApiError && e.code === "bad_credentials") throw new Error(WRONG_WORDS, { cause: e });
+      throw e;
+    }
+    const wrap = recoveryWrapKey(recoveryKey);
+    const keys = unlockWithRecovery(fromB64u(start.encPrivateRecovery), recoveryKey);
+    const previous = start.encPreviousKeysRecovery ? unwrapPreviousKeys(fromB64u(start.encPreviousKeysRecovery), wrap) : [];
+    // The words open the next key only through its recovery copy. Without
+    // one, the account's next key (if any) is out of reach: a fresh one,
+    // with a recovery copy, replaces it in the same step.
+    let next: NextKey;
+    let fresh = false;
+    if (start.encNextKeyRecovery) {
+      next = unwrapNextKey(fromB64u(start.encNextKeyRecovery), wrap);
+    } else {
+      next = await newNextKey();
+      fresh = true;
+    }
+    const wrapped = await rewrapForPassword(keys, newPassword, { next, previous, kdf: start.kdf });
+    await api.recoverFinish({
+      resetToken: start.resetToken,
+      newKdfSalt: wrapped.kdfSalt,
+      newAuthKey: wrapped.authKey,
+      encPrivateMaster: wrapped.encPrivateMaster,
+      encNextKey: wrapped.encNextKey!,
+      ...(wrapped.encPreviousKeys && { encPreviousKeys: wrapped.encPreviousKeys }),
+      ...(fresh && { nextSignHash: hashNextKey(next.signPublic), encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, wrap)) }),
+    });
+    const account = await SyncAccount.logIn(api, email, newPassword, device);
+    account.lostNextKeyProtection = fresh;
+    return account;
   }
 
   /** Load a saved session for this server, or null when there is none. */

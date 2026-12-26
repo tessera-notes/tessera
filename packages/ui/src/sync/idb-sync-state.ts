@@ -93,6 +93,9 @@ export class IdbKeyringVersionStore implements KeyringVersionStore {
       tx.onerror = () => reject(tx.error);
     });
   }
+  async clear(): Promise<void> {
+    await put("keyring-seen", this.userId, null);
+  }
 }
 
 /** Record a member's key change as shown on this device (keyed by their
