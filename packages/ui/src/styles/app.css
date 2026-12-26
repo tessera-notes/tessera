@@ -1548,7 +1548,9 @@ select.dropdown:focus {
   color: var(--text-accent);
 }
 .sync-status[data-state="error"],
-.sync-status[data-state="signed-out"] {
+.sync-status[data-state="signed-out"],
+.sync-status[data-state="restored"],
+.sync-status[data-state="gone"] {
   color: var(--text-error);
 }
 .sync-status[data-state="offline"] {
@@ -1649,4 +1651,61 @@ select.dropdown:focus {
   color: var(--text-muted);
   background: var(--background-secondary);
   border-bottom: 1px solid var(--background-modifier-border);
+}
+.sync-forgot textarea[name="recoveryWords"] {
+  min-width: 260px;
+  font-family: var(--font-monospace);
+}
+.sync-forgot-answer {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+.sync-forgot-link {
+  margin-right: auto;
+}
+.sync-restored .setting-item-description,
+.sync-panel .sync-restored {
+  color: var(--text-error);
+}
+.sync-panel .sync-restored button {
+  margin-top: 6px;
+}
+.sync-admin-users {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-ui-small);
+  margin: 4px 0 8px;
+}
+.sync-admin-users th,
+.sync-admin-users td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  overflow-wrap: anywhere;
+}
+.sync-admin-users th {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.sync-admin-users input[name="quotaMB"] {
+  width: 80px;
+}
+.sync-settings .sync-admin-default-quota input[type="number"] {
+  width: 90px;
+}
+.sync-signup-code-made {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.sync-signup-code-made .sync-signup-code {
+  flex: 1;
+  font-family: var(--font-monospace);
+}
+.sync-signup-code-made .sync-note {
+  flex: 1 1 100%;
+  margin: 0;
 }

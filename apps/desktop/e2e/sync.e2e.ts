@@ -124,6 +124,8 @@ async function openSyncSettings(w: Page) {
 
 let emails = 0;
 const nextEmail = () => `e2e${++emails}-${Date.now()}@example.com`;
+/** The first account on the server, its admin (password "e2e password long"). */
+let adminEmail: string | null = null;
 
 /** Sign up; the first account on the server spends the setup code. */
 async function signUp(w: Page, email: string, password = "e2e password long") {
@@ -132,7 +134,10 @@ async function signUp(w: Page, email: string, password = "e2e password long") {
   await w.click(".sync-auth-mode button:has-text('Create account')");
   await w.fill(".sync-settings input[name=email]", email);
   await w.fill(".sync-settings input[name=password]", password);
-  if (server.setupCode && emails === 1) await w.fill(".sync-settings input[name=setupCode]", server.setupCode);
+  if (server.setupCode && emails === 1) {
+    await w.fill(".sync-settings input[name=setupCode]", server.setupCode);
+    adminEmail = email;
+  }
   await w.click(".sync-settings .sync-submit");
   await w.waitForSelector(".sync-recovery-words");
 }
@@ -929,5 +934,163 @@ describe("history in the app", () => {
     await b.win.click(`${modal} .version-entry`);
     await b.win.waitForSelector(`${modal} .version-readonly:has-text('Read-only')`);
     expect(await b.win.isDisabled(`${modal} button:has-text('Restore')`)).toBe(true);
+  });
+});
+
+// ----- server admin and password reset -----
+
+describe("server admin and password reset in the app", () => {
+  test("sign up with a sign-up code", async () => {
+    const a = await instance();
+    if (adminEmail) await logIn(a.win, adminEmail);
+    else {
+      await signUp(a.win, nextEmail());
+      await confirmRecovery(a.win);
+    }
+    const admin = adminEmail!;
+    const section = ".sync-settings .sync-admin";
+    await a.win.waitForSelector(`${section} .setting-item-heading:has-text('Server admin')`);
+    await a.win.waitForSelector(`${section} .sync-admin-users`);
+    expect(await a.win.locator(`${section} .sync-admin-users th`).allTextContents()).toEqual([
+      "Email",
+      "Storage",
+      "Quota",
+      "Last active",
+      "Disabled",
+      "Admin",
+    ]);
+    // An admin cannot disable their own account.
+    expect(await a.win.isDisabled(`${section} .sync-admin-user:has-text('${admin}') input[name=disabled]`)).toBe(true);
+    const mode = `${section} .sync-admin-signup-mode`;
+    expect(await a.win.textContent(mode)).toContain("(from the server's configuration)");
+    expect(await a.win.locator(`${mode} select[name=signupMode] option`).allTextContents()).toEqual([
+      "Open",
+      "Only with a sign-up code or vault invite",
+      "Closed",
+    ]);
+
+    try {
+      await a.win.selectOption(`${mode} select[name=signupMode]`, "invite");
+      await waitFor(async () => !(await a.win.textContent(mode))?.includes("(from the server's configuration)"), 10_000, "invite mode saved");
+
+      // A new code is shown once, with Copy.
+      await a.win.fill(`${section} input[name=signupCodeNote]`, "for the e2e test");
+      await a.win.click(`${section} button:has-text('New sign-up code')`);
+      const shown = `${section} input.sync-signup-code`;
+      await a.win.waitForSelector(shown);
+      const code = await a.win.inputValue(shown);
+      expect(code).toMatch(/^[A-Z2-7-]{16,}$/);
+      expect(await a.win.locator(`${section} .sync-signup-code-made button:has-text('Copy')`).count()).toBe(1);
+      await a.win.click(`${section} .sync-signup-code-made button:has-text('Done')`);
+      await a.win.waitForSelector(shown, { state: "detached" });
+      expect(await a.win.locator(`${section} .sync-admin-code:has-text('for the e2e test')`).count()).toBe(1);
+      expect(await a.win.content()).not.toContain(code);
+
+      // Without a code, the sign-up form asks for one.
+      const b = await instance();
+      const email = nextEmail();
+      await openSyncSettings(b.win);
+      await b.win.fill(".sync-settings input[name=server]", server.url);
+      await b.win.click(".sync-auth-mode button:has-text('Create account')");
+      expect(await b.win.locator(".sync-settings input[name=signupCode]").count()).toBe(0);
+      await b.win.fill(".sync-settings input[name=email]", email);
+      await b.win.fill(".sync-settings input[name=password]", "e2e password long");
+      await b.win.click(".sync-settings .sync-submit");
+      await b.win.waitForSelector(".sync-settings .sync-error:has-text('sign-up code')");
+      expect(await b.win.textContent(".sync-settings label:has(input[name=signupCode])")).toContain("Sign-up code");
+      await b.win.fill(".sync-settings input[name=password]", "e2e password long");
+      await b.win.fill(".sync-settings input[name=signupCode]", code);
+      await b.win.click(".sync-settings .sync-submit");
+      await b.win.waitForSelector(".sync-recovery-words");
+      await confirmRecovery(b.win);
+      // Not an admin: no admin section.
+      expect(await b.win.locator(".sync-admin").count()).toBe(0);
+
+      // The admin sees the new account and who used the code.
+      await a.win.click(`${section} button:has-text('Refresh')`);
+      const row = `${section} .sync-admin-user:has-text('${email}')`;
+      await a.win.waitForSelector(row);
+      await a.win.waitForSelector(`${section} .sync-admin-code:has-text('Used by ${email}')`);
+
+      // A quota for B: an upload past it shows on the file's sync status.
+      await a.win.fill(`${row} input[name=quotaMB]`, "1");
+      await a.win.press(`${row} input[name=quotaMB]`, "Enter");
+      const check = await SyncAccount.logIn(new SyncApi(server.url), admin, "e2e password long", { name: "Check", platform: "test" });
+      await waitFor(async () => (await check.api.adminUsers()).find((u) => u.email === email)?.quotaMB === 1, 10_000, "quota saved");
+      await fsp.writeFile(path.join(b.vault, "Big.md"), "x".repeat(1536 * 1024));
+      await fsp.writeFile(path.join(b.vault, "Small.md"), "small\n");
+      await b.win.click(".sync-connect button:has-text('Create remote vault')");
+      await closeSettings(b.win);
+      await b.win.click(".status-bar .sync-status");
+      await b.win.waitForSelector(".sync-panel .sync-error-row:has-text(\"Big.md: The vault's owner has used up their storage on this server\")", { timeout: 20_000 });
+      const [vaultInfo] = await (await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" })).api.vaults();
+      expect(vaultInfo).toBeDefined();
+
+      // Handed back to the server's configuration.
+      await a.win.click(`${mode} button:has-text("Use the server's configuration")`);
+      await waitFor(async () => (await a.win.textContent(mode))?.includes("(from the server's configuration)") ?? false, 10_000, "mode handed back");
+    } finally {
+      const check = await SyncAccount.logIn(new SyncApi(server.url), admin, "e2e password long", { name: "Check", platform: "test" });
+      await check.api.adminUpdateSettings({ signupMode: null });
+    }
+  });
+
+  test("reset a password with the recovery words", async () => {
+    const email = nextEmail();
+    const a = await instance({ "Start.md": "start\n" });
+    await signUp(a.win, email);
+    const words = await a.win.locator(".sync-recovery-words li").allTextContents();
+    expect(words).toHaveLength(24);
+    await confirmRecovery(a.win);
+    await a.win.fill(".sync-connect input[name=vaultName]", "Mine");
+    await a.win.click(".sync-connect button:has-text('Create remote vault')");
+    await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "A idle");
+
+    // On another device the password is forgotten.
+    const b = await instance();
+    await openSyncSettings(b.win);
+    await b.win.click(".sync-settings button:has-text('Forgot password?')");
+    const form = ".sync-settings .sync-forgot";
+    await b.win.waitForSelector(form);
+    await b.win.fill(`${form} input[name=server]`, server.url);
+    await b.win.fill(`${form} input[name=email]`, email);
+    const typo = [...words];
+    typo[5] = "notaword";
+    await b.win.fill(`${form} textarea[name=recoveryWords]`, typo.join(" "));
+    await b.win.fill(`${form} input[name=newPassword]`, "reset e2e password");
+    await b.win.fill(`${form} input[name=repeatPassword]`, "reset e2e password");
+    await b.win.click(`${form} button[type=submit]`);
+    await b.win.waitForSelector(`${form} .sync-error:has-text('These recovery words do not match this account.')`);
+
+    // Pasted as numbered lines.
+    await b.win.fill(`${form} textarea[name=recoveryWords]`, words.map((w, i) => `${i + 1}. ${w}`).join("\n"));
+    await b.win.fill(`${form} input[name=newPassword]`, "reset e2e password");
+    await b.win.fill(`${form} input[name=repeatPassword]`, "reset e2e password");
+    await b.win.click(`${form} button[type=submit]`);
+    await b.win.waitForSelector(`${form} :text('Did you also lose a device?')`, { timeout: 30_000 });
+    await expect(SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" })).rejects.toThrow();
+
+    // Yes: the key replacement, with the reset password as the current one.
+    await b.win.click(`${form} button:has-text('Yes')`);
+    const modal = ".modal.lost-device";
+    await b.win.waitForSelector(modal);
+    expect(await b.win.locator(`${modal} input[name=currentPassword]`).count()).toBe(0);
+    await b.win.fill(`${modal} input[name=newPassword]`, "replaced e2e password");
+    await b.win.fill(`${modal} input[name=repeatPassword]`, "replaced e2e password");
+    await b.win.click(`${modal} button[type=submit]`);
+    await b.win.waitForSelector(`${modal} .sync-recovery-words`, { timeout: 30_000 });
+    await b.win.check(`${modal} input[name=recoverySaved]`);
+    await b.win.click(`${modal} .sync-continue`);
+    await b.win.waitForSelector(modal, { state: "detached" });
+    await b.win.waitForSelector(form, { state: "detached" });
+
+    // Signed in here, and the vault connects.
+    await b.win.waitForSelector(`.sync-settings :text('Signed in as ${email}')`);
+    await b.win.click(".sync-remote-vault:has-text('Mine') button:has-text('Connect')");
+    await waitFor(() => fileExists(path.join(b.vault, "Start.md")), 15_000, "Start.md on B");
+    await SyncAccount.logIn(new SyncApi(server.url), email, "replaced e2e password", { name: "Check", platform: "test" });
+    // The first device was signed out by the reset.
+    await syncNow(a.win);
+    await waitFor(async () => (await syncState(a.win)) === "signed-out", 10_000, "A signed out");
   });
 });

@@ -12,6 +12,8 @@
     error: "Sync error",
     "signed-out": "Signed out",
     removed: "Removed from this vault",
+    restored: "Server restored from a backup",
+    gone: "Not on the server any more",
     "log-in": "Log in to sync",
   };
   const ICON: Record<string, string> = {
@@ -21,6 +23,8 @@
     error: "alert-triangle",
     "signed-out": "log-out",
     removed: "user-x",
+    restored: "history",
+    gone: "cloud-off",
     "log-in": "log-in",
   };
   const state = $derived(sync.uiState);

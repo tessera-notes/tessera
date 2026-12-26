@@ -7,11 +7,12 @@
   let email = $state("");
   let password = $state("");
   let setupCode = $state("");
+  let signupCode = $state("");
   let saved = $state(false);
 
   async function submit(e: Event) {
     e.preventDefault();
-    await flow.signIn(mode, email, password, setupCode);
+    await flow.signIn(mode, email, password, setupCode, signupCode);
     password = "";
   }
 
@@ -48,6 +49,11 @@
             <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Password</div>
               {#if mode === "signup"}<div class="setting-item-description">This one password protects your encryption keys. Nobody can reset it for you; you get a recovery key instead.</div>{/if}</div>
               <div class="setting-item-control"><input name="password" type="password" autocomplete={mode === "signup" ? "new-password" : "current-password"} bind:value={password} required /></div></label>
+            {#if mode === "signup" && flow.signupCodeNeeded}
+              <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Sign-up code</div>
+                <div class="setting-item-description">From the server's admin. Each code creates one account.</div></div>
+                <div class="setting-item-control"><input name="signupCode" type="text" autocomplete="off" spellcheck="false" bind:value={signupCode} /></div></label>
+            {/if}
             {#if mode === "signup"}
               <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Setup code</div>
                 <div class="setting-item-description">Only for the first account on a new server: the code printed in the server's log.</div></div>
