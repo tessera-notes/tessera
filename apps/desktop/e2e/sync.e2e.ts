@@ -1028,6 +1028,23 @@ describe("server admin and password reset in the app", () => {
       const [vaultInfo] = await (await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" })).api.vaults();
       expect(vaultInfo).toBeDefined();
 
+      // Disabling B asks first; cancelling changes nothing.
+      const modal = ".modal.mod-confirmation";
+      const disabled = async () => (await check.api.adminUsers()).find((u) => u.email === email)?.disabled;
+      await a.win.click(`${row} input[name=disabled]`);
+      await a.win.waitForSelector(`${modal} :text('Disable ${email}? They are signed out on every device until you enable them again.')`);
+      await a.win.click(`${modal} button:has-text('Cancel')`);
+      await a.win.waitForSelector(modal, { state: "detached" });
+      expect(await a.win.isChecked(`${row} input[name=disabled]`)).toBe(false);
+      expect(await disabled()).toBe(false);
+      await a.win.click(`${row} input[name=disabled]`);
+      await a.win.click(`${modal} button:has-text('Disable')`);
+      await waitFor(async () => (await disabled()) === true, 10_000, "B disabled");
+      // Enabling again needs no question.
+      await a.win.click(`${row} input[name=disabled]`);
+      await waitFor(async () => (await disabled()) === false, 10_000, "B enabled");
+      expect(await a.win.locator(modal).count()).toBe(0);
+
       // Handed back to the server's configuration.
       await a.win.click(`${mode} button:has-text("Use the server's configuration")`);
       await waitFor(async () => (await a.win.textContent(mode))?.includes("(from the server's configuration)") ?? false, 10_000, "mode handed back");

@@ -7,7 +7,7 @@ vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memor
 
 import { SyncAccount, SyncApi } from "@tessera-notes/sync";
 import { SIGNUP_CODE_NEEDED, SIGNUP_CODE_REFUSED, type SyncController } from "../src/sync/sync-controller.svelte";
-import { cleanUpText, formatBytes } from "../src/sync/admin-text";
+import { cleanUpText, disableConfirmText, formatBytes } from "../src/sync/admin-text";
 import { INVITE_SIGNUP_REFUSED, InviteFlow } from "../src/sync/invite-flow.svelte";
 import type { Platform } from "../src/platform";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
@@ -209,5 +209,9 @@ describe("server admin", () => {
     );
     expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
     expect(formatBytes(123 * 1024 * 1024 * 1024)).toBe("123 GB");
+  });
+
+  test("disabling asks first", () => {
+    expect(disableConfirmText("b@example.com")).toBe("Disable b@example.com? They are signed out on every device until you enable them again.");
   });
 });

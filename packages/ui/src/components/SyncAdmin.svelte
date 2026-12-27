@@ -2,7 +2,7 @@
   import type { AdminSetting, AdminUser, SignupMode } from "@tessera-notes/sync";
   import { onDestroy } from "svelte";
   import type { TesseraApp } from "../app.svelte";
-  import { cleanUpText, formatBytes, FROM_CONFIGURATION, SIGNUP_MODES } from "../sync/admin-text";
+  import { cleanUpText, disableConfirmText, formatBytes, FROM_CONFIGURATION, SIGNUP_MODES } from "../sync/admin-text";
 
   let { app }: { app: TesseraApp } = $props();
   const sync = $derived(app.sync);
@@ -55,6 +55,16 @@
     const value = mb(text);
     if (value === u.quotaMB) return;
     void sync.setUser(u.id, { quotaMB: value });
+  }
+
+  /** Disabling asks first; enabling does not. */
+  async function setDisabled(u: AdminUser, input: HTMLInputElement) {
+    const disable = input.checked;
+    if (disable && !(await app.confirm("Disable account", disableConfirmText(u.email), "Disable"))) {
+      input.checked = false;
+      return;
+    }
+    await sync.setUser(u.id, { disabled: disable });
   }
 
   const date = (t: number) => new Date(t).toLocaleDateString();
@@ -155,7 +165,7 @@
             <td>
               <input name="disabled" type="checkbox" checked={u.disabled} aria-label={`${u.email} is disabled`}
                 disabled={sync.busy || u.id === self} title={u.id === self ? "You cannot disable your own account." : undefined}
-                onchange={(e) => void sync.setUser(u.id, { disabled: e.currentTarget.checked })} />
+                onchange={(e) => void setDisabled(u, e.currentTarget)} />
             </td>
             <td>
               <input name="admin" type="checkbox" checked={u.admin} aria-label={`${u.email} is an admin`} disabled={sync.busy}

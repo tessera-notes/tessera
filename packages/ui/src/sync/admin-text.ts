@@ -24,6 +24,11 @@ export function formatBytes(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
+/** Asked before an admin disables an account. */
+export function disableConfirmText(email: string): string {
+  return `Disable ${email}? They are signed out on every device until you enable them again.`;
+}
+
 /** What a clean-up run removed. */
 export function cleanUpText(r: HousekeepingReport): string {
   const n = r.versions + r.tombstones;
