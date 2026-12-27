@@ -16,8 +16,10 @@ import type {
   CreateInviteRequest,
   CreateVaultRequest,
   DeletedFile,
+  DeletePreview,
   DeviceInfo,
   DeviceInput,
+  HousekeepingPreview,
   HousekeepingReport,
   InviteInfo,
   InviteSummary,
@@ -34,6 +36,7 @@ import type {
   PutGrantRequest,
   RecoverFinishRequest,
   RecoverStartResponse,
+  RecoveryReplaceRequest,
   RemoteChange,
   ReplaceKeysRequest,
   SecretsResponse,
@@ -248,6 +251,19 @@ export class SyncApi {
     return this.json("GET", "/me");
   }
 
+  /** Record that the user saved the recovery words `recoveryAuth` comes
+   * from. 409 `recovery_changed` when they are not the account's current
+   * words (a typo, or new words made elsewhere); 429 `rate_limited`. */
+  recoveryConfirm(recoveryAuth: Uint8Array): Promise<void> {
+    return this.empty("POST", "/auth/recovery/confirm", { recoveryAuth: b64u(recoveryAuth) });
+  }
+
+  /** Replace every recovery copy, so the old words stop working; needs the
+   * password. The new words count as not saved yet. */
+  recoveryReplace(body: RecoveryReplaceRequest): Promise<void> {
+    return this.empty("POST", "/auth/recovery/replace", body);
+  }
+
   devices(): Promise<DeviceInfo[]> {
     return this.json("GET", "/devices");
   }
@@ -286,8 +302,11 @@ export class SyncApi {
     return res.results;
   }
 
-  changes(vaultId: string, since: number, limit = 500): Promise<ChangesResponse> {
-    return this.json("GET", `/vaults/${vaultId}/changes?since=${since}&limit=${limit}`);
+  /** `sinceGeneration`: the server generation the caller last synced
+   * with; the answer's `restores` lists every restore after it. */
+  changes(vaultId: string, since: number, limit = 500, sinceGeneration?: string): Promise<ChangesResponse> {
+    const gen = sinceGeneration !== undefined ? `&since_generation=${enc(sinceGeneration)}` : "";
+    return this.json("GET", `/vaults/${vaultId}/changes?since=${since}&limit=${limit}${gen}`);
   }
 
   /** Append the next owner-signed membership record. */
@@ -410,6 +429,27 @@ export class SyncApi {
   /** Run housekeeping now; answers its report. */
   adminHousekeeping(): Promise<HousekeepingReport> {
     return this.json("POST", "/admin/housekeeping");
+  }
+
+  /** What the next clean-up would remove with these periods in effect
+   * (the current ones for a period left out). */
+  adminHousekeepingPreview(periods: { retentionDays?: number; deletedRetentionDays?: number } = {}): Promise<HousekeepingPreview> {
+    const q = new URLSearchParams();
+    if (periods.retentionDays !== undefined) q.set("retentionDays", String(periods.retentionDays));
+    if (periods.deletedRetentionDays !== undefined) q.set("deletedRetentionDays", String(periods.deletedRetentionDays));
+    const query = q.toString();
+    return this.json("GET", `/admin/housekeeping/preview${query ? `?${query}` : ""}`);
+  }
+
+  /** What deleting the account would remove. */
+  deletePreview(id: string): Promise<DeletePreview> {
+    return this.json("GET", `/admin/users/${enc(id)}/delete-preview`);
+  }
+
+  /** Delete an account, its sessions and devices, and the vaults it owns;
+   * `confirmEmail` must be its email. 409 `self` for the caller's own. */
+  deleteUser(id: string, confirmEmail: string): Promise<void> {
+    return this.empty("DELETE", `/admin/users/${enc(id)}`, { confirmEmail });
   }
 
   /** Open the push socket and keep it open (reconnecting with backoff up to

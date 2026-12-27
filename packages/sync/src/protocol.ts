@@ -125,6 +125,20 @@ export interface Me {
   signPublic: string;
   /** Empty when the account has none. */
   nextSignHash: string;
+  /** The user said the current recovery words are saved (absent from
+   * servers before milestone 3b). */
+  recoveryConfirmed?: boolean;
+}
+
+/** `POST /auth/recovery/replace`: new recovery copies of every key the
+ * account has, under new recovery words. The next-key and previous-keys
+ * copies are sent exactly when the account has those keys. */
+export interface RecoveryReplaceRequest {
+  authKey: string;
+  encPrivateRecovery: string;
+  recoveryAuth: string;
+  encNextKeyRecovery?: string;
+  encPreviousKeysRecovery?: string;
 }
 
 export interface DeviceInfo {
@@ -203,6 +217,9 @@ export interface MemberInfo {
   email: string;
   role: Role;
   status: MemberStatus;
+  /** A chain member whose account an admin deleted: no email, and it stays
+   * in the chain until the owner removes it. */
+  deleted?: boolean;
 }
 
 export type InviteRole = "editor" | "reader";
@@ -326,6 +343,19 @@ export interface ChangesResponse {
   /** The vault's head seq when the server was last restored; absent when
    * the vault has no restore record. */
   restoredHead?: number;
+  /** Every restore after the generation the request named
+   * (`since_generation`), oldest first; every restore when the server does
+   * not know that generation. Absent from servers before milestone 3b. */
+  restores?: RestoreInfo[];
+}
+
+/** One restore of the server from a backup. */
+export interface RestoreInfo {
+  /** The generation the restore started. */
+  generation: string;
+  /** The vault's head seq at the restore; absent when the vault did not
+   * exist then. */
+  restoredHead?: number;
 }
 
 // ----- admin (`/admin/`, enabled admins only) -----
@@ -363,12 +393,50 @@ export interface AdminSettings {
   signupMode: AdminSetting<SignupMode>;
   /** 0 is unlimited. */
   defaultQuotaMB: AdminSetting<number>;
+  /** How long versions replaced by a newer one are kept. */
+  retentionDays: AdminSetting<number>;
+  /** How long a deleted file's versions are kept; never below
+   * `retentionDays`. */
+  deletedRetentionDays: AdminSetting<number>;
 }
 
-/** `PATCH /admin/settings`: null hands a setting back to the environment. */
+/** `PATCH /admin/settings`: null hands a setting back to the environment.
+ * `deletedRetentionDays` may not be set below the retention of versions in
+ * effect; raising `retentionDays` past it carries it along. */
 export interface AdminSettingsPatch {
   signupMode?: SignupMode | null;
   defaultQuotaMB?: number | null;
+  retentionDays?: number | null;
+  deletedRetentionDays?: number | null;
+}
+
+/** `GET /admin/housekeeping/preview`: what the next clean-up would remove
+ * with the given periods. */
+export interface HousekeepingPreview {
+  /** Old versions. */
+  versions: number;
+  /** Deleted files whose versions would go, so they could no longer be
+   * restored. */
+  deletedFiles: number;
+  bytes: number;
+}
+
+/** A vault that deleting its owner's account deletes. */
+export interface OwnedVaultPreview {
+  id: string;
+  /** The name as the owner's app encrypted it. */
+  encName: string;
+  /** The vault's other members, pending ones included. */
+  members: number;
+}
+
+/** `GET /admin/users/{id}/delete-preview`: what deleting the account
+ * removes. */
+export interface DeletePreview {
+  ownedVaults: OwnedVaultPreview[];
+  /** Places in vaults of others, pending ones included; those vaults stay. */
+  memberships: number;
+  devices: number;
 }
 
 export interface SignupCodeInfo {
@@ -378,6 +446,8 @@ export interface SignupCodeInfo {
   expiresAt: number;
   /** The account that used it, or null. */
   usedBy: string | null;
+  /** The account that used it was deleted. */
+  usedByDeleted?: boolean;
 }
 
 /** A new sign-up code: `code` is shown only here. */
@@ -398,10 +468,31 @@ export interface HousekeepingReport {
   at: number;
 }
 
+/** How a backup or a restore drill went. */
+export interface BackupReport {
+  ok: boolean;
+  /** When it ran, in milliseconds. */
+  at: number;
+  bytes: number;
+  snapshot: string;
+  error: string;
+}
+
+/** What the admin section shows about the backups. `warning` is the first
+ * that applies: none was ever reported, the last backup failed, the last
+ * restore drill failed, or the last backup is more than 2 days old. */
+export interface BackupStatus {
+  lastBackup: BackupReport | null;
+  lastDrill: BackupReport | null;
+  warning: null | "none" | "failed" | "drill_failed" | "stale";
+}
+
 export interface AdminStats {
   users: number;
   vaults: number;
   storedBytes: number;
   blobs: number;
   lastHousekeeping: HousekeepingReport | null;
+  /** Absent from servers before milestone 3b. */
+  backup?: BackupStatus;
 }

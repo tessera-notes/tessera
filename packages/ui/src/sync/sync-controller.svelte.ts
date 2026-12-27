@@ -34,6 +34,7 @@ import {
   sodiumReady,
   transferOwnership,
   TrustError,
+  uploadAsNewVault,
   VaultGoneError,
   verifyListedVaults,
   QUOTA_EXCEEDED_MESSAGE,
@@ -415,6 +416,15 @@ export class SyncController {
       this.serverUrl = this.connection?.serverUrl ?? saved ?? "";
       if (saved && this.secrets) {
         const restored = await SyncAccount.restore(new SyncApi(saved), this.secrets);
+        // A key replacement or new recovery words whose answer was lost:
+        // taken by the server, they are this account's now, and the words
+        // show until confirmed.
+        if (restored && (await restored.resolvePending(this.secrets).catch(() => "unknown")) === "adopted") {
+          // Kept pending until confirmed: a failed save takes them again
+          // on the next start.
+          await restored.save(this.secrets).catch(() => {});
+          this.recoveryWords = restored.pendingRecoveryWords;
+        }
         this.account = restored && (await this.withServerKeys(restored));
         if (restored && !this.account) this.error = KEYS_REPLACED_ELSEWHERE;
         this.noteAccount();
@@ -649,6 +659,9 @@ export class SyncController {
 
   confirmRecoverySaved(): void {
     this.recoveryWords = null;
+    // Saved: no longer kept on this device to show again.
+    const account = this.account;
+    if (account?.pendingRecoveryWords && this.secrets) void account.forgetPendingRecovery(this.secrets).catch(() => {});
   }
 
   async logIn(server: string, email: string, password: string): Promise<void> {
@@ -878,7 +891,7 @@ export class SyncController {
         // the replacement their chains name a previous key, which anchors
         // only through a pin.
         await verifyListedVaults(account.api, account, await this.loadKeyring());
-        const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account));
+        const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account), this.secrets);
         this.recoveryWords = recoveryWords;
         this.noteAccount();
       } catch (e) {
@@ -1571,8 +1584,9 @@ export class SyncController {
       this.keyring = null;
       const keyring = await this.loadKeyring();
       const options = c.options ?? DEFAULT_SYNC_OPTIONS;
-      await this.stateStore.forget(c.vaultId);
-      await connectNewVault({
+      // The files kept on this device only stay so in the new vault.
+      await uploadAsNewVault({
+        fromVaultId: c.vaultId,
         vault: this.app.vault,
         api: account.api,
         account,
@@ -1582,8 +1596,9 @@ export class SyncController {
         deviceName: this.device.name,
         options,
         name: c.vaultName,
-        beforeStart: (engine, vaultId) => {
+        beforeStart: async (engine, vaultId) => {
           this.vaultGone = false;
+          await this.stateStore.forget(c.vaultId);
           return this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName: c.vaultName, options });
         },
       });

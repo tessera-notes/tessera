@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { SyncAccount } from "../src/account";
+import { PENDING_RECOVERY_SECRET, SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import {
   b64u,
@@ -645,5 +645,119 @@ describe("SyncAccount.recover", () => {
     const third = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw after flaky 3", laptop);
     expect(third.lostNextKeyProtection).toBe(false);
     expect(third.nextSignHash).toBe(again.nextSignHash);
+  });
+});
+
+// Recovery words: on a server of their own, since wrong words count under
+// the per-address login limits that the other tests share.
+describe("SyncAccount recovery words", () => {
+  let own: TestServer;
+  beforeAll(async () => {
+    own = await startServer();
+    await SyncAccount.signUp(new SyncApi(own.url), "admin@example.com", "admin password", own.setupCode, laptop);
+  });
+  afterAll(() => own.stop());
+
+  it("a pending key replacement survives a lost reply and a failed me", async () => {
+    const e = email();
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), e, "pw pending", undefined, laptop);
+    const secrets = new MemorySecretStore();
+    await account.save(secrets);
+    // The server takes the replacement, its answer never arrives, and
+    // neither does the answer to the check that follows.
+    let meDown = true;
+    const dropping: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/me") && meDown) throw new TypeError("fetch failed");
+      const res = await fetch(input, init);
+      if (url.endsWith("/auth/keys")) throw new TypeError("fetch failed");
+      return res;
+    };
+    const restored = (await SyncAccount.restore(new SyncApi(own.url, dropping), secrets))!;
+    const old = hex(restored.keys.signPublic);
+    await expect(restored.replaceKeys("pw pending", "pw pending new", undefined, secrets)).rejects.toMatchObject({ code: "network" });
+    // The account on this device still has its old keys.
+    expect(hex(restored.keys.signPublic)).toBe(old);
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(true);
+
+    // Still no answer: nothing is decided, nothing forgotten.
+    const early = (await SyncAccount.restore(new SyncApi(own.url, dropping), secrets))!;
+    expect(await early.resolvePending(secrets)).toBe("unknown");
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(true);
+
+    // The next start: /me answers with the new keys, which this device
+    // takes, and the new words are shown until they are confirmed.
+    meDown = false;
+    const next = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(hex(next.keys.signPublic)).toBe(old);
+    expect(await next.resolvePending(secrets)).toBe("adopted");
+    const me = await next.api.me();
+    expect(me.signPublic).toBe(b64u(next.keys.signPublic));
+    expect(me.nextSignHash).toBe(next.nextSignHash);
+    expect(next.previousKeys.map((k) => hex(k.signPublic))).toEqual([old]);
+    const words = next.pendingRecoveryWords!;
+    expect(words).toHaveLength(24);
+    expect(me.recoveryConfirmed).toBe(false);
+    // Shown again on every start until confirmed.
+    await next.save(secrets);
+    const again = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(await again.resolvePending(secrets)).toBe("adopted");
+    expect(again.pendingRecoveryWords).toEqual(words);
+    // They are the account's words: confirming them works, and ends it.
+    await again.recoveryConfirm(words, secrets);
+    expect((await again.api.me()).recoveryConfirmed).toBe(true);
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+    expect(again.pendingRecoveryWords).toBeNull();
+    expect(await again.resolvePending(secrets)).toBe("none");
+
+    // A replacement that never reached the server is forgotten once /me
+    // shows the old keys.
+    const { account: other } = await SyncAccount.signUp(new SyncApi(own.url), email(), "pw unsent", undefined, laptop);
+    const otherSecrets = new MemorySecretStore();
+    await other.save(otherSecrets);
+    const unsent: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/auth/keys") || url.endsWith("/me")) throw new TypeError("fetch failed");
+      return fetch(input, init);
+    };
+    const offline = (await SyncAccount.restore(new SyncApi(own.url, unsent), otherSecrets))!;
+    await expect(offline.replaceKeys("pw unsent", "pw unsent new", undefined, otherSecrets)).rejects.toMatchObject({ code: "network" });
+    const later = (await SyncAccount.restore(new SyncApi(own.url), otherSecrets))!;
+    expect(await later.resolvePending(otherSecrets)).toBe("dropped");
+    expect(later.pendingRecoveryWords).toBeNull();
+    expect(otherSecrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+    expect(hex(later.keys.signPublic)).toBe(hex(other.keys.signPublic));
+  });
+
+  it("new recovery words void the old ones", async () => {
+    const e = email();
+    const { account, recoveryWords: first } = await SyncAccount.signUp(new SyncApi(own.url), e, "pw words", undefined, laptop);
+    // An account with previous keys too: every recovery copy is replaced.
+    await account.replaceKeys("pw words", "pw words 2");
+    const secrets = new MemorySecretStore();
+    const words = await account.recoveryReplace("pw words 2", secrets);
+    expect(words).toHaveLength(24);
+    expect(words).not.toEqual(first);
+    expect(account.pendingRecoveryWords).toEqual(words);
+    expect((await account.api.me()).recoveryConfirmed).toBe(false);
+    await expect(account.recoveryReplace("wrong password")).rejects.toMatchObject({ code: "bad_credentials" });
+    expect(account.pendingRecoveryWords).toEqual(words);
+
+    // The old words no longer confirm, or reset the password.
+    await expect(account.recoveryConfirm(first)).rejects.toMatchObject({ status: 409, code: "recovery_changed" });
+    await expect(SyncAccount.recover(new SyncApi(own.url), e, first, "pw from old words")).rejects.toThrow(
+      "These recovery words do not match this account.",
+    );
+    await account.recoveryConfirm(words, secrets);
+    expect((await account.api.me()).recoveryConfirmed).toBe(true);
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+
+    // The new ones open every key: the same keys, the previous ones and the
+    // next key.
+    const reset = await SyncAccount.recover(new SyncApi(own.url), e, words, "pw from new words", phone);
+    expect(hex(reset.keys.signPublic)).toBe(hex(account.keys.signPublic));
+    expect(reset.previousKeys.map((k) => hex(k.signPublic))).toEqual(account.previousKeys.map((k) => hex(k.signPublic)));
+    expect(reset.lostNextKeyProtection).toBe(false);
+    expect(reset.nextSignHash).toBe(account.nextSignHash);
   });
 });

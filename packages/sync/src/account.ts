@@ -6,6 +6,7 @@ import {
   b64u,
   deriveAccountKeys,
   fromB64u,
+  newRecoveryCopies,
   hashNextKey,
   newAccount,
   newNextKey,
@@ -34,6 +35,10 @@ export interface SecretStore {
 
 export const ACCOUNT_SECRET = "tessera-sync-account";
 
+/** Recovery words not yet confirmed as saved, from a key replacement or new
+ * words (see `PendingRecovery`). */
+export const PENDING_RECOVERY_SECRET = "tessera-sync-pending-recovery";
+
 /** How many times a key replacement reads the keyring again when another
  * device wrote it meanwhile. */
 const KEYRING_ATTEMPTS = 3;
@@ -59,6 +64,30 @@ interface Saved {
   /** Oldest first; absent in sessions saved before next keys. */
   previousKeys?: SavedKeys[];
 }
+
+/** New recovery words kept in the device's secret store from before the
+ * request that makes them (`replaceKeys`, `recoveryReplace`) until the user
+ * confirms they saved them, so that an answer lost on the way never loses
+ * them: on the next start `resolvePending` finds out whether the server
+ * took them. */
+interface PendingRecovery {
+  serverUrl: string;
+  userId: string;
+  /** "keys": a key replacement, with the new keys; "words": new recovery
+   * words for the same keys. */
+  kind: "keys" | "words";
+  recoveryWords: string[];
+  keys?: SavedKeys;
+  previousKeys?: SavedKeys[];
+  nextSignHash?: string;
+  /** The server answered that it took them (or `/me` showed it). */
+  adopted: boolean;
+}
+
+/** What `resolvePending` found: no pending words for this account, words
+ * the server took (shown in `pendingRecoveryWords` until confirmed), a
+ * replacement it did not take (forgotten), or no answer yet (kept). */
+export type PendingResolution = "none" | "adopted" | "dropped" | "unknown";
 
 const DEFAULT_DEVICE: DeviceInput = { name: "Tessera", platform: "unknown" };
 
@@ -131,6 +160,14 @@ export class SyncAccount {
    * login registered one without a recovery copy instead. Resetting again
    * with the words adds one. */
   nextKeyWithoutRecoveryCopy = false;
+  /** A sync of this account saw that the server was restored from a backup
+   * (see `SyncStatus.serverRestored`): after a password change since the
+   * backup, the earlier password is the one that works. */
+  serverRestored = false;
+  /** New recovery words the server took that the user has not confirmed as
+   * saved yet (`resolvePending`, `replaceKeys`, `recoveryReplace`): shown
+   * until `recoveryConfirm` or `forgetPendingRecovery`. */
+  pendingRecoveryWords: string[] | null = null;
 
   private constructor(
     readonly api: SyncApi,
@@ -397,26 +434,29 @@ export class SyncAccount {
    * written meanwhile by another device is read again, at most
    * `KEYRING_ATTEMPTS` times in all. Every other device of the account is
    * signed out. The caller saves the account afterwards, and gets the old
-   * keys to finish the vaults with. */
+   * keys to finish the vaults with. With `secrets`, the new keys and words
+   * are kept there before the server is asked, until the words are
+   * confirmed (`resolvePending` settles them after a lost answer). */
   async replaceKeys(
     currentPassword: string,
     newPassword: string,
     keyringSeen?: KeyringVersionStore,
+    secrets?: SecretStore,
   ): Promise<{ recoveryWords: string[]; old: UserKeys }> {
     // The server can only compare derived keys, which a new salt changes.
     if (currentPassword === newPassword) throw new Error("The new password must differ from the current one");
     const { masterKey, authKey } = await this.derive(currentPassword);
-    let secrets = await this.api.secrets(authKey);
-    if (!secrets.encNextKey) {
+    let stored = await this.api.secrets(authKey);
+    if (!stored.encNextKey) {
       // Never committed (a session from before next keys): commit one now.
       this.nextSignHash = await ensureNextKey(this.api, masterKey, authKey);
-      secrets = await this.api.secrets(authKey);
+      stored = await this.api.secrets(authKey);
     }
-    const committed = unwrapNextKey(fromB64u(secrets.encNextKey), masterKey);
+    const committed = unwrapNextKey(fromB64u(stored.encNextKey), masterKey);
     if (this.nextSignHash && hashNextKey(committed.signPublic) !== this.nextSignHash) {
       throw new Error("The server returned another next key than the committed one");
     }
-    const earlier = secrets.encPreviousKeys ? unwrapPreviousKeys(fromB64u(secrets.encPreviousKeys), masterKey) : [];
+    const earlier = stored.encPreviousKeys ? unwrapPreviousKeys(fromB64u(stored.encPreviousKeys), masterKey) : [];
     const old = this.keys;
     const previous = [...earlier, old];
     const { request, recoveryWords, keys } = await replacementAccount(newPassword, committed, previous);
@@ -424,6 +464,19 @@ export class SyncAccount {
     if (tooBig(request.encPreviousKeys) || tooBig(request.encPreviousKeysRecovery)) {
       throw new Error("This account has replaced its keys too many times");
     }
+    // Kept on the device before the server can take them, so that the new
+    // keys and words survive an answer lost on the way (`resolvePending`).
+    const pending: PendingRecovery = {
+      serverUrl: this.api.baseUrl,
+      userId: this.userId,
+      kind: "keys",
+      recoveryWords,
+      keys: saveKeys(keys),
+      previousKeys: previous.map(saveKeys),
+      nextSignHash: request.nextSignHash,
+      adopted: false,
+    };
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify(pending));
     for (let attempt = 1; ; attempt++) {
       const keyring = await reencryptKeyring(this.api, this, keys, keyringSeen);
       try {
@@ -432,9 +485,13 @@ export class SyncAccount {
         // Another device wrote the keyring since it was read: nothing changed.
         if (e instanceof SyncApiError && e.code === "stale" && attempt < KEYRING_ATTEMPTS) continue;
         // Refused for certain: nothing changed.
-        if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) throw e;
+        if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) {
+          await secrets?.delete(PENDING_RECOVERY_SECRET);
+          throw e;
+        }
         // The answer may have been lost after the server took the new keys:
         // this session survives a replacement, so ask which keys it holds.
+        // Without an answer the pending keys stay for the next start.
         const me = await this.api.me().catch(() => null);
         if (me?.signPublic !== b64u(keys.signPublic) || me.nextSignHash !== request.nextSignHash) throw e;
       }
@@ -444,7 +501,134 @@ export class SyncAccount {
     this.keys = keys;
     this.previousKeys = previous;
     this.nextSignHash = request.nextSignHash;
+    this.pendingRecoveryWords = recoveryWords;
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true }));
     return { recoveryWords, old };
+  }
+
+  /** Read the pending recovery words of this account, if any. */
+  private async readPending(secrets: SecretStore): Promise<PendingRecovery | null> {
+    const raw = await secrets.get(PENDING_RECOVERY_SECRET);
+    if (!raw) return null;
+    let p: PendingRecovery;
+    try {
+      p = JSON.parse(raw) as PendingRecovery;
+    } catch {
+      return null;
+    }
+    return p.serverUrl === this.api.baseUrl && p.userId === this.userId && Array.isArray(p.recoveryWords) ? p : null;
+  }
+
+  /** Settle recovery words kept from a key replacement or new words whose
+   * answer may have been lost (on the next start, say). Words the server
+   * took show in `pendingRecoveryWords` until they are confirmed; a key
+   * replacement it took also becomes this account's keys, so save the
+   * account after "adopted". For a key replacement, `/me` says which keys
+   * the server holds: the new ones adopt it, others drop it (not taken, or
+   * replaced again since). Without an answer one not answered stays for
+   * later ("unknown"). New words for the same keys cannot be checked so: they
+   * stay shown, and `recoveryConfirm` tells whether they work. Once `/me`
+   * says the current words are confirmed, nothing is left to show. */
+  async resolvePending(secrets: SecretStore): Promise<PendingResolution> {
+    const p = await this.readPending(secrets);
+    if (!p) return "none";
+    let me;
+    try {
+      me = await this.api.me();
+    } catch {
+      me = null;
+    }
+    if (p.kind === "keys") {
+      if (!me && !p.adopted) return "unknown";
+      // Never taken, or replaced again since (on another device): these
+      // words are not the account's.
+      if (me && (me.signPublic !== p.keys?.signPublic || me.nextSignHash !== p.nextSignHash)) {
+        await secrets.delete(PENDING_RECOVERY_SECRET);
+        this.pendingRecoveryWords = null;
+        return "dropped";
+      }
+      if (!p.adopted) {
+        p.adopted = true;
+        await secrets.set(PENDING_RECOVERY_SECRET, JSON.stringify(p));
+      }
+    }
+    if (p.kind === "keys" && p.keys && b64u(this.keys.signPublic) !== p.keys.signPublic) {
+      // Taken by the server, then not stored here with the account.
+      this.previousKeys = (p.previousKeys ?? []).map(loadKeys);
+      this.keys = loadKeys(p.keys);
+      this.nextSignHash = p.nextSignHash ?? null;
+    }
+    if (me?.recoveryConfirmed === true && (p.kind === "keys" || p.adopted)) {
+      await secrets.delete(PENDING_RECOVERY_SECRET);
+      this.pendingRecoveryWords = null;
+      return "none";
+    }
+    this.pendingRecoveryWords = p.recoveryWords;
+    return "adopted";
+  }
+
+  /** The user saw and saved the pending words (or does not want them
+   * shown again): forget them on this device only. */
+  async forgetPendingRecovery(secrets: SecretStore): Promise<void> {
+    this.pendingRecoveryWords = null;
+    await secrets.delete(PENDING_RECOVERY_SECRET);
+  }
+
+  /** Tell the server the user saved these recovery words (typed again, or
+   * just shown), which ends the reminder. 409 `recovery_changed` when they
+   * are not the account's current words (a typo, or new words made
+   * elsewhere), 429 `rate_limited` after too many tries. With `secrets`,
+   * pending words equal to these are forgotten once the server answered
+   * either way. */
+  async recoveryConfirm(words: string[], secrets?: SecretStore): Promise<void> {
+    const recoveryAuth = recoveryAuthKey(recoveryKeyFromWords(words));
+    const same = (p: PendingRecovery | null) => !!p && p.recoveryWords.join(" ") === words.map((w) => w.trim().toLowerCase()).join(" ");
+    try {
+      await this.api.recoveryConfirm(recoveryAuth);
+    } catch (e) {
+      if (secrets && e instanceof SyncApiError && e.code === "recovery_changed" && same(await this.readPending(secrets))) {
+        await this.forgetPendingRecovery(secrets);
+      }
+      throw e;
+    }
+    if (secrets && same(await this.readPending(secrets))) await this.forgetPendingRecovery(secrets);
+  }
+
+  /** Make new recovery words, which needs the password: every recovery
+   * copy of this account's keys is replaced, so the old words stop
+   * working. Returns the new words, to show with the usual confirmation
+   * (they count as not saved until `recoveryConfirm`). With `secrets` they
+   * are kept as pending first, so a lost answer never loses them. */
+  async recoveryReplace(password: string, secrets?: SecretStore): Promise<string[]> {
+    const { masterKey, authKey } = await this.derive(password);
+    const stored = await this.api.secrets(authKey);
+    const next = stored.encNextKey ? unwrapNextKey(fromB64u(stored.encNextKey), masterKey) : undefined;
+    const previous = stored.encPreviousKeys ? unwrapPreviousKeys(fromB64u(stored.encPreviousKeys), masterKey) : [];
+    const copies = newRecoveryCopies(this.keys, next, previous);
+    const pending: PendingRecovery = {
+      serverUrl: this.api.baseUrl,
+      userId: this.userId,
+      kind: "words",
+      recoveryWords: copies.recoveryWords,
+      adopted: false,
+    };
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify(pending));
+    try {
+      await this.api.recoveryReplace({
+        authKey: b64u(authKey),
+        encPrivateRecovery: copies.encPrivateRecovery,
+        recoveryAuth: copies.recoveryAuth,
+        ...(copies.encNextKeyRecovery && { encNextKeyRecovery: copies.encNextKeyRecovery }),
+        ...(copies.encPreviousKeysRecovery && { encPreviousKeysRecovery: copies.encPreviousKeysRecovery }),
+      });
+    } catch (e) {
+      // Refused for certain: the old words still work.
+      if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) await secrets?.delete(PENDING_RECOVERY_SECRET);
+      throw e;
+    }
+    this.pendingRecoveryWords = copies.recoveryWords;
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true }));
+    return copies.recoveryWords;
   }
 
   /** End this device's session and remove its keys from the device. */

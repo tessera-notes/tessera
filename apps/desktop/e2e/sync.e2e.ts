@@ -11,7 +11,6 @@ import { startServer, type TestServer } from "../../../packages/sync/test/helper
 import { SyncAccount } from "../../../packages/sync/src/account";
 import { SyncApi } from "../../../packages/sync/src/api";
 import { Keyring, safetyCode } from "../../../packages/sync/src/keyring";
-import { SERVER_RESTORED_MESSAGE } from "../../../packages/sync/src/engine";
 import { device, joinRemote, snapshot } from "../../../packages/sync/test/helpers/devices";
 
 const APP_DIR = path.resolve(__dirname, "..");
@@ -1117,7 +1116,7 @@ describe("server admin and password reset in the app", () => {
 // ----- a server restored from a backup -----
 
 describe("a server restored from a backup", () => {
-  test("restore: the app shows the restored message, and Reconnect syncs again keeping local edits", async () => {
+  test("restore: the app puts back what the restored server lost, keeping local edits", async () => {
     // A server of its own, which the restore takes back to the backup.
     const s = await startServer();
     try {
@@ -1194,26 +1193,16 @@ describe("a server restored from a backup", () => {
       await a.win.fill(".sync-settings input[name=email]", email);
       await a.win.fill(".sync-settings input[name=password]", password);
       await a.win.click(".sync-settings .sync-submit");
-      await waitFor(async () => (await syncState(a.win)) === "restored", 20_000, "restored shown");
+      // Members and keys did not go back: what the restored server lost is
+      // put back without asking, and nothing here is overwritten.
+      await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "idle after logging in");
       await closeSettings(a.win);
+      await uploaded(restoredHead);
       await a.win.click(".status-bar .sync-status");
-      const restored = ".sync-panel .sync-restored";
-      await a.win.waitForSelector(restored);
-      expect(await a.win.textContent(restored)).toContain(SERVER_RESTORED_MESSAGE);
-      // Nothing was uploaded, and nothing here changed.
-      expect(await head()).toBe(restoredHead);
+      await a.win.waitForSelector(".sync-panel");
+      expect(await a.win.locator(".sync-panel .sync-restored").count()).toBe(0);
       expect(await readText(path.join(a.vault, "Start.md"))).toBe("start\nedited after the backup\n");
       expect(await readText(path.join(a.vault, "After.md"))).toBe("written after the backup\n");
-
-      // Reconnect asks first.
-      await a.win.click(`${restored} button:has-text('Reconnect')`);
-      const modal = ".modal.mod-confirmation";
-      await a.win.waitForSelector(`${modal} :text('Only reconnect if you restored this server from a backup yourself')`);
-      await a.win.click(`${modal} button:has-text('Reconnect')`);
-      await a.win.waitForSelector(modal, { state: "detached" });
-      await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "idle after reconnecting");
-      await uploaded(restoredHead);
-      expect(await a.win.locator(restored).count()).toBe(0);
 
       // No local edit was lost.
       const notes = async () => {

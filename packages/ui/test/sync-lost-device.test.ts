@@ -56,6 +56,8 @@ import {
   safetyCode,
   SyncAccount,
   SyncApi,
+  ACCOUNT_SECRET,
+  PENDING_RECOVERY_SECRET,
   type SecretStore,
 } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
@@ -69,13 +71,14 @@ const forgetKeyNotices = () => (idb as unknown as { forgetKeyNotices: () => void
 
 class MemorySecrets implements SecretStore {
   private readonly values = new Map<string, string>();
-  /** How many of the next writes fail, as a keystore can. */
+  /** How many of the next writes of the saved account fail, as a keystore
+   * can. */
   failSets = 0;
   async get(name: string) {
     return this.values.get(name) ?? null;
   }
   async set(name: string, value: string) {
-    if (this.failSets > 0) {
+    if (this.failSets > 0 && name === ACCOUNT_SECRET) {
       this.failSets--;
       throw new Error("The keystore is locked");
     }
@@ -414,6 +417,8 @@ describe("SyncController with a server", () => {
     await a.sync.lostDevice("first password long", "second password long");
     expect(a.sync.keysUnsaved).toBe(true);
     a.sync.dispose();
+    // Without the new keys kept pending (as an app from before kept them).
+    await a.secrets.delete(PENDING_RECOVERY_SECRET);
     const again = await appFor("owner", a.secrets, a.app.vaultPath);
     expect(again.sync.connection).not.toBeNull();
     expect(again.sync.account).toBeNull();
@@ -425,6 +430,27 @@ describe("SyncController with a server", () => {
     // The new password logs in and syncs.
     await again.sync.logIn(server.url, a.email, "second password long");
     expect(again.sync.error).toBeNull();
+    await again.sync.syncNow();
+    expect(again.sync.uiState).toBe("idle");
+  });
+
+  test("a start after the new keys went unstored takes them from the pending keys and shows the words", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    a.secrets.failSets = 1;
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.keysUnsaved).toBe(true);
+    const words = a.sync.recoveryWords;
+    expect(words).toHaveLength(24);
+    const replaced = b64u(a.sync.account!.keys.signPublic);
+    a.sync.dispose();
+    const again = await appFor("owner", a.secrets, a.app.vaultPath);
+    expect(again.sync.error).toBeNull();
+    expect(b64u(again.sync.account!.keys.signPublic)).toBe(replaced);
+    // Stored now, and the words are shown until confirmed.
+    expect(b64u((await SyncAccount.restore(new SyncApi(server.url), a.secrets))!.keys.signPublic)).toBe(replaced);
+    expect(again.sync.recoveryWords).toEqual(words);
+    again.sync.confirmRecoverySaved();
+    await expect.poll(() => a.secrets.get(PENDING_RECOVERY_SECRET)).toBeNull();
     await again.sync.syncNow();
     expect(again.sync.uiState).toBe("idle");
   });

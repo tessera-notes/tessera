@@ -7,6 +7,7 @@ import {
   connectNewVault,
   reconnectVault,
   SyncEngine,
+  uploadAsNewVault,
   VaultGoneError,
   type Activity,
   type SyncOptions,
@@ -85,6 +86,54 @@ describe("SyncEngine", () => {
     expect(await text(b, "new.md")).toBe("fresh");
     expect(b.engine!.status.state).toBe("idle");
     expect(b.engine!.status.lastSync).not.toBeNull();
+  });
+
+  it("upload as new keeps local-only files local", async () => {
+    const user = await newUser(server);
+    const d = await device(server, user, "Laptop", { "a.md": "shared\n", "a (local copy).md": "kept on this device\n" });
+    engines.push(d);
+    // The state of the vault the server no longer has.
+    const oldId = randomId();
+    await d.state.save({ vaultId: oldId, serverUrl: server.url, cursor: 4, files: {}, pending: [], localOnly: ["a (local copy).md"] });
+    const { engine, vaultId } = await uploadAsNewVault({
+      vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name, options: ALL_ON,
+      name: "Again", fromVaultId: oldId, ...fast,
+    });
+    d.engine = engine;
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    expect((await d.state.load(vaultId))!.localOnly).toEqual(["a (local copy).md"]);
+    const other = await device(server, user, "Phone");
+    engines.push(other);
+    await joinRemote(other, vaultId);
+    expect(await snapshot(other.adapter)).toEqual({ "a.md": "shared\n" });
+  });
+
+  it("a restore that shows in the middle of a sync is taken up once, then stops", async () => {
+    let restoredNow = false;
+    // From some point on, the pull's answers (not the first check's) name a
+    // restore that went back past this device.
+    const faking: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      const url = new URL(String(input));
+      if (!restoredNow || !url.pathname.endsWith("/changes") || url.searchParams.get("limit") !== "500") return res;
+      const body = (await res.json()) as object;
+      return json({ ...body, generation: "restored", restores: [{ generation: "restored", restoredHead: 0 }] });
+    };
+    const user = await newUser(server);
+    const a = await device(server, user, "Laptop", { "a.md": "x\n" }, faking);
+    engines.push(a);
+    await createRemote(a);
+    await a.engine!.syncNow();
+    restoredNow = true;
+    await a.vault.create("b.md", "not uploaded\n");
+    await a.engine!.syncNow();
+    await a.engine!.syncNow();
+    expect(a.engine!.status).toMatchObject({ state: "restored", restoredBy: "changes" });
+    const other = await device(server, user, "Phone");
+    engines.push(other);
+    await joinRemote(other, a.engine!.vaultId);
+    expect(await snapshot(other.adapter)).toEqual({ "a.md": "x\n" });
   });
 
   it("renames keep the file id", async () => {
@@ -2830,22 +2879,18 @@ describe("SyncEngine after a server restore", () => {
     await own.stop();
   });
 
-  it("restore detection only fires for a cursor past the head", async () => {
+  it("a cursor past the head puts back what was lost; others sync on", async () => {
     const { vaultId, laptop, phone } = past;
-    const log: string[] = [];
-    await relogin(laptop, logging(log));
+    await relogin(laptop);
     const files = await snapshot(laptop.adapter);
     const head = (await laptop.account.api.changes(vaultId, 0)).headSeq;
     expect((await laptop.state.load(vaultId))!.cursor).toBeGreaterThan(head);
-    const restored = await restart(laptop, vaultId);
-    expect(restored.status).toMatchObject({ state: "restored", restoredBy: "changes", errors: [{ path: "", message: RESTORED }] });
-    // It stopped: nothing is uploaded or changed here, also after an edit.
-    await laptop.vault.create("c.md", "while restored\n");
-    await restored.syncNow();
-    expect(restored.status.state).toBe("restored");
-    expect(writesIn(log)).toEqual([]);
-    expect(await snapshot(laptop.adapter)).toEqual({ ...files, "c.md": "while restored\n" });
-    expect((await laptop.account.api.changes(vaultId, 0)).headSeq).toBe(head);
+    const recovered = await restart(laptop, vaultId);
+    await recovered.syncNow();
+    // Members and keys did not go back: no stop, and nothing here changed.
+    expect(recovered.status).toMatchObject({ state: "idle", serverRestored: true, errors: [] });
+    expect(await snapshot(laptop.adapter)).toEqual(files);
+    expect((await laptop.account.api.changes(vaultId, 0)).headSeq).toBeGreaterThan(head);
 
     // A device that never passed the backup syncs on.
     await relogin(phone);
@@ -2862,7 +2907,8 @@ describe("SyncEngine after a server restore", () => {
     await joinRemote(tablet, vaultId);
     await tablet.engine!.syncNow();
     expect(tablet.engine!.status.state).toBe("idle");
-    expect(await text(tablet, "a.md")).toBe("one\n");
+    expect(await text(tablet, "a.md")).toBe("two\n");
+    expect(await text(tablet, "b.md")).toBe("after the backup\n");
     expect(await text(tablet, "from the phone.md")).toBe("after the restore\n");
 
     // And a vault created after the restore, past the old heads.
@@ -2874,7 +2920,7 @@ describe("SyncEngine after a server restore", () => {
     expect(fresh.engine!.status.state).toBe("idle");
   });
 
-  it("a device back after others pushed past its cursor is told of the restore", async () => {
+  it("a device back after others pushed past its cursor still puts back what was lost", async () => {
     const { vaultId, late: away, early } = late;
     const cursor = (await away.state.load(vaultId))!.cursor;
     // The early device never passed the backup: it syncs on and pushes the
@@ -2886,17 +2932,21 @@ describe("SyncEngine after a server restore", () => {
     expect(engine.status.state).toBe("idle");
     expect((await early.account.api.changes(vaultId, 0)).headSeq).toBeGreaterThan(cursor);
 
-    const log: string[] = [];
-    await relogin(away, logging(log));
+    await relogin(away);
     const files = await snapshot(away.adapter);
-    const restored = await restart(away, vaultId);
-    expect(restored.status).toMatchObject({ state: "restored", restoredBy: "changes", errors: [{ path: "", message: RESTORED }] });
-    expect(writesIn(log)).toEqual([]);
-    expect(await snapshot(away.adapter)).toEqual(files);
-    // Starting again finds it restored again.
-    await restored.stop();
+    const recovered = await restart(away, vaultId);
+    await recovered.syncNow();
+    expect(recovered.status).toMatchObject({ state: "idle", serverRestored: true });
+    expect(await snapshot(away.adapter)).toMatchObject(files);
+    for (let i = 0; i < 4; i++) expect(await text(away, `early ${i}.md`)).toBe(`${i}\n`);
+    await engine.syncNow();
+    expect(await text(early, "l.md")).toBe("two\n");
+    expect(await text(early, "m.md")).toBe("after the backup\n");
+    // Starting again finds nothing more to do.
+    await recovered.stop();
     const again = await restart(away, vaultId);
-    expect(again.status.state).toBe("restored");
+    await again.syncNow();
+    expect(again.status.state).toBe("idle");
   });
 
   it("reconnect merges without overwriting local files", async () => {
@@ -2909,14 +2959,12 @@ describe("SyncEngine after a server restore", () => {
     await tablet.vault.modify(tablet.vault.getFileByPath("kept.md")!, "the tablet's version\n");
     await tablet.engine!.syncNow();
 
+    // Reconnect by hand (as after a restore that took members or keys back).
     await relogin(desk);
-    const restored = await restart(desk, vaultId);
-    expect(restored.status.state).toBe("restored");
-    await restored.stop();
     const files = await snapshot(desk.adapter);
 
     let handed: SyncEngine | null = null;
-    await reconnectVault({ ...connectOpts(desk, vaultId), cause: restored.status.restoredBy!, beforeStart: (e) => void (handed = e) });
+    await reconnectVault({ ...connectOpts(desk, vaultId), cause: "changes", beforeStart: (e) => void (handed = e) });
     desk.engine = handed!;
     await desk.engine.syncNow();
     expect(desk.engine.status.state).toBe("idle");
@@ -2956,5 +3004,229 @@ describe("SyncEngine after a server restore", () => {
     }).catch((e: unknown) => e);
     expect(sharedErr).toBeInstanceOf(VaultGoneError);
     expect(await shared.state.load(sharedId)).toEqual(sharedBefore);
+  });
+});
+
+// ----- automatic recovery after a server restore (milestone 3b) -----
+
+describe("SyncEngine recovers after a server restore", () => {
+  let own: TestServer;
+  let user: { email: string; password: string };
+  const kept: Device[] = [];
+
+  /** The same device after a restore signed everyone out: logged in again,
+   * with its files and sync state as they were. */
+  const relogin = async (d: Device, fetchImpl?: typeof fetch) => {
+    d.account = await SyncAccount.logIn(new SyncApi(own.url, fetchImpl), user.email, user.password, { name: d.name, platform: "test" });
+  };
+  /** Started, and synced once more so that no cycle the socket started
+   * is still running. */
+  const restart = async (d: Device, vaultId: string) => {
+    d.engine = new SyncEngine({
+      vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name, options: ALL_ON, vaultId, ...fast,
+    });
+    await d.engine.start();
+    await d.engine.syncNow();
+    return d.engine;
+  };
+  const stopAll = async (...devices: Device[]) => {
+    for (const d of devices) {
+      await d.engine?.stop();
+      d.engine = null;
+    }
+  };
+  const edit = (d: Device, path: string, content: string) => d.vault.modify(d.vault.getFileByPath(path)!, content);
+  const newDevice = async (name: string, files: Record<string, string> = {}) => {
+    const d = await device(own, user, name, files);
+    kept.push(d);
+    return d;
+  };
+  const head = async (d: Device, vaultId: string) => (await d.account.api.changes(vaultId, 0, 1)).headSeq;
+
+  beforeAll(async () => {
+    own = await startServer();
+    await SyncAccount.signUp(new SyncApi(own.url), "admin@example.com", "admin pw", own.setupCode, { name: "x", platform: "test" });
+    user = await newUser(own);
+  });
+  afterAll(async () => {
+    for (const d of kept) await d.engine?.stop();
+    await own.stop();
+  });
+
+  it("recovers lost changes automatically after a restore", async () => {
+    const laptop = await newDevice("Laptop", {
+      "a.md": "one\n",
+      "keep.md": "same\n",
+      "gone.md": "deleted after the backup\n",
+      "pic.png": "\u0089PNG one",
+    });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    const file = await own.backup();
+
+    // Both devices change things after the backup, and each sees the other's.
+    await edit(laptop, "a.md", "one\ntwo from the laptop\n");
+    await laptop.vault.create("b.md", "made on the laptop\n");
+    await laptop.vault.delete(laptop.vault.getFileByPath("gone.md")!);
+    await laptop.vault.rename(laptop.vault.getFileByPath("pic.png")!, "pics/pic.png");
+    await laptop.engine!.syncNow();
+    await phone.engine!.syncNow();
+    await edit(phone, "keep.md", "same\nphone line\n");
+    await phone.vault.create("p.md", "made on the phone\n");
+    await syncAll(laptop, phone);
+    const lost = await snapshot(laptop.adapter);
+    expect(await snapshot(phone.adapter)).toEqual(lost);
+    expect(lost["b.md"]).toBe("made on the laptop\n");
+    expect(lost["gone.md"]).toBeUndefined();
+    await stopAll(laptop, phone);
+    await own.restore(file);
+
+    // The phone logs in first, puts back what the server lost, and then
+    // writes on top of the laptop's text.
+    await relogin(phone);
+    expect(phone.account.serverRestored).toBe(false);
+    const phoneEngine = await restart(phone, vaultId);
+    expect(phoneEngine.status.state).toBe("idle");
+    expect(phoneEngine.status.serverRestored).toBe(true);
+    expect(phone.account.serverRestored).toBe(true);
+    expect(await snapshot(phone.adapter)).toEqual(lost);
+    await edit(phone, "a.md", "one\ntwo from the laptop\nthree from the phone\n");
+    await phoneEngine.syncNow();
+
+    // The laptop comes back later: the phone's newer text is not
+    // overwritten, and nothing is doubled.
+    await relogin(laptop);
+    const laptopEngine = await restart(laptop, vaultId);
+    expect(laptopEngine.status.state).toBe("idle");
+    await syncAll(laptop, phone);
+    const want = { ...lost, "a.md": "one\ntwo from the laptop\nthree from the phone\n" };
+    expect(await snapshot(laptop.adapter)).toEqual(want);
+    expect(await snapshot(phone.adapter)).toEqual(want);
+    expect(laptopEngine.conflicts).toEqual([]);
+    expect(phoneEngine.conflicts).toEqual([]);
+
+    // The server has it all again: a new device gets every change.
+    const tablet = await newDevice("Tablet");
+    await joinRemote(tablet, vaultId);
+    expect(await snapshot(tablet.adapter)).toEqual(want);
+    // And the deletion made after the backup is in the deleted list again.
+    expect((await tablet.account.api.deleted(vaultId)).length).toBe(1);
+  });
+
+  it("recovers across two restores", async () => {
+    const laptop = await newDevice("Laptop", { "x.md": "1\n" });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    await stopAll(phone);
+    const first = await own.backup();
+    const atFirst = await head(laptop, vaultId);
+
+    // The laptop syncs past the first backup, then stays away through both
+    // restores.
+    await edit(laptop, "x.md", "1\n2 from the laptop\n");
+    await laptop.vault.create("y.md", "made on the laptop\n");
+    await laptop.engine!.syncNow();
+    const cursor = (await laptop.state.load(vaultId))!.cursor;
+    expect(cursor).toBeGreaterThan(atFirst);
+    await stopAll(laptop);
+    await own.restore(first);
+
+    // The phone never passed the first backup: it syncs on, and pushes the
+    // head past the laptop's cursor before the second backup.
+    await relogin(phone);
+    const phoneEngine = await restart(phone, vaultId);
+    for (let i = 0; i < 3; i++) await phone.vault.create(`z${i}.md`, `z${i} from the phone\n`);
+    await phoneEngine.syncNow();
+    const second = await own.backup();
+    expect(await head(phone, vaultId)).toBeGreaterThanOrEqual(cursor);
+    await phone.vault.create("w.md", "after the second backup\n");
+    await phoneEngine.syncNow();
+    await stopAll(phone);
+    await own.restore(second);
+
+    // The latest restore alone would not show the laptop it lost anything:
+    // its head is past the laptop's cursor. The first one does.
+    await relogin(laptop);
+    const laptopEngine = await restart(laptop, vaultId);
+    expect(laptopEngine.status.state).toBe("idle");
+    await relogin(phone);
+    await restart(phone, vaultId);
+    await syncAll(laptop, phone, laptop);
+    const want = {
+      "x.md": "1\n2 from the laptop\n",
+      "y.md": "made on the laptop\n",
+      "z0.md": "z0 from the phone\n",
+      "z1.md": "z1 from the phone\n",
+      "z2.md": "z2 from the phone\n",
+      "w.md": "after the second backup\n",
+    };
+    expect(await snapshot(laptop.adapter)).toEqual(want);
+    expect(await snapshot(phone.adapter)).toEqual(want);
+    const tablet = await newDevice("Tablet");
+    await joinRemote(tablet, vaultId);
+    expect(await snapshot(tablet.adapter)).toEqual(want);
+  });
+
+  it("a reused version number with other content is not trusted", async () => {
+    const laptop = await newDevice("Laptop", { "n.md": "base\n" });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    await stopAll(phone);
+    const file = await own.backup();
+    await edit(laptop, "n.md", "laptop line\nbase\n");
+    await laptop.engine!.syncNow();
+    const id = Object.entries((await laptop.state.load(vaultId))!.files).find(([, f]) => f.path === "n.md")![0];
+    expect((await laptop.state.load(vaultId))!.files[id]!.version).toBe(2);
+    await stopAll(laptop);
+    await own.restore(file);
+
+    // The restored server gives version 2 of the same file again, to other
+    // content.
+    await relogin(phone);
+    const phoneEngine = await restart(phone, vaultId);
+    await edit(phone, "n.md", "base\nphone line\n");
+    await phoneEngine.syncNow();
+    const reissued = (await phone.account.api.versions(vaultId, id)).map((c) => c.version);
+    expect(reissued).toEqual([1, 2]);
+
+    await relogin(laptop);
+    await restart(laptop, vaultId);
+    await syncAll(laptop, phone);
+    for (const d of [laptop, phone]) expect(await snapshot(d.adapter)).toEqual({ "n.md": "laptop line\nbase\nphone line\n" });
+  });
+
+  it("membership rollback keeps the manual path", async () => {
+    const laptop = await newDevice("Laptop", { "m.md": "mine\n" });
+    const vaultId = await createRemote(laptop);
+    await laptop.engine!.syncNow();
+    const file = await own.backup();
+    // A member joins after the backup, and the laptop syncs with the new
+    // chain past the backup.
+    const member = await newAccountUser(own, "member");
+    const keys = await loadVaultKeys(laptop.account.api, laptop.account, vaultId);
+    await addMember(laptop.account, vaultId, keys.epochs, member, "editor");
+    await edit(laptop, "m.md", "mine\nafter the member joined\n");
+    await laptop.engine!.syncNow();
+    expect((await laptop.state.load(vaultId))!.chainHead!.membershipVersion).toBe(2);
+    await stopAll(laptop);
+    await own.restore(file);
+
+    const log: string[] = [];
+    await relogin(laptop, logging(log));
+    const files = await snapshot(laptop.adapter);
+    const engine = await restart(laptop, vaultId);
+    expect(engine.status).toMatchObject({ state: "restored", restoredBy: "chain", serverRestored: true, errors: [{ path: "", message: RESTORED }] });
+    expect(writesIn(log)).toEqual([]);
+    expect(await snapshot(laptop.adapter)).toEqual(files);
+    // Nothing of the state changed either: Reconnect still finds it as it was.
+    await engine.syncNow();
+    expect(engine.status.state).toBe("restored");
+    expect(writesIn(log)).toEqual([]);
   });
 });
