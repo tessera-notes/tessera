@@ -42,7 +42,8 @@ export class ChainForkError extends ChainRollbackError {
 }
 
 /** What showed that the server went back to a backup: its head below this
- * device's change cursor, a vault chain or set of epochs older than one seen
+ * device's change cursor or a new server generation with the cursor past
+ * the vault's head at the restore (`changes`), a vault chain or set of epochs older than one seen
  * (`ChainRollbackError`), or an older keyring (`KeyringRollbackError`, for
  * the whole account). */
 export type RestoreCause = "changes" | "chain" | "keyring";

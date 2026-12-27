@@ -8,7 +8,7 @@ vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memor
 
 import type { MemoryAdapter } from "@tessera-notes/core";
 import { SERVER_RESTORED_MESSAGE, SyncAccount, SyncApi } from "@tessera-notes/sync";
-import type { SyncController } from "../src/sync/sync-controller.svelte";
+import { RECONNECT_WARNING, type SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { appFor, nextEmail } from "./helpers/app";
 
@@ -46,6 +46,10 @@ afterAll(async () => {
 });
 
 describe("a server restored from a backup", () => {
+  test("the reconnect warning says removed members come back", () => {
+    expect(RECONNECT_WARNING).toContain("A restore also brings back members removed since the backup; remove them again after reconnecting.");
+  });
+
   test("restored vault offers reconnect", { timeout: 120_000 }, async () => {
     const email = nextEmail("restored");
     const password = "restored password";

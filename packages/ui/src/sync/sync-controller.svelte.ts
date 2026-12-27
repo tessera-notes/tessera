@@ -171,7 +171,7 @@ export const WRONG_WORDS = "These recovery words do not match this account.";
 
 /** Asked before reconnecting a vault after a server restore. */
 export const RECONNECT_WARNING =
-  "Only reconnect if you restored this server from a backup yourself. If you did not, the server may be replaying old data, and reconnecting would accept it.";
+  "Only reconnect if you restored this server from a backup yourself. If you did not, the server may be replaying old data, and reconnecting would accept it. A restore also brings back members removed since the backup; remove them again after reconnecting.";
 
 export const VAULT_GONE = new VaultGoneError().message;
 
