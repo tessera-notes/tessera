@@ -47,9 +47,10 @@ export class ChainForkError extends ChainRollbackError {
  * the whole account). */
 export type RestoreCause = "changes" | "chain" | "keyring";
 
-/** The server's head for the vault is below the change cursor of this
- * device: it lost changes this device has seen, as after a restore from a
- * backup. Raised before anything is applied or uploaded. */
+/** The server lost changes this device has seen, as after a restore from a
+ * backup: its head for the vault is below this device's change cursor, or
+ * its generation changed and the cursor is past the vault's head at the
+ * restore. Raised before anything is applied or uploaded. */
 export class ServerRestoredError extends Error {
   constructor(
     readonly reason: RestoreCause = "changes",

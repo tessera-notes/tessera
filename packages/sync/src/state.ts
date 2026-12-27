@@ -58,6 +58,9 @@ export interface VaultSyncState {
    * the hash of the record at that version: keys from the server behind
    * either, or with another record there, are refused. */
   chainHead?: { membershipVersion: number; epoch: number; headHash?: string };
+  /** The server generation this state synced with: another one means the
+   * server was restored from a backup since. Absent until first seen. */
+  generation?: string;
 }
 
 export interface SyncState {

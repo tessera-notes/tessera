@@ -320,6 +320,12 @@ export interface RemoteChange {
 export interface ChangesResponse {
   changes: RemoteChange[];
   headSeq: number;
+  /** The server generation, replaced by each restore from a backup (absent
+   * from servers before milestone 3a). */
+  generation?: string;
+  /** The vault's head seq when the server was last restored; absent when
+   * the vault has no restore record. */
+  restoredHead?: number;
 }
 
 // ----- admin (`/admin/`, enabled admins only) -----

@@ -2760,6 +2760,9 @@ describe("SyncEngine after a server restore", () => {
   // `goneShared`: also created after the backup, by a device syncing with
   // the keyring (as the app does), whose store saw the keyring's version.
   let goneShared: { vaultId: string; device: Device; seen: MemoryKeyringVersionStore };
+  // `late`: the late device synced past the backup and stays away while
+  // the early one, stopped at the backup, pushes the head past its cursor.
+  let late: { vaultId: string; late: Device; early: Device };
 
   /** The same device after the restore signed everyone out: logged in
    * again, with its files and sync state as they were. */
@@ -2791,8 +2794,18 @@ describe("SyncEngine after a server restore", () => {
     await syncAll(laptop, phone);
     await phone.engine!.stop();
     merge = { vaultId: await createRemote(desk), desk };
+    const lateDevice = await device(own, user, "Late", { "l.md": "one\n" });
+    const early = await device(own, user, "Early");
+    kept.push(lateDevice, early);
+    late = { vaultId: await createRemote(lateDevice), late: lateDevice, early };
+    await joinRemote(early, late.vaultId);
+    await syncAll(lateDevice, early);
+    await early.engine!.stop();
 
     const file = await own.backup();
+    await lateDevice.vault.modify(lateDevice.vault.getFileByPath("l.md")!, "two\n");
+    await lateDevice.vault.create("m.md", "after the backup\n");
+    await lateDevice.engine!.syncNow();
     await laptop.vault.modify(laptop.vault.getFileByPath("a.md")!, "two\n");
     await laptop.vault.create("b.md", "after the backup\n");
     await laptop.engine!.syncNow();
@@ -2859,6 +2872,31 @@ describe("SyncEngine after a server restore", () => {
     await fresh.vault.create("5.md", "5\n");
     await fresh.engine!.syncNow();
     expect(fresh.engine!.status.state).toBe("idle");
+  });
+
+  it("a device back after others pushed past its cursor is told of the restore", async () => {
+    const { vaultId, late: away, early } = late;
+    const cursor = (await away.state.load(vaultId))!.cursor;
+    // The early device never passed the backup: it syncs on and pushes the
+    // head past the late device's cursor.
+    await relogin(early);
+    const engine = await restart(early, vaultId);
+    for (let i = 0; i < 4; i++) await early.vault.create(`early ${i}.md`, `${i}\n`);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    expect((await early.account.api.changes(vaultId, 0)).headSeq).toBeGreaterThan(cursor);
+
+    const log: string[] = [];
+    await relogin(away, logging(log));
+    const files = await snapshot(away.adapter);
+    const restored = await restart(away, vaultId);
+    expect(restored.status).toMatchObject({ state: "restored", restoredBy: "changes", errors: [{ path: "", message: RESTORED }] });
+    expect(writesIn(log)).toEqual([]);
+    expect(await snapshot(away.adapter)).toEqual(files);
+    // Starting again finds it restored again.
+    await restored.stop();
+    const again = await restart(away, vaultId);
+    expect(again.status.state).toBe("restored");
   });
 
   it("reconnect merges without overwriting local files", async () => {

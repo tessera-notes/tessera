@@ -36,7 +36,7 @@ import {
   shouldSync,
   type SyncOptions,
 } from "./paths";
-import type { ChangeInput, RemoteChange } from "./protocol";
+import type { ChangeInput, ChangesResponse, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
@@ -975,11 +975,8 @@ export class SyncEngine {
 
   // ----- pulling -----
 
-  /** Throw `ServerRestoredError` when the server's head for the vault is
-   * below this device's change cursor. The head never goes down otherwise
-   * (pruning keeps it), and the cursor only takes seqs the server sent, so
-   * a device that is new, or never synced past what the server still has,
-   * is never taken for one that did. A vault the server does not know
+  /** Throw `ServerRestoredError` when the server lost changes this device
+   * has seen (see `checkGeneration`). A vault the server does not know
    * (404) is the vault of a removed member, unless the keyring went back
    * too: a vault created after the backup the server was restored from,
    * which the keyring pinned. So with a keyring, that read-only check
@@ -993,14 +990,34 @@ export class SyncEngine {
       if (e instanceof RemovedError && this.useKeyring) await Keyring.load(this.api, this.account, this.keyringSeen);
       throw e;
     }
+    await this.checkGeneration(res);
+  }
+
+  /** Throw `ServerRestoredError` when the server's head for the vault is
+   * below this device's change cursor, or when the server's generation is
+   * not the one this state synced with and the cursor is past the vault's
+   * head at the restore: other devices may have pushed the head past the
+   * cursor since, reusing the seqs this device saw. The head never goes
+   * down otherwise (pruning keeps it), and the cursor only takes seqs the
+   * server sent, so a device that is new, never synced past the backup, or
+   * syncs a vault made after the restore (no restore record) is never taken
+   * for one that did: it takes the new generation silently, as does a state
+   * that never saw one. */
+  private async checkGeneration(res: ChangesResponse): Promise<void> {
     if (res.headSeq < this.st.cursor) throw new ServerRestoredError("changes");
+    if (res.generation === undefined || res.generation === this.st.generation) return;
+    if (this.st.generation !== undefined && res.restoredHead !== undefined && this.st.cursor > res.restoredHead) {
+      throw new ServerRestoredError("changes");
+    }
+    this.st.generation = res.generation;
+    await this.store.save(this.st);
   }
 
   private async pull(): Promise<void> {
     const notices = this.notices;
     for (;;) {
       const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500));
-      if (res.headSeq < this.st.cursor) throw new ServerRestoredError("changes");
+      await this.checkGeneration(res);
       // A notice of a seq beyond the head the server reports, received
       // before this pull, names nothing to fetch: it is dropped, so it does
       // not start cycle after cycle. One received since may be newer.
