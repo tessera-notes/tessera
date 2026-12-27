@@ -752,18 +752,46 @@ describe("SyncAccount recovery words", () => {
     expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
     expect(next.unverifiedRecoveryWords).toBeNull();
 
-    // Words the server never got are refused when confirmed, and forgotten.
+    // Words the server never got, while it has the words before as saved:
+    // nothing is left to show, since words it took would count as unsaved.
     const unsent: typeof fetch = async (input, init) => {
       if (String(input).endsWith("/auth/recovery/replace")) throw new TypeError("fetch failed");
       return fetch(input, init);
     };
     const offline = (await SyncAccount.restore(new SyncApi(own.url, unsent), secrets))!;
     await expect(offline.recoveryReplace("pw unverified", secrets)).rejects.toMatchObject({ code: "network" });
+    expect(offline.unverifiedRecoveryWords).toHaveLength(24);
+    const confirmed = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(await confirmed.resolvePending(secrets)).toBe("none");
+    expect(confirmed.unverifiedRecoveryWords).toBeNull();
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+
+    // Words the server never got, while its words are not saved yet: they
+    // are refused when confirmed, and forgotten.
+    await confirmed.recoveryReplace("pw unverified");
+    await expect(offline.recoveryReplace("pw unverified", secrets)).rejects.toMatchObject({ code: "network" });
     const later = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
     expect(await later.resolvePending(secrets)).toBe("unknown");
     await expect(later.recoveryConfirm(later.unverifiedRecoveryWords!, secrets)).rejects.toMatchObject({ code: "recovery_changed" });
     expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
     expect(later.unverifiedRecoveryWords).toBeNull();
+  });
+
+  it("a refused request for new words keeps the words pending from before", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), email(), "pw refused", undefined, laptop);
+    const secrets = new MemorySecretStore();
+    await account.save(secrets);
+    const words = await account.recoveryReplace("pw refused", secrets);
+    const refusing: typeof fetch = async (input, init) =>
+      String(input).endsWith("/auth/recovery/replace")
+        ? new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 })
+        : fetch(input, init);
+    const refused = (await SyncAccount.restore(new SyncApi(own.url, refusing), secrets))!;
+    await expect(refused.recoveryReplace("pw refused", secrets)).rejects.toMatchObject({ code: "rate_limited" });
+    expect(refused.unverifiedRecoveryWords).toBeNull();
+    const next = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(await next.resolvePending(secrets)).toBe("adopted");
+    expect(next.pendingRecoveryWords).toEqual(words);
   });
 
   it("logging out forgets the pending words and keys", async () => {

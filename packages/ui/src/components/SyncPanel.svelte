@@ -33,6 +33,11 @@
     warning: "Warning:",
   };
   const time = (t: number) => new Date(t).toLocaleTimeString();
+
+  // Admins see the backups' warning: read afresh each time the panel opens.
+  $effect(() => {
+    if (sync.panelOpen && sync.isAdmin) void sync.refreshBackup();
+  });
 </script>
 
 {#if sync.panelOpen}
@@ -44,6 +49,9 @@
     </div>
     {#if sync.foreignKeys}
       <div class="sync-error sync-foreign-keys" role="alert">{sync.foreignKeys}</div>
+    {/if}
+    {#if sync.backupWarning}
+      <div class="sync-error sync-backup-warning" role="alert">{sync.backupWarning}. You see this as the server's admin: Settings, Sync shows the backups.</div>
     {/if}
     {#if sync.uiState === "signed-out"}
       <p class="sync-panel-note">Signed out. Open Settings, Sync to log in again.</p>

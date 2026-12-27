@@ -1709,3 +1709,28 @@ select.dropdown:focus {
   flex: 1 1 100%;
   margin: 0;
 }
+.sync-recovery-reminder {
+  margin: 8px 0;
+}
+.sync-confirm-words textarea[name="confirmWords"] {
+  min-width: 260px;
+  font-family: var(--font-monospace);
+}
+.sync-unverified-words {
+  color: var(--text-muted);
+}
+.sync-member-deleted,
+.sync-restore-hint {
+  color: var(--text-error);
+}
+.sync-settings .sync-admin-retention input[type="number"] {
+  width: 90px;
+}
+.delete-account {
+  width: min(560px, calc(100vw - 32px));
+}
+.delete-account-list {
+  margin: 0 0 8px;
+  padding-left: 1.5em;
+  overflow-wrap: anywhere;
+}

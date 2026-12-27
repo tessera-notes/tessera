@@ -535,8 +535,10 @@ export class SyncAccount {
    * later ("unknown"). New words for the same keys whose answer was lost
    * cannot be checked so: they are kept, as `unverifiedRecoveryWords`
    * ("unknown"), never as the account's words, until `recoveryConfirm`
-   * with them tells whether they work. Once `/me`
-   * says the current words are confirmed, nothing is left to show. */
+   * with them tells whether they work. Once `/me` says the current words
+   * are confirmed, nothing is left to show: new words the server took
+   * would count as not saved, so words not known to be taken were either
+   * not taken or confirmed since. */
   async resolvePending(secrets: SecretStore): Promise<PendingResolution> {
     const p = await this.readPending(secrets);
     if (!p) return "none";
@@ -566,9 +568,10 @@ export class SyncAccount {
       this.keys = loadKeys(p.keys);
       this.nextSignHash = p.nextSignHash ?? null;
     }
-    if (me?.recoveryConfirmed === true && (p.kind === "keys" || p.adopted)) {
+    if (me?.recoveryConfirmed === true) {
       await secrets.delete(PENDING_RECOVERY_SECRET);
       this.pendingRecoveryWords = null;
+      this.unverifiedRecoveryWords = null;
       return "none";
     }
     if (!p.adopted) {
@@ -614,7 +617,9 @@ export class SyncAccount {
    * copy of this account's keys is replaced, so the old words stop
    * working. Returns the new words, to show with the usual confirmation
    * (they count as not saved until `recoveryConfirm`). With `secrets` they
-   * are kept as pending first, so a lost answer never loses them. */
+   * are kept as pending first, so a lost answer never loses them: after
+   * one they are `unverifiedRecoveryWords`. A refusal leaves everything as
+   * it was. */
   async recoveryReplace(password: string, secrets?: SecretStore): Promise<string[]> {
     const { masterKey, authKey } = await this.derive(password);
     const stored = await this.api.secrets(authKey);
@@ -628,6 +633,8 @@ export class SyncAccount {
       recoveryWords: copies.recoveryWords,
       adopted: false,
     };
+    // Put back on a refusal: words still pending from before.
+    const before = (await secrets?.get(PENDING_RECOVERY_SECRET)) ?? null;
     await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify(pending));
     try {
       await this.api.recoveryReplace({
@@ -638,10 +645,19 @@ export class SyncAccount {
         ...(copies.encPreviousKeysRecovery && { encPreviousKeysRecovery: copies.encPreviousKeysRecovery }),
       });
     } catch (e) {
-      // Refused for certain: the old words still work.
-      if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) await secrets?.delete(PENDING_RECOVERY_SECRET);
+      if (e instanceof SyncApiError && e.status >= 400 && e.status < 500) {
+        // Refused for certain: the old words still work.
+        if (before === null) await secrets?.delete(PENDING_RECOVERY_SECRET);
+        else await secrets?.set(PENDING_RECOVERY_SECRET, before);
+        throw e;
+      }
+      // The answer may have been lost after the server took them: maybe
+      // the account's words now, maybe not.
+      this.pendingRecoveryWords = null;
+      this.unverifiedRecoveryWords = copies.recoveryWords;
       throw e;
     }
+    this.unverifiedRecoveryWords = null;
     this.pendingRecoveryWords = copies.recoveryWords;
     // Best effort: the server took them, and this session shows them anyway.
     await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true })).catch(() => {});

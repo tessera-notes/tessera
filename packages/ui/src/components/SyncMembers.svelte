@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
-  import type { InviteRow, MemberRow, MembersView } from "../sync/sync-controller.svelte";
+  import { DELETED_MEMBER, type InviteRow, type MemberRow, type MembersView } from "../sync/sync-controller.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   const sync = $derived(app.sync);
@@ -90,6 +90,9 @@
           <div class="setting-item-description">
             {ROLE[m.role]}{#if m.safetyCode}, safety code <span class="sync-safety-code">{m.safetyCode}</span>{:else}: the owner's device adds them on its next sync{/if}
           </div>
+          {#if m.deleted}
+            <div class="setting-item-description sync-member-deleted">{DELETED_MEMBER}{view.isOwner && !m.self ? ". Remove them from this vault." : "."}</div>
+          {/if}
           {#if sync.keyNotices.some((n) => n.userId === m.userId)}
             <div class="setting-item-description sync-member-key-changed">Changed keys after losing a device. Compare the new safety code with them{view.isOwner && !m.self ? ", and remove them if the change was not theirs" : ""}.</div>
           {/if}

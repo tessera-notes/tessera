@@ -1,4 +1,5 @@
-// End-to-end tests for sync: milestone 1, and sharing (milestone 2).
+// End-to-end tests for sync: milestone 1, sharing (milestone 2), the server
+// admin section and restores (milestone 3).
 
 import * as fsp from "node:fs/promises";
 import { randomBytes } from "node:crypto";
@@ -10,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { startServer, type TestServer } from "../../../packages/sync/test/helpers/server";
 import { SyncAccount } from "../../../packages/sync/src/account";
 import { SyncApi } from "../../../packages/sync/src/api";
+import { recoveryAuthKey, recoveryKeyFromWords } from "../../../packages/sync/src/crypto";
 import { Keyring, safetyCode } from "../../../packages/sync/src/keyring";
 import { device, joinRemote, snapshot } from "../../../packages/sync/test/helpers/devices";
 
@@ -959,6 +961,7 @@ describe("server admin and password reset in the app", () => {
       "Last active",
       "Disabled",
       "Admin",
+      "",
     ]);
     // An admin cannot disable their own account.
     expect(await a.win.isDisabled(`${section} .sync-admin-user:has-text('${admin}') input[name=disabled]`)).toBe(true);
@@ -1113,6 +1116,148 @@ describe("server admin and password reset in the app", () => {
   });
 });
 
+describe("accounts and recovery words in the app", () => {
+  test("delete an account and sign up again", async () => {
+    const a = await instance({ "Team.md": "team\n" });
+    if (adminEmail) await logIn(a.win, adminEmail);
+    else {
+      await signUp(a.win, nextEmail());
+      await confirmRecovery(a.win);
+    }
+    const admin = adminEmail!;
+    const check = await SyncAccount.logIn(new SyncApi(server.url), admin, "e2e password long", { name: "Check", platform: "test" });
+    try {
+      // The admin owns a vault with B as a member.
+      await a.win.fill(".sync-connect input[name=vaultName]", "Team notes");
+      await a.win.click(".sync-connect button:has-text('Create remote vault')");
+      await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "admin idle");
+      const link = await invite(a, "editor");
+      const b = await member();
+      await joinWith(link, "paste", b);
+      await roleBecomes(b, "editor");
+
+      await openSyncSettings(a.win);
+      const section = ".sync-settings .sync-admin";
+      // No backup was ever reported to this server: the section and the
+      // panel say so.
+      await a.win.waitForSelector(`${section} .sync-backup-warning:has-text('No automatic backups are set up')`);
+      await closeSettings(a.win);
+      await a.win.click(".status-bar .sync-status");
+      await a.win.waitForSelector(".sync-panel .sync-backup-warning:has-text('No automatic backups are set up')");
+      await a.win.click(".sync-panel [aria-label=Close]");
+      await openSyncSettings(a.win);
+
+      // Lowering how long deleted notes are kept asks first, with the
+      // server's count of what goes.
+      const form = `${section} .sync-admin-deletedRetentionDays`;
+      const modal = ".modal.mod-confirmation";
+      await a.win.waitForSelector(`${form} .setting-item-name:has-text('Keep deleted notes for 90 days')`);
+      expect(await a.win.textContent(`${section} .sync-admin-retentionDays .setting-item-name`)).toBe("Keep old versions for 30 days");
+      await a.win.fill(`${form} input[name=deletedRetentionDays]`, "60");
+      await a.win.click(`${form} button:has-text('Save')`);
+      await a.win.waitForSelector(`${modal} button:has-text('Lower it')`);
+      expect(await a.win.textContent(`${modal} .modal-content`)).toMatch(/^The next clean-up will remove \d+ old versions? and \d+ deleted notes? \(.+\)\.$/);
+      await a.win.click(`${modal} button:has-text('Cancel')`);
+      await a.win.waitForSelector(modal, { state: "detached" });
+      expect(await a.win.inputValue(`${form} input[name=deletedRetentionDays]`)).toBe("90");
+      expect((await check.api.adminSettings()).deletedRetentionDays).toEqual({ value: 90, source: "env" });
+      await a.win.fill(`${form} input[name=deletedRetentionDays]`, "60");
+      await a.win.click(`${form} button:has-text('Save')`);
+      await a.win.click(`${modal} button:has-text('Lower it')`);
+      await a.win.waitForSelector(`${form} .setting-item-name:has-text('Keep deleted notes for 60 days')`);
+      // Raising needs no question; handing back to the configuration asks.
+      await a.win.click(`${form} button:has-text("Use the server's configuration")`);
+      await a.win.waitForSelector(`${modal} :text("The server's configuration applies again.")`);
+      await a.win.click(`${modal} button:has-text('Lower it')`);
+      await a.win.waitForSelector(`${form} .setting-item-name:has-text('Keep deleted notes for 90 days')`);
+      expect((await check.api.adminSettings()).deletedRetentionDays).toEqual({ value: 90, source: "env" });
+
+      // Delete B: the dialog lists what goes and needs B's email typed.
+      const row = `${section} .sync-admin-user:has-text('${b.email}')`;
+      expect(await a.win.isDisabled(`${section} .sync-admin-user:has-text('${admin}') button:has-text('Delete account')`)).toBe(true);
+      await a.win.click(`${row} button:has-text('Delete account')`);
+      const dialog = ".modal.delete-account";
+      await a.win.waitForSelector(`${dialog} .modal-title:has-text('Delete ${b.email}?')`);
+      await a.win.waitForSelector(`${dialog} .delete-account-memberships`);
+      expect(await a.win.textContent(`${dialog} .delete-account-vaults`)).toContain("0 vaults they own");
+      expect(await a.win.textContent(`${dialog} .delete-account-devices`)).toBe("1 device, signed out");
+      expect(await a.win.textContent(`${dialog} .delete-account-memberships`)).toBe("1 place in another person's vault; those vaults stay");
+      expect(await a.win.textContent(dialog)).toContain("Their notes on their own devices are not touched. They can sign up again with the same email.");
+      expect(await a.win.textContent(`${dialog} label`)).toContain("Type their email to confirm");
+      const del = `${dialog} button:has-text('Delete account')`;
+      expect(await a.win.isDisabled(del)).toBe(true);
+      await a.win.fill(`${dialog} input[name=confirmEmail]`, "someone-else@example.com");
+      expect(await a.win.isDisabled(del)).toBe(true);
+      await a.win.fill(`${dialog} input[name=confirmEmail]`, b.email.toUpperCase());
+      expect(await a.win.isDisabled(del)).toBe(false);
+      await a.win.click(del);
+      await a.win.waitForSelector(dialog, { state: "detached" });
+      await waitFor(async () => (await a.win.locator(row).count()) === 0, 10_000, "B gone from the accounts");
+      expect((await check.api.adminUsers()).some((u) => u.email === b.email)).toBe(false);
+
+      // The admin's vault still names B, as deleted, until removed.
+      await closeSettings(a.win);
+      await openSyncSettings(a.win);
+      const gone = ".sync-members .sync-member:has-text(\"This member's account was deleted from the server\")";
+      await a.win.waitForSelector(gone);
+      await a.win.click(`${gone} button:has-text('Remove')`);
+      await a.win.click(`${modal} button:has-text('Remove')`);
+      await waitFor(async () => (await a.win.locator(".sync-members .sync-member").count()) === 1, 15_000, "B removed from the vault");
+
+      // B's device is signed out; the email signs up again.
+      await syncNow(b.win);
+      await waitFor(async () => (await syncState(b.win)) === "signed-out", 15_000, "B signed out");
+      const c = await instance();
+      await signUp(c.win, b.email, "another e2e password");
+      await confirmRecovery(c.win);
+      expect(await c.win.locator(".sync-settings .sync-reminder").count()).toBe(0);
+    } finally {
+      await check.api.adminUpdateSettings({ retentionDays: null, deletedRetentionDays: null });
+    }
+  });
+
+  test("the recovery reminder confirms typed words and makes new ones", async () => {
+    // An account that never confirmed its words, as every one from before.
+    const email = nextEmail();
+    const made = await SyncAccount.signUp(new SyncApi(server.url), email, "e2e password long", undefined, { name: "Check", platform: "test" });
+    const a = await instance();
+    await logIn(a.win, email);
+    const reminder = ".sync-settings .sync-reminder";
+    await a.win.waitForSelector(
+      `${reminder} :text('Make sure your recovery words are saved somewhere safe. Without them and your password, the server copy of your notes cannot be recovered.')`,
+    );
+
+    // Words that are not the account's are refused.
+    const other = await SyncAccount.signUp(new SyncApi(server.url), nextEmail(), "e2e password long", undefined, { name: "Check", platform: "test" });
+    await a.win.click(`${reminder} button:has-text('I have them saved')`);
+    await a.win.fill(".sync-confirm-words textarea[name=confirmWords]", other.recoveryWords.join(" "));
+    await a.win.click(".sync-confirm-words button:has-text('Confirm')");
+    await a.win.waitForSelector(".sync-recovery-reminder .sync-error:has-text('These are not your current recovery words.')");
+    expect(await a.win.inputValue(".sync-confirm-words textarea[name=confirmWords]")).toBe("");
+    await a.win.click(".sync-confirm-words button:has-text('Cancel')");
+
+    // New words: the password first, with the warning, then shown once.
+    await a.win.click(`${reminder} button:has-text('Make new recovery words')`);
+    await a.win.waitForSelector(".sync-new-words :text('Your old recovery words will stop working.')");
+    await a.win.fill(".sync-new-words input[name=newWordsPassword]", "e2e password long");
+    await a.win.click(".sync-new-words button[type=submit]");
+    const words = ".sync-recovery-reminder .sync-recovery-words li";
+    await a.win.waitForSelector(words, { timeout: 30_000 });
+    const fresh = await a.win.locator(words).allTextContents();
+    expect(fresh).toHaveLength(24);
+    await expect(new SyncApi(server.url).recoverStart(email, recoveryAuthKey(recoveryKeyFromWords(made.recoveryWords)))).rejects.toMatchObject({
+      code: "bad_credentials",
+    });
+    await a.win.click(".sync-recovery-reminder button:has-text('I saved them')");
+    await a.win.waitForSelector(".sync-words-confirmed");
+    expect(await a.win.locator(words).count()).toBe(0);
+    expect(await a.win.locator(reminder).count()).toBe(0);
+    const confirmed = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" });
+    expect((await confirmed.api.me()).recoveryConfirmed).toBe(true);
+    expect(await a.win.content()).not.toContain(made.recoveryWords.join(" "));
+  });
+});
+
 // ----- a server restored from a backup -----
 
 describe("a server restored from a backup", () => {
@@ -1238,6 +1383,153 @@ describe("a server restored from a backup", () => {
           expect(theirs).toEqual(here);
           throw e;
         });
+      } finally {
+        await other.engine?.stop();
+      }
+    } finally {
+      await s.stop();
+    }
+  });
+
+  test("restore after edits on two devices recovers automatically", async () => {
+    const s = await startServer();
+    try {
+      const email = nextEmail();
+      const password = "e2e password long";
+      const a = await instance({ "Start.md": "start\n" });
+      await openSyncSettings(a.win);
+      await a.win.fill(".sync-settings input[name=server]", s.url);
+      await a.win.click(".sync-auth-mode button:has-text('Create account')");
+      await a.win.fill(".sync-settings input[name=email]", email);
+      await a.win.fill(".sync-settings input[name=password]", password);
+      await a.win.fill(".sync-settings input[name=setupCode]", s.setupCode);
+      await a.win.click(".sync-settings .sync-submit");
+      await a.win.waitForSelector(".sync-recovery-words");
+      await confirmRecovery(a.win);
+      await a.win.fill(".sync-connect input[name=vaultName]", "Two devices");
+      await a.win.click(".sync-connect button:has-text('Create remote vault')");
+      await waitFor(async () => (await syncState(a.win)) === "idle", 10_000, "A idle");
+      await closeSettings(a.win);
+
+      // The same account on a second device, on the same vault.
+      const b = await instance();
+      await openSyncSettings(b.win);
+      await b.win.fill(".sync-settings input[name=server]", s.url);
+      await b.win.fill(".sync-settings input[name=email]", email);
+      await b.win.fill(".sync-settings input[name=password]", password);
+      await b.win.click(".sync-settings .sync-submit");
+      await b.win.click(".sync-remote-vault:has-text('Two devices') button:has-text('Connect')");
+      await waitFor(() => fileExists(path.join(b.vault, "Start.md")), 15_000, "Start.md on B");
+      await closeSettings(b.win);
+
+      let check = await SyncAccount.logIn(new SyncApi(s.url), email, password, { name: "Check", platform: "test" });
+      const [info] = await check.api.vaults();
+      const head = async () => (await check.api.changes(info!.id, 0, 1)).headSeq;
+      const idle = async () => (await syncState(a.win)) === "idle" && (await syncState(b.win)) === "idle";
+      /** Wait until both devices hold `files` and nothing more arrives. */
+      const settled = async (files: Record<string, string>) => {
+        await waitFor(
+          async () => {
+            for (const dir of [a.vault, b.vault]) {
+              for (const [f, text] of Object.entries(files)) if ((await readText(path.join(dir, f))) !== text) return false;
+            }
+            return idle();
+          },
+          30_000,
+          "both devices in sync",
+        );
+        let h = await head();
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const next = await head();
+          if (next === h && (await idle())) return next;
+          h = next;
+        }
+      };
+
+      await fsp.writeFile(path.join(a.vault, "Before.md"), "before the backup\n");
+      const atBackup = await settled({ "Start.md": "start\n", "Before.md": "before the backup\n" });
+      const backup = await s.backup();
+
+      // Both devices write after the backup, and each gets the other's.
+      await fsp.appendFile(path.join(a.vault, "Start.md"), "edited on A after the backup\n");
+      await fsp.writeFile(path.join(a.vault, "From A.md"), "written on A after the backup\n");
+      await fsp.writeFile(path.join(b.vault, "From B.md"), "written on B after the backup\n");
+      const after = {
+        "Start.md": "start\nedited on A after the backup\n",
+        "Before.md": "before the backup\n",
+        "From A.md": "written on A after the backup\n",
+        "From B.md": "written on B after the backup\n",
+      };
+      const beforeRestore = await settled(after);
+      expect(beforeRestore).toBeGreaterThan(atBackup);
+
+      await s.restore(backup);
+      check = await SyncAccount.logIn(new SyncApi(s.url), email, password, { name: "Check", platform: "test" });
+      expect(await head()).toBe(atBackup);
+
+      // Every session was signed out by the restore.
+      for (const d of [a, b]) {
+        await syncNow(d.win);
+        await waitFor(
+          async () => {
+            if ((await syncState(d.win)) === "signed-out") return true;
+            await d.win.click(".sync-panel button:has-text('Sync now')").catch(() => {});
+            return false;
+          },
+          30_000,
+          "signed out",
+        );
+        await d.win.click(".sync-panel [aria-label=Close]");
+      }
+
+      // A log-in that fails says the server was restored.
+      const logInAgain = async (w: Page, pw: string) => {
+        await openSyncSettings(w);
+        await w.waitForSelector(".sync-settings input[name=password]");
+        await w.fill(".sync-settings input[name=server]", s.url);
+        await w.fill(".sync-settings input[name=email]", email);
+        await w.fill(".sync-settings input[name=password]", pw);
+        await w.click(".sync-settings .sync-submit");
+      };
+      await logInAgain(a.win, "a password set after the backup");
+      await a.win.waitForSelector(".sync-settings .sync-error:has-text('Wrong email or password.')");
+      await a.win.waitForSelector(
+        ".sync-settings .sync-restore-hint:has-text('This server was restored from a backup. If you changed your password since, try your earlier password.')",
+      );
+      await logInAgain(a.win, password);
+      await waitFor(async () => (await syncState(a.win)) === "idle", 30_000, "A idle after logging in");
+      expect(await a.win.locator(".sync-settings .sync-restore-hint").count()).toBe(0);
+      await closeSettings(a.win);
+      await logInAgain(b.win, password);
+      await waitFor(async () => (await syncState(b.win)) === "idle", 30_000, "B idle after logging in");
+      await closeSettings(b.win);
+
+      // Nothing to reconnect: what the restored server lost came back from
+      // both devices, and both hold every note.
+      await settled(after);
+      expect(await head()).toBeGreaterThan(atBackup);
+      for (const d of [a, b]) {
+        await d.win.click(".status-bar .sync-status");
+        await d.win.waitForSelector(".sync-panel");
+        expect(await d.win.locator(".sync-panel .sync-restored").count()).toBe(0);
+        const notes = (await fsp.readdir(d.vault)).filter((f) => f.endsWith(".md")).sort();
+        expect(notes).toEqual(Object.keys(after).sort());
+      }
+      // And the server has them: a new device gets exactly these notes.
+      const other = await device(s, { email, password }, "Other");
+      await joinRemote(other, info!.id);
+      try {
+        await waitFor(
+          async () => {
+            await other.engine!.syncNow();
+            const snap = await snapshot(other.adapter);
+            const theirs = Object.fromEntries(Object.entries(snap).map(([p, t]) => [p.replace(/^\//, ""), t] as const).filter(([p]) => p.endsWith(".md")));
+            return JSON.stringify(Object.entries(theirs).sort()) === JSON.stringify(Object.entries(after).sort());
+          },
+          20_000,
+          "the new device in sync",
+        );
       } finally {
         await other.engine?.stop();
       }

@@ -8,7 +8,7 @@ vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memor
 
 import type { MemoryAdapter } from "@tessera-notes/core";
 import { SERVER_RESTORED_MESSAGE, SyncAccount, SyncApi } from "@tessera-notes/sync";
-import { RECONNECT_WARNING, type SyncController } from "../src/sync/sync-controller.svelte";
+import { RECONNECT_WARNING, RESTORE_HINT, type SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { appFor, nextEmail } from "./helpers/app";
 
@@ -48,6 +48,41 @@ afterAll(async () => {
 describe("a server restored from a backup", () => {
   test("the reconnect warning says removed members come back", () => {
     expect(RECONNECT_WARNING).toContain("A restore also brings back members removed since the backup; remove them again after reconnecting.");
+  });
+
+  test("a failed log-in after a restore hints at the earlier password", { timeout: 120_000 }, async () => {
+    const email = nextEmail("hint");
+    const password = "hint password long";
+    const a = await app("hint", { "note.md": "a note\n" });
+    await a.sync.signUp(server.url, email, password, "");
+    await a.sync.confirmRecoverySaved();
+    await a.sync.connectNew("Notes");
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("idle");
+    const file = await server.backup();
+    // The password changes after the backup, on another device.
+    const other = await SyncAccount.logIn(new SyncApi(server.url), email, password, device);
+    await other.changePassword(password, "changed password long");
+
+    await server.restore(file);
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("signed-out");
+    // The restored server has the password from before.
+    await a.sync.logIn(server.url, email, "changed password long");
+    expect(a.sync.error).toBe("Wrong email or password.");
+    expect(a.sync.restoreHint).toBe(true);
+    expect(RESTORE_HINT).toBe("This server was restored from a backup. If you changed your password since, try your earlier password.");
+    await a.sync.logIn(server.url, email, password);
+    expect(a.sync.error).toBeNull();
+    expect(a.sync.restoreHint).toBe(false);
+    await a.sync.syncNow();
+    expect(a.sync.uiState).toBe("idle");
+
+    // Once synced with the restored server, a wrong password is only that.
+    await a.sync.logOut();
+    await a.sync.logIn(server.url, email, "not the password");
+    expect(a.sync.error).toBe("Wrong email or password.");
+    expect(a.sync.restoreHint).toBe(false);
   });
 
   test("restored vault offers reconnect", { timeout: 120_000 }, async () => {

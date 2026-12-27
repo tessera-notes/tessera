@@ -191,7 +191,9 @@ export class SyncApi {
     return this.request(method, path, async () => {}, { body });
   }
 
-  health(): Promise<{ ok: boolean; version: string; maxFileMB?: number }> {
+  /** No session needed. `generation`: the server generation, replaced by
+   * each restore from a backup (absent from servers before milestone 3b). */
+  health(): Promise<{ ok: boolean; version: string; maxFileMB?: number; generation?: string }> {
     return this.json("GET", "/health");
   }
 

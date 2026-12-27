@@ -1,23 +1,40 @@
 // The server admin section's controller against a real test server: who
-// sees it, sign-up codes, the sign-up mode, accounts and clean-up.
+// sees it, sign-up codes, the sign-up mode, accounts, clean-up, backups,
+// retention and deleting an account.
 
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memory-idb")).memoryIdb());
 
 import { SyncAccount, SyncApi } from "@tessera-notes/sync";
-import { SIGNUP_CODE_NEEDED, SIGNUP_CODE_REFUSED, type SyncController } from "../src/sync/sync-controller.svelte";
-import { cleanUpText, disableConfirmText, formatBytes } from "../src/sync/admin-text";
+import { DELETED_MEMBER, SIGNUP_CODE_NEEDED, SIGNUP_CODE_REFUSED, type SyncController } from "../src/sync/sync-controller.svelte";
+import {
+  BACKUP_WARNINGS,
+  cleanUpText,
+  DELETE_ACCOUNT_NOTE,
+  DELETE_EMAIL_MISMATCH,
+  deleteAccountTitle,
+  disableConfirmText,
+  formatBytes,
+  lastBackupText,
+  lastDrillText,
+  RETENTION_RESET_TEXT,
+  retentionPreviewText,
+  signupCodeText,
+} from "../src/sync/admin-text";
 import { INVITE_SIGNUP_REFUSED, InviteFlow } from "../src/sync/invite-flow.svelte";
 import type { Platform } from "../src/platform";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { appFor, nextEmail } from "./helpers/app";
 
 let server: TestServer;
+/** Lets the test post backup reports as the backup container does. */
+const BACKUP_TOKEN = "backup-token-for-the-admin-tests-0123456789";
 const controllers: SyncController[] = [];
 /** The first account: the admin, signed in through the app. */
 let admin: SyncController;
 const adminEmail = nextEmail("admin");
+const adminPassword = "admin password long";
 
 async function app(name: string) {
   const a = await appFor(name);
@@ -26,7 +43,12 @@ async function app(name: string) {
 }
 
 beforeAll(async () => {
-  server = await startServer();
+  process.env.TESSERA_BACKUP_TOKEN = BACKUP_TOKEN;
+  try {
+    server = await startServer();
+  } finally {
+    delete process.env.TESSERA_BACKUP_TOKEN;
+  }
   const a = await appFor("admin");
   admin = a.sync;
   await admin.signUp(server.url, adminEmail, "admin password long", server.setupCode);
@@ -213,5 +235,200 @@ describe("server admin", () => {
 
   test("disabling asks first", () => {
     expect(disableConfirmText("b@example.com")).toBe("Disable b@example.com? They are signed out on every device until you enable them again.");
+  });
+
+  test("backup warnings", { timeout: 60_000 }, async () => {
+    const post = async (report: Record<string, unknown>) => {
+      const res = await fetch(`${server.url}/api/v1/admin/backup-status`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${BACKUP_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify(report),
+      });
+      expect(res.status).toBe(204);
+    };
+    await admin.loadAdmin();
+    expect(admin.admin!.stats.backup).toEqual({ lastBackup: null, lastDrill: null, warning: "none" });
+    expect(admin.backupWarning).toBe("No automatic backups are set up");
+
+    // The last backup is older than 2 days.
+    const day = 86_400_000;
+    const old = Date.now() - 3 * day;
+    await post({ kind: "backup", ok: true, at: old, bytes: 5 * 1024 * 1024, snapshot: "a1b2", error: "" });
+    await admin.loadAdmin();
+    expect(admin.backupWarning).toBe("No backup in 2 days");
+    expect(lastBackupText(admin.admin!.stats.backup!.lastBackup!)).toBe(`Last backup: ${new Date(old).toLocaleString()}, 5.0 MB`);
+
+    // The panel's banner reads the status afresh, without the admin section.
+    const failedAt = Date.now() - 1000;
+    await post({ kind: "backup", ok: false, at: failedAt, bytes: 0, snapshot: "", error: "the backup machine did not answer" });
+    await admin.refreshBackup();
+    expect(admin.backupWarning).toBe("The last backup failed");
+    expect(lastBackupText(admin.backup!.lastBackup!)).toBe(`Last backup: ${new Date(failedAt).toLocaleString()}, failed: the backup machine did not answer`);
+
+    const now = Date.now();
+    await post({ kind: "backup", ok: true, at: now, bytes: 1536, snapshot: "c3d4", error: "" });
+    await post({ kind: "drill", ok: false, at: now, bytes: 0, snapshot: "c3d4", error: "a blob is missing" });
+    await admin.refreshBackup();
+    expect(admin.backupWarning).toBe("The last restore check failed");
+    expect(lastDrillText(admin.backup!.lastDrill!)).toBe(`Last restore check: ${new Date(now).toLocaleString()}, failed: a blob is missing`);
+
+    await post({ kind: "drill", ok: true, at: now, bytes: 1536, snapshot: "c3d4", error: "" });
+    await admin.refreshBackup();
+    expect(admin.backupWarning).toBeNull();
+    expect(lastBackupText(admin.backup!.lastBackup!)).toBe(`Last backup: ${new Date(now).toLocaleString()}, 1.5 KB`);
+    expect(lastDrillText(admin.backup!.lastDrill!)).toBe(`Last restore check: ${new Date(now).toLocaleString()}`);
+
+    expect(BACKUP_WARNINGS).toEqual({
+      none: "No automatic backups are set up",
+      failed: "The last backup failed",
+      stale: "No backup in 2 days",
+      drill_failed: "The last restore check failed",
+    });
+
+    // Not an admin: no banner, and nothing is asked for.
+    const b = await app("not-admin");
+    await b.sync.signUp(server.url, nextEmail("not-admin"), "not admin password", "");
+    await b.sync.refreshBackup();
+    expect(b.sync.backup).toBeNull();
+    expect(b.sync.backupWarning).toBeNull();
+  });
+
+  test("lowering retention shows the preview", { timeout: 60_000 }, async () => {
+    await admin.loadAdmin();
+    expect(admin.admin!.settings.retentionDays).toEqual({ value: 30, source: "env" });
+    expect(admin.admin!.settings.deletedRetentionDays).toEqual({ value: 90, source: "env" });
+
+    // Raising asks nothing.
+    expect(await admin.retentionQuestion("retentionDays", 40)).toBeNull();
+    expect(await admin.retentionQuestion("deletedRetentionDays", 90)).toBeNull();
+
+    // Lowering tells what the next clean-up removes, from the server.
+    const q = await admin.retentionQuestion("deletedRetentionDays", 60);
+    expect(q).toMatch(/^The next clean-up will remove \d+ old versions? and \d+ deleted notes? \(.+\)\.$/);
+    await admin.setRetention("deletedRetentionDays", 60);
+    expect(admin.adminError).toBeNull();
+    expect(admin.admin!.settings.deletedRetentionDays).toEqual({ value: 60, source: "admin" });
+    expect(await admin.retentionQuestion("retentionDays", 7)).toMatch(/^The next clean-up will remove /);
+    await admin.setRetention("retentionDays", 7);
+    expect(admin.admin!.settings.retentionDays).toEqual({ value: 7, source: "admin" });
+
+    // Deleted notes are never kept for less time than old versions.
+    expect(await admin.retentionQuestion("deletedRetentionDays", 3)).toBeUndefined();
+    expect(admin.adminError).toBe("Deleted notes cannot be kept for less time than old versions.");
+    await admin.setRetention("retentionDays", 0);
+    expect(admin.adminError).toBe("Enter a whole number of days, from 1 to 36500.");
+    expect(admin.admin!.settings.retentionDays).toEqual({ value: 7, source: "admin" });
+
+    // Handing a stored value back may lower it too: that asks as well.
+    expect(await admin.retentionQuestion("retentionDays", null)).toBe(RETENTION_RESET_TEXT);
+    await admin.setRetention("retentionDays", null);
+    await admin.setRetention("deletedRetentionDays", null);
+    expect(admin.admin!.settings.retentionDays).toEqual({ value: 30, source: "env" });
+    expect(admin.admin!.settings.deletedRetentionDays).toEqual({ value: 90, source: "env" });
+    // Nothing stored: nothing to hand back, nothing to ask.
+    expect(await admin.retentionQuestion("retentionDays", null)).toBeNull();
+
+    expect(retentionPreviewText({ versions: 3, deletedFiles: 1, bytes: 1536 })).toBe("The next clean-up will remove 3 old versions and 1 deleted note (1.5 KB).");
+    expect(retentionPreviewText({ versions: 1, deletedFiles: 0, bytes: 0 })).toBe("The next clean-up will remove 1 old version and 0 deleted notes (0 bytes).");
+  });
+
+  test("delete account needs the typed email", { timeout: 120_000 }, async () => {
+    // B signs up with a sign-up code, owns a vault the admin is a member of,
+    // and is a member of a vault of the admin's.
+    await admin.setSignupMode("invite");
+    await admin.createSignupCode("for B", 7);
+    const code = admin.newSignupCode!;
+    const b = await app("doomed");
+    const email = nextEmail("doomed");
+    try {
+      await b.sync.signUp(server.url, email, "doomed password long", "", code.code);
+    } finally {
+      await admin.setSignupMode(null);
+    }
+    expect(b.sync.error).toBeNull();
+    await b.sync.confirmRecoverySaved();
+    await b.sync.connectNew("Doomed notes");
+    await b.sync.syncNow();
+    const doomedVault = b.sync.connection!.vaultId;
+
+    const joined = await app("admin-joins");
+    await joined.sync.logIn(server.url, adminEmail, adminPassword);
+    const join = async (who: Awaited<ReturnType<typeof app>>, link: string) => {
+      const flow = new InviteFlow(who.app.platform, { current: () => who.app, open: async () => null });
+      await flow.start(link);
+      expect(flow.error).toBeNull();
+      expect(flow.step).toBe("confirm");
+      await flow.join();
+      expect(flow.error).toBeNull();
+      expect(flow.step).toBe("choose");
+    };
+    await join(joined, (await b.sync.createInviteLink("editor"))!);
+    await b.sync.syncNow();
+
+    const team = await app("admin-team");
+    await team.sync.logIn(server.url, adminEmail, adminPassword);
+    await team.sync.connectNew("Admin team");
+    await team.sync.syncNow();
+    await join(b, (await team.sync.createInviteLink("editor"))!);
+    await team.sync.syncNow();
+    expect((await team.sync.members())!.members.find((m) => m.email === email)).toMatchObject({ role: "editor", deleted: false });
+
+    await admin.loadAdmin();
+    const row = admin.admin!.users.find((u) => u.email === email)!;
+    const preview = await admin.deletePreview(row.id);
+    expect(admin.adminError).toBeNull();
+    expect(preview).toEqual({ ownedVaults: [{ id: doomedVault, name: "Doomed notes", members: 1 }], memberships: 1, devices: 1 });
+    expect(deleteAccountTitle(email)).toBe(`Delete ${email}?`);
+    expect(DELETE_ACCOUNT_NOTE).toBe("Their notes on their own devices are not touched. They can sign up again with the same email.");
+
+    // A vault the admin cannot read is named as such.
+    const other = await app("unreadable");
+    const otherEmail = nextEmail("unreadable");
+    await other.sync.signUp(server.url, otherEmail, "unreadable password", "");
+    await other.sync.connectNew("Private");
+    await other.sync.syncNow();
+    await admin.loadAdmin();
+    const otherRow = admin.admin!.users.find((u) => u.email === otherEmail)!;
+    expect((await admin.deletePreview(otherRow.id))!.ownedVaults).toEqual([{ id: other.sync.connection!.vaultId, name: null, members: 0 }]);
+
+    // Another email deletes nothing.
+    expect(await admin.deleteAccount(row.id, otherEmail)).toBe(false);
+    expect(admin.adminError).toBe(DELETE_EMAIL_MISMATCH);
+    expect(await admin.deleteAccount(row.id, "")).toBe(false);
+    expect(admin.admin!.users.some((u) => u.id === row.id)).toBe(true);
+    // The admin's own account cannot be deleted.
+    expect(await admin.deleteAccount(admin.account!.userId, adminEmail)).toBe(false);
+    expect(admin.adminError).toBe("You cannot delete your own account.");
+
+    // Typed as the email, case and spaces aside.
+    expect(await admin.deleteAccount(row.id, `  ${email.toUpperCase()} `)).toBe(true);
+    expect(admin.adminError).toBeNull();
+    expect(admin.admin!.users.some((u) => u.id === row.id)).toBe(false);
+    expect(admin.admin!.users.some((u) => u.id === admin.account!.userId)).toBe(true);
+    // Gone already: said so.
+    expect(await admin.deleteAccount(row.id, email)).toBe(false);
+    expect(admin.adminError).toBe("This account no longer exists on the server.");
+
+    // The code it used says so.
+    const used = admin.admin!.codes.find((c) => c.id === code.id)!;
+    expect(used.usedByDeleted).toBe(true);
+    expect(signupCodeText(used, () => "nobody")).toBe("Used by a deleted account");
+
+    // The admin's vault shows B as deleted, and the owner removes them.
+    const m = (await team.sync.members())!.members.find((x) => x.userId === row.id)!;
+    expect(m).toMatchObject({ deleted: true, role: "editor" });
+    expect(DELETED_MEMBER).toBe("This member's account was deleted from the server");
+    expect(team.sync.mayRemove(row.id)).toBe(true);
+    await team.sync.removeMember(row.id);
+    expect(team.sync.error).toBeNull();
+    expect((await team.sync.members())!.members.some((x) => x.userId === row.id)).toBe(false);
+
+    // B's device is signed out; the email signs up again.
+    await b.sync.syncNow();
+    expect(b.sync.uiState).toBe("signed-out");
+    const again = await app("again");
+    await again.sync.signUp(server.url, email, "a new password long", "");
+    expect(again.sync.error).toBeNull();
+    expect(again.sync.recoveryWords).toHaveLength(24);
   });
 });
