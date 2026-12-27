@@ -2,8 +2,11 @@
   import type { DeviceInfo } from "@tessera-notes/sync";
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
-  import { KEYS_UNSAVED, type RemoteVault } from "../sync/sync-controller.svelte";
+  import { KEYS_UNSAVED, RECONNECT_WARNING, VAULT_GONE, type RemoteVault } from "../sync/sync-controller.svelte";
+  import { SERVER_RESTORED_MESSAGE } from "@tessera-notes/sync";
+  import ForgotPassword from "./ForgotPassword.svelte";
   import LostDeviceModal from "./LostDeviceModal.svelte";
+  import SyncAdmin from "./SyncAdmin.svelte";
   import SyncChoices from "./SyncChoices.svelte";
   import SyncMembers from "./SyncMembers.svelte";
 
@@ -11,10 +14,14 @@
   const sync = $derived(app.sync);
 
   let mode = $state<"login" | "signup">("login");
+  /** "Forgot password?" is open: it stays until closed, also once the
+   * reset signed in, for its question about a lost device. */
+  let forgot = $state(false);
   let server = $state(untrack(() => app.sync.serverUrl));
   let email = $state("");
   let password = $state("");
   let setupCode = $state("");
+  let signupCode = $state("");
   let saved = $state(false);
   let vaultName = $state(untrack(() => app.name));
   let remote = $state.raw<RemoteVault[] | null>(null);
@@ -47,7 +54,7 @@
 
   async function submit(e: Event) {
     e.preventDefault();
-    if (mode === "signup") await sync.signUp(server, email, password, setupCode);
+    if (mode === "signup") await sync.signUp(server, email, password, setupCode, signupCode);
     else await sync.logIn(server, email, password);
     password = "";
   }
@@ -56,6 +63,10 @@
   $effect(() => {
     if (signedIn && !sync.connection && !sync.recoveryWords && remote === null) void sync.remoteVaults().then((r) => (remote = r));
   });
+
+  async function reconnect() {
+    if (await app.confirm("Reconnect this vault", RECONNECT_WARNING, "Reconnect")) await sync.reconnect();
+  }
 
   async function loadDevices() {
     devices = await sync.devices();
@@ -68,6 +79,8 @@
     error: "Some files could not sync",
     "signed-out": "Signed out",
     removed: "You were removed from this vault; your files here stay as they are",
+    restored: "Stopped: this server was restored from a backup",
+    gone: VAULT_GONE,
     off: "Not syncing",
     "log-in": "Log in to sync",
   };
@@ -82,7 +95,7 @@
   {#if sync.keysUnsaved}
     <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}
       <button disabled={sync.busy} onclick={() => void sync.saveNewKeys()}>Try again</button></div>
-  {:else if sync.error}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+  {:else if sync.error && !forgot}<div class="sync-error" role="alert">{sync.error}</div>{/if}
 
   <form class="setting-item sync-join" onsubmit={join}>
     <div class="setting-item-info"><div class="setting-item-name">Join a shared vault</div>
@@ -93,7 +106,9 @@
     </div>
   </form>
 
-  {#if !signedIn}
+  {#if forgot}
+    <ForgotPassword {app} bind:server onclose={() => (forgot = false)} />
+  {:else if !signedIn}
     {#if sync.account && sync.accountState === "signed-out"}
       <p class="sync-note">This device was signed out (the password may have changed on another device). Log in again to keep syncing. Your files here are untouched.</p>
     {:else if sync.connection}
@@ -112,12 +127,18 @@
       <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Password</div>
         {#if mode === "signup"}<div class="setting-item-description">This one password protects your encryption keys. Nobody can reset it for you; you get a recovery key instead.</div>{/if}</div>
         <div class="setting-item-control"><input name="password" type="password" autocomplete={mode === "signup" ? "new-password" : "current-password"} bind:value={password} required /></div></label>
+      {#if mode === "signup" && sync.signupCodeNeeded}
+        <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Sign-up code</div>
+          <div class="setting-item-description">From the server's admin. Each code creates one account.</div></div>
+          <div class="setting-item-control"><input name="signupCode" type="text" autocomplete="off" spellcheck="false" bind:value={signupCode} /></div></label>
+      {/if}
       {#if mode === "signup"}
         <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Setup code</div>
           <div class="setting-item-description">Only for the first account on a new server: the code printed in the server's log.</div></div>
           <div class="setting-item-control"><input name="setupCode" type="text" autocomplete="off" bind:value={setupCode} /></div></label>
       {/if}
       <div class="setting-item"><div class="setting-item-info"></div><div class="setting-item-control">
+        {#if mode === "login"}<button type="button" class="sync-forgot-link" onclick={() => (forgot = true)}>Forgot password?</button>{/if}
         <button class="mod-cta sync-submit" type="submit" disabled={sync.busy}>{sync.busy ? "Working..." : mode === "signup" ? "Create account" : "Log in"}</button></div></div>
     </form>
   {:else if sync.recoveryWords && !lost}
@@ -159,7 +180,19 @@
             <button onclick={() => void sync.disconnect()}>Stop syncing</button>
           </div>
         </div>
-        {#if sync.uiState !== "removed"}
+        {#if sync.uiState === "restored"}
+          <div class="setting-item sync-restored">
+            <div class="setting-item-info"><div class="setting-item-description">{SERVER_RESTORED_MESSAGE}</div></div>
+            <div class="setting-item-control"><button class="mod-cta" disabled={sync.busy} onclick={() => void reconnect()}>Reconnect</button></div>
+          </div>
+        {:else if sync.uiState === "gone"}
+          <div class="setting-item sync-vault-gone">
+            <div class="setting-item-info"><div class="setting-item-name">{VAULT_GONE}</div>
+              <div class="setting-item-description">The backup the server was restored from is older than this vault. Upload it as a new vault to sync it again: every file in this folder is uploaded, and none is changed. Other members must be invited again.</div></div>
+            <div class="setting-item-control"><button class="mod-cta" disabled={sync.busy} onclick={() => void sync.uploadAsNew()}>Upload it as a new vault</button></div>
+          </div>
+        {/if}
+        {#if sync.uiState !== "removed" && sync.uiState !== "gone"}
           <SyncChoices {app} />
           <SyncMembers {app} />
         {/if}
@@ -213,5 +246,7 @@
       <p class="setting-item-description">Signing a device out ends its session only. If a device was lost or stolen, choose "I lost this device": it also replaces your keys, so the device can no longer read what is written from now on or make changes as you.</p>
     {/if}
     {#if lost}<LostDeviceModal {app} device={lost === "any" ? undefined : lost} onclose={() => void closeLost()} />{/if}
+
+    {#if sync.isAdmin}<SyncAdmin {app} />{/if}
   {/if}
 </div>

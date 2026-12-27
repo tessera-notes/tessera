@@ -3,6 +3,11 @@
 import { b64u, type KdfParams } from "./crypto";
 import type {
   AcceptInviteRequest,
+  AdminSettings,
+  AdminSettingsPatch,
+  AdminStats,
+  AdminUser,
+  AdminUserPatch,
   AppendEpochRequest,
   AppendMembershipRequest,
   ChangeInput,
@@ -13,6 +18,7 @@ import type {
   DeletedFile,
   DeviceInfo,
   DeviceInput,
+  HousekeepingReport,
   InviteInfo,
   InviteSummary,
   KeyChangeRequest,
@@ -21,13 +27,17 @@ import type {
   LoginResponse,
   Me,
   MemberInfo,
+  NewSignupCode,
   NextKeyRequest,
   PasswordRequest,
   PostKeyChangeRequest,
   PutGrantRequest,
+  RecoverFinishRequest,
+  RecoverStartResponse,
   RemoteChange,
   ReplaceKeysRequest,
   SecretsResponse,
+  SignupCodeInfo,
   SignupRequest,
   SignupResponse,
   VaultSummary,
@@ -65,6 +75,9 @@ const uploadTimeout = (bytes: number) => Math.max(UPLOAD_MIN_MS, Math.ceil((byte
 
 /** Failed socket upgrades in a row before the session is checked. */
 const UPGRADE_FAILURES_BEFORE_CHECK = 3;
+/** A socket that stayed open this long was logged in: the next reconnect
+ * starts from the shortest delay again. */
+const SOCKET_SETTLED_MS = 10_000;
 
 interface RequestOptions {
   body?: unknown;
@@ -219,6 +232,18 @@ export class SyncApi {
     return this.empty("POST", "/auth/keys", body);
   }
 
+  /** Start a password reset with the recovery words' `recoveryAuth`; no
+   * session needed. Wrong words and unknown emails both answer 401
+   * `bad_credentials`. */
+  recoverStart(email: string, recoveryAuth: Uint8Array): Promise<RecoverStartResponse> {
+    return this.json("POST", "/auth/recover/start", { email, recoveryAuth: b64u(recoveryAuth) });
+  }
+
+  /** Store the new password's keys; signs out every session of the account. */
+  recoverFinish(body: RecoverFinishRequest): Promise<void> {
+    return this.empty("POST", "/auth/recover/finish", body);
+  }
+
   me(): Promise<Me> {
     return this.json("GET", "/me");
   }
@@ -341,12 +366,59 @@ export class SyncApi {
     return this.json("GET", `/vaults/${enc(vaultId)}/deleted`);
   }
 
+  // ----- admin: enabled admins only, 403 `forbidden` for anyone else -----
+
+  /** Every account, oldest first. */
+  adminUsers(): Promise<AdminUser[]> {
+    return this.json("GET", "/admin/users");
+  }
+
+  /** Disable or enable an account, set its quota, or make it an admin;
+   * answers the updated account. 409 `self` or `last_admin` when refused. */
+  adminUpdateUser(id: string, patch: AdminUserPatch): Promise<AdminUser> {
+    return this.json("PATCH", `/admin/users/${enc(id)}`, patch);
+  }
+
+  adminSettings(): Promise<AdminSettings> {
+    return this.json("GET", "/admin/settings");
+  }
+
+  /** Null hands a setting back to the environment. */
+  adminUpdateSettings(patch: AdminSettingsPatch): Promise<AdminSettings> {
+    return this.json("PATCH", "/admin/settings", patch);
+  }
+
+  /** Newest first. */
+  adminSignupCodes(): Promise<SignupCodeInfo[]> {
+    return this.json("GET", "/admin/signup-codes");
+  }
+
+  /** A code valid for `days` (1 to 30; 7 when left out). The code itself is
+   * only in this answer. */
+  adminCreateSignupCode(note?: string, days?: number): Promise<NewSignupCode> {
+    return this.json("POST", "/admin/signup-codes", { ...(note !== undefined && { note }), ...(days !== undefined && { days }) });
+  }
+
+  adminDeleteSignupCode(id: string): Promise<void> {
+    return this.empty("DELETE", `/admin/signup-codes/${enc(id)}`);
+  }
+
+  adminStats(): Promise<AdminStats> {
+    return this.json("GET", "/admin/stats");
+  }
+
+  /** Run housekeeping now; answers its report. */
+  adminHousekeeping(): Promise<HousekeepingReport> {
+    return this.json("POST", "/admin/housekeeping");
+  }
+
   /** Open the push socket and keep it open (reconnecting with backoff up to
    * 30 s) until the returned function is called. A notice with an `event`
    * (such as "invite-accepted") passes it on; its seq is the vault's head.
+   * The first message logs the socket in, so the token is never in the URL.
    * A revoked session stops reconnecting: closed by the server with 4001,
    * or, after three failed upgrades in a row, `checkSession` answering
-   * false (the server refuses the upgrade of a revoked session). */
+   * false. */
   subscribe(
     vaultIds: string[],
     onSeq: (vaultId: string, seq: number, event?: string) => void,
@@ -358,7 +430,8 @@ export class SyncApi {
     let delay = 500;
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const wsUrl = this.baseUrl.replace(/^http/, "ws") + `/api/v1/ws?token=${encodeURIComponent(this.token ?? "")}`;
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/api/v1/ws";
+    const token = this.token ?? "";
     const revoked = () => {
       stopped = true;
       onState("revoked");
@@ -372,11 +445,11 @@ export class SyncApi {
       if (stopped) return;
       const ws = new WebSocket(wsUrl);
       socket = ws;
-      let opened = false;
+      let openedAt: number | null = null;
       ws.onopen = () => {
-        opened = true;
-        delay = 500;
+        openedAt = Date.now();
         failures = 0;
+        ws.send(JSON.stringify({ auth: token }));
         ws.send(JSON.stringify({ subscribe: vaultIds }));
         onState("open");
       };
@@ -398,7 +471,8 @@ export class SyncApi {
           return;
         }
         onState("closed");
-        if (!opened && ++failures >= UPGRADE_FAILURES_BEFORE_CHECK && opts.checkSession) {
+        if (openedAt !== null && Date.now() - openedAt >= SOCKET_SETTLED_MS) delay = 500;
+        if (openedAt === null && ++failures >= UPGRADE_FAILURES_BEFORE_CHECK && opts.checkSession) {
           failures = 0;
           opts.checkSession().then(
             (ok) => (ok ? retry() : stopped || revoked()),

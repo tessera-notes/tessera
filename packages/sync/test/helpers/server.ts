@@ -40,10 +40,24 @@ export interface TestServer {
   stop(): Promise<void>;
   /** Start the same server again (same port and data) after stop(). */
   restart(): Promise<void>;
+  /** Copy the database with `tessera-server backup` while the server runs;
+   * returns the copy's path. */
+  backup(): Promise<string>;
+  /** Stop the server, put `file` back with `tessera-server restore` (which
+   * signs every session out), and start it again. */
+  restore(file: string): Promise<void>;
 }
 
 export async function startServer(
-  opts: { signupMode?: string; maxFileMB?: number; port?: number } = {},
+  opts: {
+    signupMode?: string;
+    maxFileMB?: number;
+    port?: number;
+    /** The server's test-only TESSERA_RETENTION_SECONDS: housekeeping (run
+     * by an admin with `adminHousekeeping`) then prunes versions replaced
+     * this many seconds ago. Unreferenced blobs still wait a day. */
+    retentionSeconds?: number;
+  } = {},
 ): Promise<TestServer> {
   const bin = build();
   const dataDir = mkdtempSync(join(tmpdir(), "tessera-server-data-"));
@@ -52,14 +66,15 @@ export async function startServer(
   let child: ChildProcess | null = null;
   let setupCode = "";
 
+  const env = {
+    ...process.env,
+    TESSERA_ADDR: `127.0.0.1:${port}`,
+    TESSERA_DATA_DIR: dataDir,
+    TESSERA_SIGNUP_MODE: opts.signupMode ?? "open",
+    TESSERA_MAX_FILE_MB: String(opts.maxFileMB ?? 200),
+    ...(opts.retentionSeconds !== undefined && { TESSERA_RETENTION_SECONDS: String(opts.retentionSeconds) }),
+  };
   const launch = async () => {
-    const env = {
-      ...process.env,
-      TESSERA_ADDR: `127.0.0.1:${port}`,
-      TESSERA_DATA_DIR: dataDir,
-      TESSERA_SIGNUP_MODE: opts.signupMode ?? "open",
-      TESSERA_MAX_FILE_MB: String(opts.maxFileMB ?? 200),
-    };
     const proc = spawn(bin, [], { env, stdio: ["ignore", "pipe", "pipe"] });
     child = proc;
     let log = "";
@@ -105,6 +120,21 @@ export async function startServer(
     },
     async restart() {
       await stopChild();
+      await launch();
+    },
+    async backup() {
+      const file = join(mkdtempSync(join(tmpdir(), "tessera-backup-")), "tessera.db");
+      execFileSync(bin, ["backup", file], { env, stdio: "pipe" });
+      return file;
+    },
+    async restore(file: string) {
+      await stopChild();
+      // One restore at a time per data folder: the kept database from an
+      // earlier restore would refuse the next.
+      const before = join(dataDir, "tessera.db.before-restore");
+      rmSync(before, { force: true });
+      rmSync(`${before}-wal`, { force: true });
+      execFileSync(bin, ["restore", file], { env, stdio: "pipe" });
       await launch();
     },
   };

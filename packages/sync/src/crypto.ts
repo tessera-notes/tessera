@@ -209,6 +209,12 @@ export function recoveryWrapKey(recoveryKey: Uint8Array): Uint8Array {
   return subkey(recoveryKey, "tessera-recovery-wrap-v1");
 }
 
+/** What the server checks the recovery words with (sign-up, password
+ * reset). */
+export function recoveryAuthKey(recoveryKey: Uint8Array): Uint8Array {
+  return subkey(recoveryKey, "tessera-recovery-auth-v1");
+}
+
 export function unlockWithRecovery(encPrivateRecovery: Uint8Array, recoveryKey: Uint8Array): UserKeys {
   return unpackPrivate(decrypt(recoveryWrapKey(recoveryKey), encPrivateRecovery, PRIVATE_KEYS_AD));
 }
@@ -245,14 +251,15 @@ export function unwrapPreviousKeys(data: Uint8Array, key: Uint8Array): UserKeys[
 }
 
 /** Encrypt the private keys under a new password (password change), with
- * the next key and the previous keys when the account has them. */
+ * the next key and the previous keys when the account has them. `kdf`: the
+ * account's derivation settings, which a password reset keeps. */
 export async function rewrapForPassword(
   keys: UserKeys,
   password: string,
-  extra: { next?: NextKey; previous?: UserKeys[] } = {},
+  extra: { next?: NextKey; previous?: UserKeys[]; kdf?: KdfParams } = {},
 ): Promise<{ kdfSalt: string; authKey: string; encPrivateMaster: string; encNextKey?: string; encPreviousKeys?: string }> {
   const salt = randomBytes(16);
-  const { masterKey, authKey } = await deriveAccountKeys(password, salt);
+  const { masterKey, authKey } = await deriveAccountKeys(password, salt, extra.kdf);
   return {
     kdfSalt: b64u(salt),
     authKey: b64u(authKey),
@@ -302,7 +309,7 @@ async function wrapAccount(keys: UserKeys, password: string, previous: UserKeys[
       signPublic: b64u(keys.signPublic),
       encPrivateMaster: wrapped.encPrivateMaster,
       encPrivateRecovery: b64u(encrypt(recoveryWrap, packPrivate(keys), PRIVATE_KEYS_AD)),
-      recoveryAuth: b64u(subkey(recoveryKey, "tessera-recovery-auth-v1")),
+      recoveryAuth: b64u(recoveryAuthKey(recoveryKey)),
       nextSignHash: hashNextKey(next.signPublic),
       encNextKey: wrapped.encNextKey!,
       encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, recoveryWrap)),

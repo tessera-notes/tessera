@@ -8,15 +8,20 @@ import { SyncApi, SyncApiError } from "./api";
 import { b64u, canonicalJson, encrypt, randomId, sha256, sign } from "./crypto";
 import {
   asMember,
+  ChainForkError,
   ChainRollbackError,
   checkHead,
   loadEngineKeys,
   ownerDuties,
   RemovedError,
+  ServerRestoredError,
+  VaultGoneError,
+  type RestoreCause,
 } from "./engine-sharing";
 import {
   KeyChangedError,
   Keyring,
+  KeyringRollbackError,
   MemoryKeyringVersionStore,
   safetyCode,
   type KeyNotice,
@@ -31,7 +36,7 @@ import {
   shouldSync,
   type SyncOptions,
 } from "./paths";
-import type { ChangeInput, RemoteChange } from "./protocol";
+import type { ChangeInput, ChangesResponse, RemoteChange } from "./protocol";
 import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
@@ -39,12 +44,31 @@ import { requestKeyChange, selfRekey } from "./keychange";
 import { openContent, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
-export { ChainForkError, ChainRollbackError, RemovedError } from "./engine-sharing";
+export {
+  ChainForkError,
+  ChainRollbackError,
+  RemovedError,
+  ServerRestoredError,
+  VaultGoneError,
+  type RestoreCause,
+} from "./engine-sharing";
+
+/** Shown for a vault whose server went back to a backup (design 5.10). */
+export const SERVER_RESTORED_MESSAGE =
+  "This server was restored from a backup. Reconnect this vault in Sync settings to sync again. Nothing on this device has been changed.";
+
+/** Shown on a file whose upload the server refused for the vault owner's
+ * storage quota; it stays queued and is tried again on each cycle. */
+export const QUOTA_EXCEEDED_MESSAGE = "The vault's owner has used up their storage on this server";
 
 export interface SyncStatus {
   /** `removed`: the server no longer has this account in the vault; the
-   * engine stopped and every local file stays as it is. */
-  state: "idle" | "syncing" | "offline" | "error" | "signed-out" | "removed";
+   * engine stopped and every local file stays as it is. `restored`: the
+   * server went back to a backup (`restoredBy` says how that showed); the
+   * engine stopped without changing or uploading anything, until the vault
+   * is reconnected (`reconnectVault`). */
+  state: "idle" | "syncing" | "offline" | "error" | "signed-out" | "removed" | "restored";
+  restoredBy?: RestoreCause;
   /** This account's role in the vault, from the verified keys; null before
    * they are first loaded. */
   role: VaultKeys["role"] | null;
@@ -171,20 +195,37 @@ function isNetwork(e: unknown): boolean {
   return e instanceof SyncApiError && e.code === "network";
 }
 
+/** How `e` shows the server went back to a backup, or null when it does
+ * not. A chain fork is not that: it takes an owner key to sign, so it keeps
+ * its alarm. */
+function restoreCause(e: unknown): RestoreCause | null {
+  if (e instanceof ServerRestoredError) return e.reason;
+  if (e instanceof KeyringRollbackError) return "keyring";
+  if (e instanceof ChainRollbackError && !(e instanceof ChainForkError)) return "chain";
+  return null;
+}
+
 /** Errors that end the cycle instead of failing one file or change. */
 function isFatal(e: unknown): boolean {
-  return e instanceof SyncApiError || e instanceof RemovedError || e instanceof ChainRollbackError || e instanceof ForeignKeysError;
+  return (
+    e instanceof SyncApiError ||
+    e instanceof RemovedError ||
+    e instanceof ChainRollbackError ||
+    e instanceof ForeignKeysError ||
+    restoreCause(e) !== null
+  );
 }
 
 /** Errors that end the cycle even where a server refusal fails one file:
- * offline, signed out, removed, or keys gone back. */
+ * offline, signed out, removed, keys gone back, or a restored server. */
 function stopsCycle(e: unknown): boolean {
   return (
     isNetwork(e) ||
     (e instanceof SyncApiError && e.status === 401) ||
     e instanceof RemovedError ||
     e instanceof ChainRollbackError ||
-    e instanceof ForeignKeysError
+    e instanceof ForeignKeysError ||
+    restoreCause(e) !== null
   );
 }
 
@@ -209,6 +250,10 @@ const AWAITING_NEW_KEYS = "Waiting for the owner to accept your new keys";
 const heldForKey = (n: number) => `Waiting for the owner's new key; ${n} ${n === 1 ? "change" : "changes"} not uploaded yet`;
 
 const STILL_STALE = "Another device kept changing this file while it uploaded, so it is not uploaded yet. The next sync tries again.";
+
+/** The last push round's commit found the file's uploaded blob deleted on
+ * the server (`missing_blob`): the next cycle uploads it again. */
+const UPLOAD_LOST = "This file's upload was lost on the server; it will be sent again";
 
 /** A waiting member asks its owner again at least this often (the server
  * keeps the latest request; one may have been lost or deleted). */
@@ -261,6 +306,12 @@ export class SyncEngine {
   readonly keyNotices: KeyNotice[] = [];
   private shownWarnings = new Set<string>();
   private removed = false;
+  /** The server went back to a backup: stopped until reconnected. */
+  private restored = false;
+  /** Paths whose commit this cycle was refused for a blob the server no
+   * longer has: uploaded again once, under a new blob id. (A new file gets
+   * a new file id each round, so the path names it.) */
+  private reuploaded = new Set<string>();
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly pollMs: number;
@@ -619,7 +670,7 @@ export class SyncEngine {
   // ----- the cycle -----
 
   private async cycle(flush: boolean): Promise<void> {
-    if (this.removed || this.foreignKeys) return;
+    if (this.removed || this.foreignKeys || this.restored) return;
     if (this.account.state === "signed-out") {
       this.setStatus({ state: "signed-out" });
       return;
@@ -628,8 +679,11 @@ export class SyncEngine {
     let ok = false;
     this.copyNames = {};
     this.ownerEvent = false;
+    this.reuploaded.clear();
     this.setStatus({ state: "syncing" });
     try {
+      // Before anything else: nothing is written to a server that went back.
+      await this.checkNotRestored();
       await this.refreshKeys();
       await this.followKeyChange();
       await this.ownerDuties();
@@ -644,19 +698,21 @@ export class SyncEngine {
       await this.pull();
       if (this.k.role === "reader") await this.putBackReaderEdits(flush);
       let stuck: string[] = [];
+      let lost = new Set<string>();
       for (let round = 0; round < PUSH_ROUNDS; round++) {
-        const { stale, deferred, committed } = await this.push(flush);
+        const { stale, lostBlobs, deferred, committed } = await this.push(flush);
         if (deferred) this.schedule();
         // Pull again to move the cursor past our own commits (and anything
         // that raced them), so their push notices need no extra cycle.
         if (stale.length || committed) await this.pull();
         stuck = stale;
+        lost = lostBlobs;
         if (!stale.length) break;
       }
-      // Still stale after the last round: reported (until it uploads or
-      // needs no upload) rather than shown as synced.
+      // Still stale (or its blob lost) after the last round: reported
+      // (until it uploads or needs no upload) rather than shown as synced.
       for (const path of stuck) {
-        this.fileErrors.set(path, STILL_STALE);
+        this.fileErrors.set(path, lost.has(path) ? UPLOAD_LOST : STILL_STALE);
         this.refused.add(path);
       }
       this.status.errors = [
@@ -675,7 +731,16 @@ export class SyncEngine {
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
     } catch (e) {
-      if (e instanceof RemovedError) {
+      const restoredBy = restoreCause(e);
+      if (restoredBy) {
+        // The server went back to a backup: stop, touching no file and
+        // uploading nothing, until the user reconnects the vault. No alarm:
+        // a hostile server could only stop syncing this way, which it can
+        // always do.
+        this.restored = true;
+        this.halt();
+        this.setStatus({ state: "restored", restoredBy, errors: [{ path: "", message: SERVER_RESTORED_MESSAGE }] });
+      } else if (e instanceof RemovedError) {
         // Removed from the vault (or the invite was withdrawn): stop for
         // good, touching no file and leaving the sync state as it is.
         this.removed = true;
@@ -812,7 +877,7 @@ export class SyncEngine {
       ({ warnings, changed, keyChanges } = await ownerDuties(this.api, this.account, this.ring, this.vaultKeys, this.keyNotices));
       for (const k of keyChanges) this.keyChanged(k.userId, k, k.email);
     } catch (e) {
-      if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401) || e instanceof ForeignKeysError) throw e;
+      if (isNetwork(e) || (e instanceof SyncApiError && e.status === 401) || e instanceof ForeignKeysError || restoreCause(e)) throw e;
       // A rotation refused for a member's changed keys.
       if (e instanceof KeyChangedError) this.keyChanged(e.userId, e.keys ?? this.vaultKeys.members.get(e.userId) ?? null);
       warnings = [e instanceof Error ? e.message : String(e)];
@@ -910,10 +975,49 @@ export class SyncEngine {
 
   // ----- pulling -----
 
+  /** Throw `ServerRestoredError` when the server lost changes this device
+   * has seen (see `checkGeneration`). A vault the server does not know
+   * (404) is the vault of a removed member, unless the keyring went back
+   * too: a vault created after the backup the server was restored from,
+   * which the keyring pinned. So with a keyring, that read-only check
+   * comes first (`KeyringRollbackError`). */
+  private async checkNotRestored(): Promise<void> {
+    if (this.st.cursor === 0) return;
+    let res;
+    try {
+      res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1));
+    } catch (e) {
+      if (e instanceof RemovedError && this.useKeyring) await Keyring.load(this.api, this.account, this.keyringSeen);
+      throw e;
+    }
+    await this.checkGeneration(res);
+  }
+
+  /** Throw `ServerRestoredError` when the server's head for the vault is
+   * below this device's change cursor, or when the server's generation is
+   * not the one this state synced with and the cursor is past the vault's
+   * head at the restore: other devices may have pushed the head past the
+   * cursor since, reusing the seqs this device saw. The head never goes
+   * down otherwise (pruning keeps it), and the cursor only takes seqs the
+   * server sent, so a device that is new, never synced past the backup, or
+   * syncs a vault made after the restore (no restore record) is never taken
+   * for one that did: it takes the new generation silently, as does a state
+   * that never saw one. */
+  private async checkGeneration(res: ChangesResponse): Promise<void> {
+    if (res.headSeq < this.st.cursor) throw new ServerRestoredError("changes");
+    if (res.generation === undefined || res.generation === this.st.generation) return;
+    if (this.st.generation !== undefined && res.restoredHead !== undefined && this.st.cursor > res.restoredHead) {
+      throw new ServerRestoredError("changes");
+    }
+    this.st.generation = res.generation;
+    await this.store.save(this.st);
+  }
+
   private async pull(): Promise<void> {
     const notices = this.notices;
     for (;;) {
       const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500));
+      await this.checkGeneration(res);
       // A notice of a seq beyond the head the server reports, received
       // before this pull, names nothing to fetch: it is dropped, so it does
       // not start cycle after cycle. One received since may be newer.
@@ -1614,8 +1718,11 @@ export class SyncEngine {
     });
   }
 
-  /** `stale`: the paths whose commit was refused as stale. */
-  private async push(flush: boolean): Promise<{ stale: string[]; deferred: boolean; committed: boolean }> {
+  /** `stale`: the paths whose commit was refused as stale, or (`lostBlobs`,
+   * also in `stale`) whose blob the server no longer had. */
+  private async push(
+    flush: boolean,
+  ): Promise<{ stale: string[]; lostBlobs: Set<string>; deferred: boolean; committed: boolean }> {
     const local = await this.scanLocal();
     let ops = this.reconcile(local);
     // A vault folder that is suddenly empty (an unmounted drive, a broken
@@ -1654,7 +1761,7 @@ export class SyncEngine {
       }
     }
     this.setStatus({ pending: ops.length });
-    if (ops.length === 0) return { stale: [], deferred, committed: false };
+    if (ops.length === 0) return { stale: [], lostBlobs: new Set(), deferred, committed: false };
     // Encrypt only with the newest epoch, and only in a role that writes.
     if (!this.keysFresh && this.canReload()) await this.reloadKeys();
     // Pending, a reader, or waiting for the owner's new epoch: the edits
@@ -1663,14 +1770,18 @@ export class SyncEngine {
     if (!canWrite(this.k)) {
       const writer = this.k.role === "owner" || this.k.role === "editor";
       this.heldForKey = writer ? ops.length : 0;
-      return { stale: [], deferred, committed: false };
+      return { stale: [], lostBlobs: new Set(), deferred, committed: false };
     }
     this.heldForKey = 0;
 
     const epoch = this.k.currentEpoch;
     const key = this.k.epochs.get(epoch)!;
     const stale: string[] = [];
+    const lostBlobs = new Set<string>();
     let committed = false;
+    /** The smallest file refused for the quota in this push: no larger one
+     * is sent until the next cycle. */
+    let overQuota = Number.POSITIVE_INFINITY;
     const batch: { op: Op; change: ChangeInput; entry: SyncedFile }[] = [];
     const flushBatch = async () => {
       if (batch.length === 0) return;
@@ -1686,6 +1797,13 @@ export class SyncEngine {
           this.lastEdit.delete(op.path);
           this.log(op.deleted ? "delete" : "upload", op.path);
           this.status.pending = Math.max(0, this.status.pending - 1);
+        } else if (r.error === "missing_blob" && !this.reuploaded.has(op.path)) {
+          // The server deleted the uploaded blob before this commit came
+          // (housekeeping keeps one without a commit for a day): the next
+          // round uploads the content again under a new blob id.
+          this.reuploaded.add(op.path);
+          lostBlobs.add(op.path);
+          stale.push(op.path);
         } else if (r.error === "stale" || (r.error === "stale_epoch" && this.canReload())) {
           // `stale_epoch`: another owner device made a new key after these
           // keys loaded. The next round reloads them and writes under it.
@@ -1717,6 +1835,11 @@ export class SyncEngine {
           this.fileErrors.set(op.path, "This file is larger than the server allows");
           continue;
         }
+        if (op.local && op.local.size >= overQuota) {
+          this.fileErrors.set(op.path, QUOTA_EXCEEDED_MESSAGE);
+          this.refused.add(op.path);
+          continue;
+        }
         const bytes = new Uint8Array(await this.vault.adapter.readBinary(op.path));
         const sha = b64u(sha256(bytes));
         blobId = randomId();
@@ -1727,6 +1850,14 @@ export class SyncEngine {
           if (e instanceof SyncApiError && e.code === "too_large") {
             this.oversized.set(op.path, sha);
             this.fileErrors.set(op.path, "This file is larger than the server allows");
+            continue;
+          }
+          if (e instanceof SyncApiError && e.code === "quota_exceeded") {
+            // Kept here and queued: every later cycle tries again, so it
+            // goes up once the owner has space.
+            overQuota = Math.min(overQuota, bytes.length);
+            this.fileErrors.set(op.path, QUOTA_EXCEEDED_MESSAGE);
+            this.refused.add(op.path);
             continue;
           }
           throw e;
@@ -1777,7 +1908,7 @@ export class SyncEngine {
       if (batch.length >= 100) await flushBatch();
     }
     await flushBatch();
-    return { stale, deferred, committed };
+    return { stale, lostBlobs, deferred, committed };
   }
 }
 
@@ -1834,4 +1965,41 @@ export async function connectExistingVault(opts: ConnectBase & { vaultId: string
   await opts.beforeStart?.(engine, opts.vaultId);
   await engine.start();
   return engine;
+}
+
+/** Reconnect a vault whose engine stopped because its server went back to
+ * a backup (`state: "restored"`), as an explicit user action; that engine
+ * must be stopped. The vault must still be on the server: otherwise (one
+ * created after the backup, say) this throws `VaultGoneError` and changes
+ * nothing. This device's sync state for the vault then starts over: the
+ * cursor, the file index and the chain head (and, when `cause` is
+ * "keyring", the account's keyring-seen floor in `keyringSeen`), keeping
+ * only the local copies that never upload and the hash cache. The vault then
+ * connects as an existing one (`connectExistingVault`), which never
+ * overwrites a local file: files the server lacks are uploaded, and
+ * differing ones are merged or kept as conflict copies. With `keyring` or
+ * `useKeyring`, the keyring is loaded afresh for it. The new engine comes
+ * through `beforeStart`. */
+export async function reconnectVault(
+  opts: ConnectBase & { vaultId: string; cause?: RestoreCause; useKeyring?: boolean },
+): Promise<void> {
+  try {
+    await opts.api.keys(opts.vaultId);
+  } catch (e) {
+    if (e instanceof SyncApiError && e.status === 404) throw new VaultGoneError();
+    throw e;
+  }
+  if (opts.cause === "keyring") await opts.keyringSeen?.clear();
+  const keyring = opts.keyring || opts.useKeyring ? await Keyring.load(opts.api, opts.account, opts.keyringSeen) : undefined;
+  const old = await opts.state.load(opts.vaultId);
+  await opts.state.save({
+    vaultId: opts.vaultId,
+    serverUrl: opts.api.baseUrl,
+    cursor: 0,
+    files: {},
+    pending: [],
+    ...(old?.localOnly && { localOnly: old.localOnly }),
+    ...(old?.hashes && { hashes: old.hashes }),
+  });
+  await connectExistingVault({ ...opts, keyring });
 }

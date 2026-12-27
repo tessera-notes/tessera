@@ -26,6 +26,16 @@ describe("normalizeServerUrl", () => {
     }
   });
 
+  it("tailscale addresses allow http", () => {
+    // Tailscale gives devices 100.64.0.0/10 and fd7a:115c:a1e0::/48 addresses.
+    for (const ok of ["http://100.64.0.0:8484", "http://100.101.102.103:8484", "http://100.127.255.255", "http://[fd7a:115c:a1e0::1]:8484", "http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b240]"]) {
+      expect(normalizeServerUrl(ok), ok).toBe(ok.replace(/\/$/, ""));
+    }
+    for (const bad of ["http://100.63.255.255", "http://100.128.0.0", "http://101.64.0.1"]) {
+      expect(() => normalizeServerUrl(bad), bad).toThrow(/https/);
+    }
+  });
+
   it("rejects other schemes and junk", () => {
     expect(() => normalizeServerUrl("ftp://x.example")).toThrow();
     expect(() => normalizeServerUrl("")).toThrow();

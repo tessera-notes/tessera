@@ -508,9 +508,9 @@ async function restoredWithoutNextKey(e: string, password: string, f: typeof fet
   return restored;
 }
 
-/** Sign up the way clients before next keys did. */
-async function signUpWithoutNextKey(e: string, password: string): Promise<void> {
-  const { signup } = await newAccount(password);
+/** Sign up the way clients before next keys did; returns the words. */
+async function signUpWithoutNextKey(e: string, password: string): Promise<string[]> {
+  const { signup, recoveryWords } = await newAccount(password);
   await new SyncApi(server.url).signup({
     ...signup,
     nextSignHash: undefined,
@@ -519,9 +519,131 @@ async function signUpWithoutNextKey(e: string, password: string): Promise<void> 
     email: e,
     device: laptop,
   });
+  return recoveryWords;
 }
 
 async function authKeyFor(e: string, password: string): Promise<Uint8Array> {
   const pre = await new SyncApi(server.url).prelogin(e);
   return (await deriveAccountKeys(password, fromB64u(pre.kdfSalt), pre.kdf)).authKey;
 }
+
+describe("SyncAccount.recover", () => {
+  it("recover resets the password and signs out other devices", async () => {
+    const e = email();
+    const { account: a } = await SyncAccount.signUp(new SyncApi(server.url), e, "pw before reset", undefined, laptop);
+    // Previous keys and a next key, both with recovery copies.
+    const { recoveryWords, old } = await a.replaceKeys("pw before reset", "pw forgotten");
+    const sealed = seal(randomBytes(32), old.boxPublic);
+    const b = await SyncAccount.logIn(new SyncApi(server.url), e, "pw forgotten", phone);
+
+    const r = await SyncAccount.recover(new SyncApi(server.url), e.toUpperCase(), recoveryWords, "pw after reset", laptop);
+    expect(r.lostNextKeyProtection).toBe(false);
+    expect(r.userId).toBe(a.userId);
+    expect(await r.checkSession()).toBe(true);
+    // Same keys: the keyring and the vaults stay as they are.
+    expect(hex(r.keys.signPrivate)).toBe(hex(a.keys.signPrivate));
+    expect(hex(r.keys.boxPrivate)).toBe(hex(a.keys.boxPrivate));
+    expect(r.nextSignHash).toBe(a.nextSignHash);
+    expect((await r.api.me()).nextSignHash).toBe(a.nextSignHash);
+    expect(r.previousKeys.map((k) => hex(k.boxPrivate))).toEqual([hex(old.boxPrivate)]);
+    expect(() => openSealed(sealed, r.previousKeys[0]!)).not.toThrow();
+
+    // Every other session is gone, and so is the old password.
+    expect(await a.checkSession()).toBe(false);
+    expect(await b.checkSession()).toBe(false);
+    await expect(SyncAccount.logIn(new SyncApi(server.url), e, "pw forgotten", phone)).rejects.toThrow();
+    const c = await SyncAccount.logIn(new SyncApi(server.url), e, "pw after reset", phone);
+    expect(c.nextSignHash).toBe(a.nextSignHash);
+    expect(c.previousKeys).toHaveLength(1);
+
+    // The next key still unwraps under the new password: a key replacement works.
+    await c.replaceKeys("pw after reset", "pw after replace");
+    expect(hashNextKey(c.keys.signPublic)).toBe(a.nextSignHash);
+
+    // Too short a new password is refused before anything is sent.
+    const log: string[] = [];
+    const logging: typeof fetch = async (input, init) => (log.push(String(input)), fetch(input, init));
+    await expect(SyncAccount.recover(new SyncApi(server.url, logging), e, recoveryWords, "short", laptop)).rejects.toThrow(/at least 8 characters/);
+    expect(log).toEqual([]);
+  });
+
+  it("recover refuses wrong words", async () => {
+    const e = email();
+    await SyncAccount.signUp(new SyncApi(server.url), e, "pw words", undefined, laptop);
+    const { recoveryWords: others } = await SyncAccount.signUp(new SyncApi(server.url), email(), "pw other", undefined, laptop);
+    const message = "These recovery words do not match this account.";
+    await expect(SyncAccount.recover(new SyncApi(server.url), e, others, "pw new words", laptop)).rejects.toThrow(message);
+    // An unknown email gets the same answer.
+    await expect(SyncAccount.recover(new SyncApi(server.url), "nobody@example.com", others, "pw new words", laptop)).rejects.toThrow(message);
+    // Nothing changed.
+    expect(await SyncAccount.logIn(new SyncApi(server.url), e, "pw words", phone)).toBeInstanceOf(SyncAccount);
+  });
+
+  it("recover without a next-key recovery copy sets a fresh one", async () => {
+    const e = email();
+    const words = await signUpWithoutNextKey(e, "pw no copy");
+    // The milestone 2b bootstrap registers a next key the words cannot open.
+    const a = await SyncAccount.logIn(new SyncApi(server.url), e, "pw no copy", laptop);
+    const oldHash = a.nextSignHash!;
+    expect(oldHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const r = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw fresh next", laptop);
+    expect(r.lostNextKeyProtection).toBe(true);
+    expect(r.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(r.nextSignHash).not.toBe(oldHash);
+    expect((await r.api.me()).nextSignHash).toBe(r.nextSignHash);
+    expect(hex(r.keys.signPrivate)).toBe(hex(a.keys.signPrivate));
+
+    // The fresh key has a recovery copy: the next reset keeps it.
+    const again = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw fresh next 2", laptop);
+    expect(again.lostNextKeyProtection).toBe(false);
+    expect(again.nextSignHash).toBe(r.nextSignHash);
+    // And a key replacement makes it current.
+    await again.replaceKeys("pw fresh next 2", "pw fresh next 3");
+    expect(hashNextKey(again.keys.signPublic)).toBe(r.nextSignHash);
+  });
+
+  it("recover gives an account without any next key one with a recovery copy, losing nothing", async () => {
+    const e = email();
+    // Never logged in since signing up without a next key: it has none.
+    const words = await signUpWithoutNextKey(e, "pw no next key");
+    const r = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw got next key", laptop);
+    expect(r.lostNextKeyProtection).toBe(false);
+    expect(r.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await r.api.me()).nextSignHash).toBe(r.nextSignHash);
+    // Its recovery copy opens with the words.
+    const again = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw got next key 2", laptop);
+    expect(again.lostNextKeyProtection).toBe(false);
+    expect(again.nextSignHash).toBe(r.nextSignHash);
+  });
+
+  it("recover finishes the reset when adding the next key afterwards fails", async () => {
+    const e = email();
+    const words = await signUpWithoutNextKey(e, "pw before flaky");
+    // The second finish (the one adding the next key) fails.
+    let finishes = 0;
+    const flaky: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/recover/finish") && ++finishes === 2) {
+        return new Response(JSON.stringify({ error: "internal" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      }
+      return fetch(input, init);
+    };
+    const r = await SyncAccount.recover(new SyncApi(server.url, flaky), e, words, "pw after flaky", laptop);
+    expect(finishes).toBe(2);
+    expect(await r.checkSession()).toBe(true);
+    expect(r.lostNextKeyProtection).toBe(false);
+    expect(r.nextKeyWithoutRecoveryCopy).toBe(true);
+    // The login registered a next key, without a recovery copy.
+    expect(r.nextSignHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect((await r.api.me()).nextSignHash).toBe(r.nextSignHash);
+    await expect(SyncAccount.logIn(new SyncApi(server.url), e, "pw before flaky", phone)).rejects.toThrow();
+    // Resetting again adds a next key with a recovery copy, replacing the
+    // one the login registered.
+    const again = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw after flaky 2", laptop);
+    expect(again.nextKeyWithoutRecoveryCopy).toBe(false);
+    expect(again.lostNextKeyProtection).toBe(true);
+    const third = await SyncAccount.recover(new SyncApi(server.url), e, words, "pw after flaky 3", laptop);
+    expect(third.lostNextKeyProtection).toBe(false);
+    expect(third.nextSignHash).toBe(again.nextSignHash);
+  });
+});

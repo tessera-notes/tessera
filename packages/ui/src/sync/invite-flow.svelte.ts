@@ -31,7 +31,11 @@ import { loadKeyring, namesOtherOwner, pinConfirmedKeys, type KeyringSaveResult 
 
 export const OTHER_OWNER =
   "This invite says the vault now belongs to someone else. Ask the person you know as its owner whether they handed it over, and for a new invite from them.";
-import { describeError } from "./sync-controller.svelte";
+import { describeError, SIGNUP_CODE_REFUSED } from "./sync-controller.svelte";
+
+/** A sign-up through an invite the server did not take as permission. */
+export const INVITE_SIGNUP_REFUSED =
+  "This invite cannot create an account on this server any more. Enter a sign-up code from the server's admin, or log in to an account you have.";
 
 export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "share-files" | "error";
 
@@ -74,6 +78,9 @@ export class InviteFlow {
   message = $state("");
   recoveryWords = $state.raw<string[] | null>(null);
   busy = $state(false);
+  /** The server did not take the invite for a sign-up: the form asks for a
+   * sign-up code. */
+  signupCodeNeeded = $state(false);
   /** The owner's keys in the invite differ from the pinned ones: the user
    * may trust them once they compared the safety code with the owner. */
   changed = $state.raw<{ userId: string; keys: PublicKeys; vaultId?: string } | null>(null);
@@ -106,6 +113,7 @@ export class InviteFlow {
     this.message = "";
     this.recoveryWords = null;
     this.busy = false;
+    this.signupCodeNeeded = false;
     this.changed = null;
     this.link = null;
     this.account = null;
@@ -198,14 +206,32 @@ export class InviteFlow {
     }
   }
 
-  async signIn(mode: "login" | "signup", email: string, password: string, setupCode: string): Promise<void> {
+  /** On a server that takes new accounts only with a sign-up code or a
+   * vault invite, a sign-up names this link's invite (`signupCode`: one
+   * from the server's admin, when the invite is not taken). */
+  async signIn(mode: "login" | "signup", email: string, password: string, setupCode: string, signupCode = ""): Promise<void> {
     this.busy = true;
     this.error = null;
     try {
       const api = new SyncApi(this.server);
       if (mode === "signup") {
         if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
-        const { account, recoveryWords } = await SyncAccount.signUp(api, email, password, setupCode || undefined, this.device);
+        const code = signupCode.trim();
+        const inviteId = this.link ? parseInviteLink(this.link).inviteId : undefined;
+        let made: Awaited<ReturnType<typeof SyncAccount.signUp>>;
+        try {
+          made = await SyncAccount.signUp(api, email, password, setupCode || undefined, this.device, {
+            ...(inviteId && { inviteId }),
+            ...(code && { signupCode: code }),
+          });
+        } catch (e) {
+          if (e instanceof SyncApiError && e.code === "bad_signup_code") {
+            this.signupCodeNeeded = true;
+            throw new Error(code ? SIGNUP_CODE_REFUSED : INVITE_SIGNUP_REFUSED, { cause: e });
+          }
+          throw e;
+        }
+        const { account, recoveryWords } = made;
         this.account = account;
         await this.persist(account);
         this.recoveryWords = recoveryWords;

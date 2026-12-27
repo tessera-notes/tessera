@@ -41,6 +41,35 @@ export class ChainForkError extends ChainRollbackError {
   }
 }
 
+/** What showed that the server went back to a backup: its head below this
+ * device's change cursor or a new server generation with the cursor past
+ * the vault's head at the restore (`changes`), a vault chain or set of epochs older than one seen
+ * (`ChainRollbackError`), or an older keyring (`KeyringRollbackError`, for
+ * the whole account). */
+export type RestoreCause = "changes" | "chain" | "keyring";
+
+/** The server lost changes this device has seen, as after a restore from a
+ * backup: its head for the vault is below this device's change cursor, or
+ * its generation changed and the cursor is past the vault's head at the
+ * restore. Raised before anything is applied or uploaded. */
+export class ServerRestoredError extends Error {
+  constructor(
+    readonly reason: RestoreCause = "changes",
+  ) {
+    super("This server was restored from a backup");
+    this.name = "ServerRestoredError";
+  }
+}
+
+/** Reconnecting found no such vault on the server (one created after the
+ * backup it was restored from, say), or none this account is a member of. */
+export class VaultGoneError extends Error {
+  constructor() {
+    super("This vault is not on the server any more");
+    this.name = "VaultGoneError";
+  }
+}
+
 /** The highest chain version and epoch verified for a vault, and the hash
  * of the chain record at that version, kept in its sync state. */
 export interface ChainHead {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { TesseraApp } from "../app.svelte";
-  import type { KeyNoticeRow } from "../sync/sync-controller.svelte";
+  import { SERVER_RESTORED_MESSAGE } from "@tessera-notes/sync";
+  import { RECONNECT_WARNING, VAULT_GONE, type KeyNoticeRow } from "../sync/sync-controller.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   const sync = $derived(app.sync);
@@ -15,6 +16,13 @@
     );
     if (ok) await sync.removeMember(n.userId);
   }
+
+  async function reconnect() {
+    if (await app.confirm("Reconnect this vault", RECONNECT_WARNING, "Reconnect")) await sync.reconnect();
+  }
+
+  /** The restored message shows on its own, with its button. */
+  const errors = $derived(sync.status.errors.filter((e) => !(e.path === "" && e.message === SERVER_RESTORED_MESSAGE)));
 
   const VERB: Record<string, string> = {
     upload: "Uploaded",
@@ -43,8 +51,16 @@
       <p class="sync-panel-note">Offline. Changes are kept and sync when the server is reachable.</p>
     {:else if sync.uiState === "removed"}
       <p class="sync-panel-note sync-removed-note">You were removed from this vault; your files here stay as they are</p>
+    {:else if sync.uiState === "restored"}
+      <div class="sync-panel-row sync-restored">
+        {SERVER_RESTORED_MESSAGE}
+        <div><button class="mod-cta" disabled={sync.busy} onclick={() => void reconnect()}>Reconnect</button></div>
+      </div>
+    {:else if sync.uiState === "gone"}
+      <p class="sync-panel-note sync-vault-gone">{VAULT_GONE}. Open Settings, Sync to upload it as a new vault.</p>
     {/if}
-    {#if sync.uiState !== "removed" && sync.access === "pending"}
+    {#if sync.error && (sync.uiState === "restored" || sync.uiState === "gone")}<div class="sync-panel-row sync-error-row">{sync.error}</div>{/if}
+    {#if sync.uiState !== "removed" && sync.uiState !== "gone" && sync.access === "pending"}
       <p class="sync-panel-note sync-pending-note">Waiting for the owner to approve</p>
     {/if}
     {#if sync.keyNotices.length}
@@ -76,9 +92,9 @@
         </div>
       {/each}
     {/if}
-    {#if sync.status.errors.length}
+    {#if errors.length}
       <div class="sync-panel-section">Errors</div>
-      {#each sync.status.errors as e}<div class="sync-panel-row sync-error-row">{e.path ? `${e.path}: ` : ""}{e.message}</div>{/each}
+      {#each errors as e}<div class="sync-panel-row sync-error-row">{e.path ? `${e.path}: ` : ""}{e.message}</div>{/each}
     {/if}
     {#if sync.rejected.length}
       <div class="sync-panel-section">Rejected changes</div>

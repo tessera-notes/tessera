@@ -2,7 +2,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, canonicalJson, encrypt, hashNextKey, newAccount, newNextKey, randomBytes, randomId, sha256, sign } from "../src/crypto";
-import { connectExistingVault, connectNewVault, SyncEngine, type Activity, type SyncOptions } from "../src/engine";
+import {
+  connectExistingVault,
+  connectNewVault,
+  reconnectVault,
+  SyncEngine,
+  VaultGoneError,
+  type Activity,
+  type SyncOptions,
+} from "../src/engine";
 import { Keyring, MemoryKeyringVersionStore, safetyCode } from "../src/keyring";
 import type { KeysResponse } from "../src/protocol";
 import { CHANGE_DOMAIN } from "../src/records";
@@ -56,6 +64,9 @@ async function pair(filesA: Record<string, string> = {}, filesB: Record<string, 
 }
 
 const text = (d: Device, p: string) => d.adapter.read(p);
+
+const RESTORED =
+  "This server was restored from a backup. Reconnect this vault in Sync settings to sync again. Nothing on this device has been changed.";
 
 async function liveEntries(d: Device, vaultId: string) {
   const st = (await d.state.load(vaultId))!;
@@ -1144,34 +1155,39 @@ describe("SyncEngine with roles", () => {
     expect(owner.engine!.status.state).toBe("idle");
     expect((await owner.state.load(vaultId)) as VaultSyncState).toMatchObject({ chainHead: { membershipVersion: 2, epoch: 1 } });
 
-    const message = "The server sent an older version of this vault's members";
+    // Shown as a server restored from a backup: the engine stops and
+    // uploads nothing.
+    const restored = { state: "restored", restoredBy: "chain", errors: [{ path: "", message: RESTORED }] };
     const count = async () => (await owner.account.api.changes(vaultId, 0)).changes.length;
     const before = await count();
     replay = older;
     await owner.vault.create("held.md", "not with an old chain\n");
     await owner.engine!.syncNow();
-    expect(owner.engine!.status.state).toBe("error");
-    expect(owner.engine!.status.errors.map((e) => e.message)).toContain(message);
+    expect(owner.engine!.status).toMatchObject(restored);
     expect(await count()).toBe(before);
 
     // Also after a restart: the highest version seen is kept in the state.
     const restarted = await keyringEngine(owner, vaultId);
-    expect(restarted.status.errors.map((e) => e.message)).toContain(message);
+    expect(restarted.status).toMatchObject(restored);
     expect(await count()).toBe(before);
     replay = null;
     await restarted.syncNow();
-    expect(restarted.status.state).toBe("idle");
+    expect(restarted.status.state).toBe("restored");
+    expect(await count()).toBe(before);
+    const again = await keyringEngine(owner, vaultId);
+    await again.syncNow();
+    expect(again.status.state).toBe("idle");
     expect(await count()).toBe(before + 1);
 
     // An epoch held back is refused the same way.
     await rotate(owner.account, vaultId, 2, 2, [memberOf(owner.account), memberOf(reader)]);
-    await restarted.syncNow();
-    expect((await owner.state.load(vaultId))!.chainHead).toEqual({ membershipVersion: 2, epoch: 2, headHash: restarted.keys!.headHash });
+    await again.syncNow();
+    expect((await owner.state.load(vaultId))!.chainHead).toEqual({ membershipVersion: 2, epoch: 2, headHash: again.keys!.headHash });
     const full = await owner.account.api.keys(vaultId);
     replay = { ...full, epochs: full.epochs.filter((e) => e.epoch === 1), envelopes: full.envelopes.filter((e) => e.epoch === 1) };
     await owner.vault.create("held too.md", "not with an old epoch\n");
-    await restarted.syncNow();
-    expect(restarted.status.errors.map((e) => e.message)).toContain(message);
+    await again.syncNow();
+    expect(again.status).toMatchObject(restored);
     expect(await count()).toBe(before + 1);
   });
 
@@ -1369,7 +1385,7 @@ describe("SyncEngine with roles", () => {
     expect(await vaultStatus(eve, vaultId)).toBe("pending");
     replay = before;
     await engine.syncNow();
-    expect(engine.status.errors.map((e) => e.message).join(" ")).toMatch(/older than version/);
+    expect(engine.status).toMatchObject({ state: "restored", restoredBy: "keyring", errors: [{ path: "", message: RESTORED }] });
     replay = null;
     expect(await vaultStatus(eve, vaultId)).toBe("pending");
     // A store given by the caller is used as is.
@@ -1382,7 +1398,7 @@ describe("SyncEngine with roles", () => {
     });
     owner.engine = strict;
     await strict.start();
-    expect(strict.status.errors.map((e) => e.message).join(" ")).toMatch(/older than version/);
+    expect(strict.status).toMatchObject({ state: "restored", restoredBy: "keyring" });
   });
 
   it("a reader's edit is put back on the next sync and kept as a local copy", async () => {
@@ -2563,5 +2579,382 @@ describe("connecting a vault", () => {
     expect(at).toHaveLength(1);
     expect(logB.slice(0, at[0]).some((l) => l.endsWith("/changes"))).toBe(false);
     expect(logB.slice(at[0]).some((l) => l.endsWith("/changes"))).toBe(true);
+  });
+});
+
+// ----- storage quotas and pruned blobs -----
+
+describe("SyncEngine storage quotas", () => {
+  const QUOTA = "The vault's owner has used up their storage on this server";
+  let admin: SyncAccount;
+  beforeAll(async () => {
+    admin = await SyncAccount.logIn(new SyncApi(server.url), "admin@example.com", "admin pw", { name: "admin", platform: "test" });
+  });
+
+  const blobPuts = (log: string[]) => log.filter((l) => /^PUT \/vaults\/[^/]+\/blobs\//.test(l)).length;
+
+  /** Count the cycles `engine` starts. */
+  const countCycles = (engine: SyncEngine) => {
+    const n = { cycles: 0 };
+    let last = "";
+    engine.on("status", (st) => {
+      const state = (st as { state: string }).state;
+      if (state === "syncing" && last !== "syncing") n.cycles++;
+      last = state;
+    });
+    return n;
+  };
+
+  it("a quota refusal keeps the change queued", async () => {
+    const user = await newUser(server);
+    // Uploads of the large file, by their size.
+    let big = 0;
+    const counting: typeof fetch = async (input, init) => {
+      if (init?.method === "PUT" && /\/blobs\//.test(String(input)) && (init.body as Uint8Array).byteLength > 1024 * 1024) big++;
+      return fetch(input, init);
+    };
+    const a = await device(server, user, "Laptop", { "small.md": "fits\n" }, counting);
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    await admin.api.adminUpdateUser(a.account.userId, { quotaMB: 1 });
+    // No poll: only the cycles the test starts run.
+    const { engine, vaultId } = await connectNewVault({
+      vault: a.vault, api: a.account.api, account: a.account, state: a.state, deviceName: a.name, options: ALL_ON, name: "Notes",
+      debounceMs: 20, pollMs: 3_600_000,
+    });
+    a.engine = engine;
+    await joinRemote(b, vaultId);
+    expect(await text(b, "small.md")).toBe("fits\n");
+
+    const n = countCycles(engine);
+    await a.vault.create("big.txt", "x".repeat(1536 * 1024));
+    await a.vault.create("after.md", "still fits\n");
+    await engine.syncNow();
+    expect(engine.status.state).toBe("error");
+    expect(engine.status.errors).toEqual([{ path: "big.txt", message: QUOTA }]);
+    expect(engine.status.pending).toBe(1);
+    // At most one try a cycle; the other file went up.
+    expect(big).toBeGreaterThanOrEqual(1);
+    expect(big).toBeLessThanOrEqual(n.cycles);
+    await b.engine!.syncNow();
+    expect(await text(b, "after.md")).toBe("still fits\n");
+    expect(await b.adapter.exists("big.txt")).toBe(false);
+
+    // Every later cycle tries once more, and nothing tries in between.
+    const tries = big;
+    await engine.syncNow();
+    expect(big).toBeGreaterThan(tries);
+    expect(big).toBeLessThanOrEqual(n.cycles);
+    expect(engine.status.errors).toEqual([{ path: "big.txt", message: QUOTA }]);
+    const quiet = { big, cycles: n.cycles };
+    await new Promise((r) => setTimeout(r, 300));
+    expect({ big, cycles: n.cycles }).toEqual(quiet);
+
+    // Space freed: it goes up on the next cycle.
+    await admin.api.adminUpdateUser(a.account.userId, { quotaMB: null });
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    expect(engine.status.errors).toEqual([]);
+    expect(engine.status.pending).toBe(0);
+    await b.engine!.syncNow();
+    expect((await text(b, "big.txt")).length).toBe(1536 * 1024);
+  });
+
+  it("a commit refused with missing_blob re-uploads and succeeds", async () => {
+    const user = await newUser(server);
+    const log: string[] = [];
+    let prune = 0;
+    /** Answers for the next commits: "stale" refuses every change as stale,
+     * "lost" as if its blob was pruned. */
+    const script: ("stale" | "lost")[] = [];
+    // As if housekeeping deleted each uploaded blob before its commit came.
+    const pruning: typeof fetch = async (input, init) => {
+      log.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname.replace(/^\/api\/v1/, "")}`);
+      const next = String(input).endsWith("/commit") ? script.shift() : undefined;
+      if (next === "stale") {
+        const { changes } = JSON.parse(String(init!.body)) as { changes: { fileId: string }[] };
+        const results = changes.map((c) => ({ fileId: c.fileId, ok: false, error: "stale" }));
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (next === "lost") {
+        const body = JSON.parse(String(init!.body)) as { changes: { contentBlobId: string | null }[] };
+        for (const c of body.changes) if (c.contentBlobId) c.contentBlobId = randomId();
+        return fetch(input, { ...init, body: JSON.stringify(body) });
+      }
+      if (prune > 0 && String(input).endsWith("/commit")) {
+        prune--;
+        const body = JSON.parse(String(init!.body)) as { changes: { contentBlobId: string | null }[] };
+        for (const c of body.changes) if (c.contentBlobId) c.contentBlobId = randomId();
+        return fetch(input, { ...init, body: JSON.stringify(body) });
+      }
+      return fetch(input, init);
+    };
+    const a = await device(server, user, "Laptop", {}, pruning);
+    const b = await device(server, user, "Phone");
+    engines.push(a, b);
+    const vaultId = await createRemote(a);
+    await joinRemote(b, vaultId);
+
+    log.length = 0;
+    prune = 1;
+    await a.vault.create("note.md", "uploaded twice\n");
+    await a.engine!.syncNow();
+    expect(a.engine!.status.state).toBe("idle");
+    expect(a.engine!.status.errors).toEqual([]);
+    expect(blobPuts(log)).toBe(2);
+    expect(writesIn(log).filter((l) => l.endsWith("/commit"))).toHaveLength(2);
+    await b.engine!.syncNow();
+    expect(await text(b, "note.md")).toBe("uploaded twice\n");
+
+    // Refused again after the new upload: reported, not tried in a loop
+    // (two uploads in a cycle at most).
+    log.length = 0;
+    prune = 100;
+    const n = countCycles(a.engine!);
+    await a.vault.create("again.md", "never kept\n");
+    await a.engine!.syncNow();
+    expect(a.engine!.status.state).toBe("error");
+    expect(a.engine!.status.errors.map((e) => e.path)).toEqual(["again.md"]);
+    expect(a.engine!.status.errors[0]!.message).toMatch(/missing_blob/);
+    expect(blobPuts(log)).toBeGreaterThanOrEqual(2);
+    expect(blobPuts(log)).toBeLessThanOrEqual(2 * n.cycles);
+    prune = 0;
+    await a.engine!.syncNow();
+    expect(a.engine!.status.state).toBe("idle");
+    await b.engine!.syncNow();
+    expect(await text(b, "again.md")).toBe("never kept\n");
+
+    // Lost in the last push round: said so, and sent again on the next cycle.
+    await a.engine!.stop();
+    const engine = new SyncEngine({
+      vault: a.vault, api: a.account.api, account: a.account, state: a.state, deviceName: a.name, options: ALL_ON, vaultId,
+      debounceMs: 20, pollMs: 3_600_000,
+    });
+    a.engine = engine;
+    await engine.start();
+    await engine.syncNow();
+    script.push("stale", "stale", "stale", "stale", "stale", "lost");
+    await a.vault.create("last.md", "lost in the last round\n");
+    await engine.syncNow();
+    expect(script).toEqual([]);
+    expect(engine.status.errors).toEqual([{ path: "last.md", message: "This file's upload was lost on the server; it will be sent again" }]);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    await b.engine!.syncNow();
+    expect(await text(b, "last.md")).toBe("lost in the last round\n");
+  });
+});
+
+// ----- a server restored from a backup -----
+
+describe("SyncEngine after a server restore", () => {
+  let own: TestServer;
+  let user: { email: string; password: string };
+  const kept: Device[] = [];
+  // `past`: the laptop synced past the backup, the phone stopped at it.
+  let past: { vaultId: string; laptop: Device; phone: Device };
+  // `merge`: the desk edited and added files after the backup.
+  let merge: { vaultId: string; desk: Device };
+  // `gone`: created after the backup.
+  let gone: { vaultId: string; spare: Device };
+  // `goneShared`: also created after the backup, by a device syncing with
+  // the keyring (as the app does), whose store saw the keyring's version.
+  let goneShared: { vaultId: string; device: Device; seen: MemoryKeyringVersionStore };
+  // `late`: the late device synced past the backup and stays away while
+  // the early one, stopped at the backup, pushes the head past its cursor.
+  let late: { vaultId: string; late: Device; early: Device };
+
+  /** The same device after the restore signed everyone out: logged in
+   * again, with its files and sync state as they were. */
+  const relogin = async (d: Device, fetchImpl?: typeof fetch) => {
+    d.account = await SyncAccount.logIn(new SyncApi(own.url, fetchImpl), user.email, user.password, { name: d.name, platform: "test" });
+  };
+  const restart = async (d: Device, vaultId: string) => {
+    d.engine = new SyncEngine({
+      vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name, options: ALL_ON, vaultId, ...fast,
+    });
+    await d.engine.start();
+    return d.engine;
+  };
+  const connectOpts = (d: Device, vaultId: string) => ({
+    vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name, options: ALL_ON, vaultId, ...fast,
+  });
+
+  beforeAll(async () => {
+    own = await startServer();
+    await SyncAccount.signUp(new SyncApi(own.url), "admin@example.com", "admin pw", own.setupCode, { name: "x", platform: "test" });
+    user = await newUser(own);
+    const laptop = await device(own, user, "Laptop", { "a.md": "one\n" });
+    const phone = await device(own, user, "Phone");
+    const desk = await device(own, user, "Desk", { "kept.md": "before the backup\n", "same.md": "unchanged\n" });
+    const spare = await device(own, user, "Spare", { "g.md": "made after the backup\n" });
+    kept.push(laptop, phone, desk, spare);
+    past = { vaultId: await createRemote(laptop), laptop, phone };
+    await joinRemote(phone, past.vaultId);
+    await syncAll(laptop, phone);
+    await phone.engine!.stop();
+    merge = { vaultId: await createRemote(desk), desk };
+    const lateDevice = await device(own, user, "Late", { "l.md": "one\n" });
+    const early = await device(own, user, "Early");
+    kept.push(lateDevice, early);
+    late = { vaultId: await createRemote(lateDevice), late: lateDevice, early };
+    await joinRemote(early, late.vaultId);
+    await syncAll(lateDevice, early);
+    await early.engine!.stop();
+
+    const file = await own.backup();
+    await lateDevice.vault.modify(lateDevice.vault.getFileByPath("l.md")!, "two\n");
+    await lateDevice.vault.create("m.md", "after the backup\n");
+    await lateDevice.engine!.syncNow();
+    await laptop.vault.modify(laptop.vault.getFileByPath("a.md")!, "two\n");
+    await laptop.vault.create("b.md", "after the backup\n");
+    await laptop.engine!.syncNow();
+    await desk.vault.modify(desk.vault.getFileByPath("kept.md")!, "edited after the backup\n");
+    await desk.vault.create("new.md", "added after the backup\n");
+    await desk.engine!.syncNow();
+    gone = { vaultId: await createRemote(spare), spare };
+    const shared = await device(own, user, "Spare 2", { "k.md": "made with the keyring after the backup\n" });
+    kept.push(shared);
+    const seen = new MemoryKeyringVersionStore();
+    const made = await connectNewVault({
+      vault: shared.vault, api: shared.account.api, account: shared.account, state: shared.state, deviceName: shared.name,
+      options: ALL_ON, name: "Shared notes", keyring: await Keyring.load(shared.account.api, shared.account, seen), keyringSeen: seen, ...fast,
+    });
+    shared.engine = made.engine;
+    goneShared = { vaultId: made.vaultId, device: shared, seen };
+    for (const d of kept) await d.engine?.stop();
+    await own.restore(file);
+  });
+  afterAll(async () => {
+    for (const d of kept) await d.engine?.stop();
+    await own.stop();
+  });
+
+  it("restore detection only fires for a cursor past the head", async () => {
+    const { vaultId, laptop, phone } = past;
+    const log: string[] = [];
+    await relogin(laptop, logging(log));
+    const files = await snapshot(laptop.adapter);
+    const head = (await laptop.account.api.changes(vaultId, 0)).headSeq;
+    expect((await laptop.state.load(vaultId))!.cursor).toBeGreaterThan(head);
+    const restored = await restart(laptop, vaultId);
+    expect(restored.status).toMatchObject({ state: "restored", restoredBy: "changes", errors: [{ path: "", message: RESTORED }] });
+    // It stopped: nothing is uploaded or changed here, also after an edit.
+    await laptop.vault.create("c.md", "while restored\n");
+    await restored.syncNow();
+    expect(restored.status.state).toBe("restored");
+    expect(writesIn(log)).toEqual([]);
+    expect(await snapshot(laptop.adapter)).toEqual({ ...files, "c.md": "while restored\n" });
+    expect((await laptop.account.api.changes(vaultId, 0)).headSeq).toBe(head);
+
+    // A device that never passed the backup syncs on.
+    await relogin(phone);
+    const engine = await restart(phone, vaultId);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    await phone.vault.create("from the phone.md", "after the restore\n");
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+
+    // So does a new device.
+    const tablet = await device(own, user, "Tablet");
+    kept.push(tablet);
+    await joinRemote(tablet, vaultId);
+    await tablet.engine!.syncNow();
+    expect(tablet.engine!.status.state).toBe("idle");
+    expect(await text(tablet, "a.md")).toBe("one\n");
+    expect(await text(tablet, "from the phone.md")).toBe("after the restore\n");
+
+    // And a vault created after the restore, past the old heads.
+    const fresh = await device(own, user, "Fresh", { "1.md": "1\n", "2.md": "2\n", "3.md": "3\n", "4.md": "4\n" });
+    kept.push(fresh);
+    await createRemote(fresh);
+    await fresh.vault.create("5.md", "5\n");
+    await fresh.engine!.syncNow();
+    expect(fresh.engine!.status.state).toBe("idle");
+  });
+
+  it("a device back after others pushed past its cursor is told of the restore", async () => {
+    const { vaultId, late: away, early } = late;
+    const cursor = (await away.state.load(vaultId))!.cursor;
+    // The early device never passed the backup: it syncs on and pushes the
+    // head past the late device's cursor.
+    await relogin(early);
+    const engine = await restart(early, vaultId);
+    for (let i = 0; i < 4; i++) await early.vault.create(`early ${i}.md`, `${i}\n`);
+    await engine.syncNow();
+    expect(engine.status.state).toBe("idle");
+    expect((await early.account.api.changes(vaultId, 0)).headSeq).toBeGreaterThan(cursor);
+
+    const log: string[] = [];
+    await relogin(away, logging(log));
+    const files = await snapshot(away.adapter);
+    const restored = await restart(away, vaultId);
+    expect(restored.status).toMatchObject({ state: "restored", restoredBy: "changes", errors: [{ path: "", message: RESTORED }] });
+    expect(writesIn(log)).toEqual([]);
+    expect(await snapshot(away.adapter)).toEqual(files);
+    // Starting again finds it restored again.
+    await restored.stop();
+    const again = await restart(away, vaultId);
+    expect(again.status.state).toBe("restored");
+  });
+
+  it("reconnect merges without overwriting local files", async () => {
+    const { vaultId, desk } = merge;
+    // Another device changes the restored vault meanwhile.
+    const tablet = await device(own, user, "Tablet 2");
+    kept.push(tablet);
+    await joinRemote(tablet, vaultId);
+    expect(await text(tablet, "kept.md")).toBe("before the backup\n");
+    await tablet.vault.modify(tablet.vault.getFileByPath("kept.md")!, "the tablet's version\n");
+    await tablet.engine!.syncNow();
+
+    await relogin(desk);
+    const restored = await restart(desk, vaultId);
+    expect(restored.status.state).toBe("restored");
+    await restored.stop();
+    const files = await snapshot(desk.adapter);
+
+    let handed: SyncEngine | null = null;
+    await reconnectVault({ ...connectOpts(desk, vaultId), cause: restored.status.restoredBy!, beforeStart: (e) => void (handed = e) });
+    desk.engine = handed!;
+    await desk.engine.syncNow();
+    expect(desk.engine.status.state).toBe("idle");
+    const after = await snapshot(desk.adapter);
+    const all = Object.values(after).join("|");
+    // Every local text is still here; identical files did not get a copy.
+    for (const [path, content] of Object.entries(files)) expect(all, path).toContain(content);
+    expect(all).toContain("the tablet's version\n");
+    expect(Object.keys(after).filter((p) => p.startsWith("same"))).toEqual(["same.md"]);
+    // What the server lacked went up.
+    await tablet.engine!.syncNow();
+    expect(await text(tablet, "new.md")).toBe("added after the backup\n");
+    expect(Object.values(await snapshot(tablet.adapter)).join("|")).toContain("edited after the backup\n");
+
+    // A vault made after the backup is gone, and its state stays as it was.
+    const { vaultId: goneId, spare } = gone;
+    const before = await spare.state.load(goneId);
+    await relogin(spare);
+    const err = await reconnectVault(connectOpts(spare, goneId)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultGoneError);
+    expect((err as Error).message).toBe("This vault is not on the server any more");
+    expect(await spare.state.load(goneId)).toEqual(before);
+
+    // With the keyring the engine shows such a vault as restored, not
+    // removed: the keyring went back too. Reconnecting then finds it gone.
+    const { vaultId: sharedId, device: shared, seen } = goneShared;
+    await relogin(shared);
+    const sharedBefore = await shared.state.load(sharedId);
+    shared.engine = new SyncEngine({
+      vault: shared.vault, api: shared.account.api, account: shared.account, state: shared.state, deviceName: shared.name,
+      options: ALL_ON, vaultId: sharedId, useKeyring: true, keyringSeen: seen, ...fast,
+    });
+    await shared.engine.start();
+    expect(shared.engine.status).toMatchObject({ state: "restored", restoredBy: "keyring", errors: [{ path: "", message: RESTORED }] });
+    const sharedErr = await reconnectVault({
+      ...connectOpts(shared, sharedId), cause: "keyring", useKeyring: true, keyringSeen: seen,
+    }).catch((e: unknown) => e);
+    expect(sharedErr).toBeInstanceOf(VaultGoneError);
+    expect(await shared.state.load(sharedId)).toEqual(sharedBefore);
   });
 });

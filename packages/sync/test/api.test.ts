@@ -14,6 +14,7 @@ import {
   unwrapPreviousKeys,
   wrapPreviousKeys,
 } from "../src/crypto";
+import { createRemoteVault } from "../src/vault-keys";
 import { startServer, type TestServer } from "./helpers/server";
 
 let server: TestServer;
@@ -143,7 +144,31 @@ describe("SyncApi", () => {
     expect(seen).toEqual([["v1", 4], ["v1", 4, "invite-accepted"]]);
   });
 
-  it("after three failed socket upgrades in a row, a revoked session stops reconnecting and reports revoked", async () => {
+  it("ws authenticates with a first message and no token in the URL", async () => {
+    const api = new SyncApi(server.url);
+    api.token = "secret-token";
+    const sockets = stubSockets();
+    const stop = api.subscribe(["v1"], () => {});
+    expect(sockets[0]!.url).toBe(server.url.replace(/^http/, "ws") + "/api/v1/ws");
+    expect(sockets[0]!.sent).toEqual([]);
+    sockets[0]!.open();
+    expect(sockets[0]!.sent.map((m) => JSON.parse(m) as unknown)).toEqual([{ auth: "secret-token" }, { subscribe: ["v1"] }]);
+    stop();
+  });
+
+  it("receives a commit notice after logging in over the socket", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(server.url), "ws@example.com", "a long password", undefined, { name: "x", platform: "test" });
+    const states: SocketState[] = [];
+    const stop = account.api.subscribe(["v1"], () => {}, (s) => states.push(s));
+    const end = Date.now() + 5_000;
+    while (!states.includes("open") && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    // A refused login would close the socket at once.
+    await new Promise((r) => setTimeout(r, 500));
+    expect(states).toEqual(["open"]);
+    stop();
+  });
+
+  it("a revoked session is closed at its socket login: it stops reconnecting and reports revoked", async () => {
     const e = "socket@example.com";
     const { account } = await SyncAccount.signUp(new SyncApi(server.url), e, "a long password", undefined, { name: "x", platform: "test" });
     const other = await SyncAccount.logIn(new SyncApi(server.url), e, "a long password", { name: "y", platform: "test" });
@@ -157,15 +182,55 @@ describe("SyncApi", () => {
       }
     });
     const states: SocketState[] = [];
-    const stop = account.api.subscribe(["v1"], () => {}, (s) => states.push(s), { checkSession: () => account.checkSession() });
+    const stop = account.api.subscribe(["v1"], () => {}, (s) => states.push(s));
     const end = Date.now() + 10_000;
     while (!states.includes("revoked") && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
-    expect(states.at(-1)).toBe("revoked");
-    expect(states.filter((s) => s === "closed")).toHaveLength(3);
-    expect(account.state).toBe("signed-out");
-    await new Promise((r) => setTimeout(r, 2500));
-    expect(upgrades).toBe(3);
+    expect(states).toEqual(["open", "revoked"]);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(upgrades).toBe(1);
     stop();
+  });
+
+  it("after three failed socket upgrades in a row, a revoked session stops reconnecting and reports revoked", async () => {
+    vi.useFakeTimers();
+    const sockets = stubSockets();
+    const states: SocketState[] = [];
+    const api = new SyncApi(server.url);
+    const stop = api.subscribe(["v1"], () => {}, (s) => states.push(s), { checkSession: async () => false });
+    for (const wait of [500, 1000, 0]) {
+      sockets.at(-1)!.onclose!({ code: 1006 });
+      await vi.advanceTimersByTimeAsync(wait);
+    }
+    expect(states).toEqual(["closed", "closed", "closed", "revoked"]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(3);
+    stop();
+    vi.useRealTimers();
+  });
+
+  it("backs off from a socket that keeps closing right after it opens", async () => {
+    vi.useFakeTimers();
+    const sockets = stubSockets();
+    const stop = new SyncApi(server.url).subscribe(["v1"], () => {});
+    const openAndClose = (after: number) => {
+      const ws = sockets.at(-1)!;
+      ws.open();
+      vi.advanceTimersByTime(after);
+      ws.onclose!({ code: 1011 });
+    };
+    openAndClose(0);
+    vi.advanceTimersByTime(500);
+    openAndClose(0);
+    vi.advanceTimersByTime(999);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+    // One that lasted starts over.
+    openAndClose(10_000);
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(4);
+    stop();
+    vi.useRealTimers();
   });
 });
 
@@ -314,14 +379,99 @@ describe("SyncApi request timeouts", () => {
   });
 });
 
+describe("SyncApi admin, sign-up codes and quotas", () => {
+  let own: TestServer;
+  let admin: SyncAccount;
+  beforeAll(async () => {
+    own = await startServer();
+    ({ account: admin } = await SyncAccount.signUp(new SyncApi(own.url), "root@example.com", "admin password", own.setupCode));
+  });
+  afterAll(() => own.stop());
+
+  it("admin calls reach the admin endpoints", async () => {
+    const { account: sam } = await SyncAccount.signUp(new SyncApi(own.url), "sam@example.com", "sam password");
+    await expect(sam.api.adminUsers()).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+    const users = await admin.api.adminUsers();
+    expect(users.map((u) => u.email)).toEqual(["root@example.com", "sam@example.com"]);
+    expect(users[1]).toMatchObject({ id: sam.userId, quotaMB: null, disabled: false, admin: false, ownedBytes: 0 });
+    expect(users[1]!.lastSeen).toBeGreaterThan(0);
+    expect(await admin.api.adminUpdateUser(sam.userId, { quotaMB: 5 })).toMatchObject({ id: sam.userId, quotaMB: 5 });
+    expect(await admin.api.adminUpdateUser(sam.userId, { quotaMB: null })).toMatchObject({ quotaMB: null });
+    await expect(admin.api.adminUpdateUser(admin.userId, { disabled: true })).rejects.toMatchObject({ status: 409, code: "self" });
+
+    expect(await admin.api.adminSettings()).toEqual({
+      signupMode: { value: "open", source: "env" },
+      defaultQuotaMB: { value: 0, source: "env" },
+    });
+    expect((await admin.api.adminUpdateSettings({ signupMode: "invite" })).signupMode).toEqual({ value: "invite", source: "admin" });
+    await expect(SyncAccount.signUp(new SyncApi(own.url), "kim@example.com", "kim password")).rejects.toMatchObject({
+      status: 403,
+      code: "bad_signup_code",
+    });
+    const code = await admin.api.adminCreateSignupCode("for Kim", 3);
+    expect(code.expiresAt - Date.now()).toBeGreaterThan(2.9 * 86_400_000);
+    const unused = await admin.api.adminCreateSignupCode();
+    const { account: kim } = await SyncAccount.signUp(new SyncApi(own.url), "kim@example.com", "kim password", undefined, undefined, {
+      signupCode: code.code.toLowerCase(),
+    });
+    const codes = await admin.api.adminSignupCodes();
+    expect(codes.map((c) => [c.id, c.note, c.usedBy]).sort()).toEqual(
+      [
+        [unused.id, "", null],
+        [code.id, "for Kim", kim.userId],
+      ].sort(),
+    );
+    await admin.api.adminDeleteSignupCode(unused.id);
+    await expect(admin.api.adminDeleteSignupCode(unused.id)).rejects.toMatchObject({ status: 404 });
+    expect((await admin.api.adminUpdateSettings({ signupMode: null })).signupMode).toEqual({ value: "open", source: "env" });
+
+    const report = await admin.api.adminHousekeeping();
+    expect(report).toMatchObject({ versions: 0, tombstones: 0, blobs: 0, invites: 0, bytesFreed: 0 });
+    expect(report.at).toBeGreaterThan(0);
+    const stats = await admin.api.adminStats();
+    expect(stats).toMatchObject({ users: 3, vaults: 0, storedBytes: 0, blobs: 0 });
+    expect(stats.lastHousekeeping).toEqual(report);
+  });
+
+  it("an early quota refusal of a large upload is a quota_exceeded error, not a network error", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), "big@example.com", "big password");
+    await admin.api.adminUpdateUser(account.userId, { quotaMB: 1 });
+    const { vaultId } = await createRemoteVault(account.api, account, "Big");
+    // Far more than the server reads of a body it refuses before reading
+    // (filled, not random: libsodium takes seconds for this many random bytes).
+    const big = new Uint8Array(8 * 1024 * 1024).fill(7);
+    const err = await account.api.putBlob(vaultId, randomId(), big).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SyncApiError);
+    expect(err).toMatchObject({ status: 413, code: "quota_exceeded" });
+    // Under the quota it is stored.
+    expect(await account.api.putBlob(vaultId, randomId(), randomBytes(1000))).toBe(1000);
+  });
+});
+
+/** Replace WebSocket with stand-ins, listed as they are made. */
+function stubSockets(): FakeSocket[] {
+  const sockets: FakeSocket[] = [];
+  vi.stubGlobal("WebSocket", class extends FakeSocket {
+    constructor(url: string) {
+      super(url);
+      sockets.push(this);
+    }
+  });
+  return sockets;
+}
+
 /** A WebSocket stand-in that the test drives. */
 class FakeSocket {
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onclose: ((ev: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
+  sent: string[] = [];
   constructor(readonly url: string) {}
-  send() {}
+  send(data: string) {
+    this.sent.push(data);
+  }
   close() {}
   open() {
     this.onopen?.();

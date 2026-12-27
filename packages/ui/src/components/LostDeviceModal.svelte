@@ -1,13 +1,18 @@
 <script lang="ts">
   import type { DeviceInfo } from "@tessera-notes/sync";
   import type { TesseraApp } from "../app.svelte";
+  import { untrack } from "svelte";
   import { KEYS_UNSAVED } from "../sync/sync-controller.svelte";
 
-  /** Without `device`: the account-level flow, for any lost device. */
-  let { app, device, onclose }: { app: TesseraApp; device?: DeviceInfo; onclose: () => void } = $props();
+  /** Without `device`: the account-level flow, for any lost device.
+   * `currentPassword`: the password just set by a reset with the recovery
+   * words, so it is not asked for again. */
+  let { app, device, currentPassword, onclose }: { app: TesseraApp; device?: DeviceInfo; currentPassword?: string; onclose: () => void } =
+    $props();
   const sync = $derived(app.sync);
 
-  let current = $state("");
+  let current = $state(untrack(() => currentPassword ?? ""));
+  const afterReset = untrack(() => currentPassword !== undefined);
   let next = $state("");
   let repeat = $state("");
   let mismatch = $state(false);
@@ -65,10 +70,14 @@
       {:else}
         <p>This signs out all your other devices, replaces your keys and password, and moves every vault you are in to new keys. Log in again on your other devices with the new password.</p>
         <form class="sync-form" onsubmit={submit}>
-          <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Current password</div></div>
-            <div class="setting-item-control"><input name="currentPassword" type="password" autocomplete="current-password" bind:value={current} required /></div></label>
+          {#if afterReset}
+            <p class="sync-note">Choose a new password once more: replacing your keys needs one that differs from the password you just set.</p>
+          {:else}
+            <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Current password</div></div>
+              <div class="setting-item-control"><input name="currentPassword" type="password" autocomplete="current-password" bind:value={current} required /></div></label>
+          {/if}
           <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">New password</div>
-            <div class="setting-item-description">At least 8 characters, different from the current one.</div></div>
+            <div class="setting-item-description">At least 8 characters, different from the {afterReset ? "one you just set" : "current one"}.</div></div>
             <div class="setting-item-control"><input name="newPassword" type="password" autocomplete="new-password" bind:value={next} required /></div></label>
           <label class="setting-item"><div class="setting-item-info"><div class="setting-item-name">Repeat new password</div>
             {#if mismatch}<div class="setting-item-description sync-mismatch">The new passwords do not match.</div>{/if}</div>

@@ -18,9 +18,12 @@ import {
   InviteAlreadyJoinedError,
   InviteError,
   KeyChangedError,
+  KeyringRollbackError,
   normalizeServerUrl,
   numberedPath,
   readVersion,
+  reconnectVault,
+  recoveryKeyFromWords,
   removeMember,
   revokeInvite,
   safetyCode,
@@ -31,8 +34,14 @@ import {
   sodiumReady,
   transferOwnership,
   TrustError,
+  VaultGoneError,
   verifyListedVaults,
+  QUOTA_EXCEEDED_MESSAGE,
   type Activity,
+  type AdminSettings,
+  type AdminStats,
+  type AdminUser,
+  type AdminUserPatch,
   type ConflictCopy,
   type DeletedEntry,
   type DeviceInfo,
@@ -40,10 +49,14 @@ import {
   type KeyNotice,
   type Keyring,
   type MemberInfo,
+  type NewSignupCode,
   type PublicKeys,
   type RejectedChange,
+  type RestoreCause,
   type Role,
   type SharingAlert,
+  type SignupCodeInfo,
+  type SignupMode,
   type SyncOptions,
   type SyncStatus,
   type VaultKeys,
@@ -53,13 +66,15 @@ import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, markKeyNoticeSeen, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
+import { cleanUpText } from "./admin-text";
 import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, pinNotices, type KeyringSaveResult } from "./keyring-tools";
 
 /** `log-in`: this folder syncs, but no account is signed in on this device
- * (with no system keystore, a session is not kept between starts). */
-export type SyncUiState = SyncStatus["state"] | "off" | "log-in";
+ * (with no system keystore, a session is not kept between starts). `gone`:
+ * reconnecting after a server restore found the vault no longer there. */
+export type SyncUiState = SyncStatus["state"] | "off" | "log-in" | "gone";
 
 export interface RemoteVault {
   id: string;
@@ -148,6 +163,55 @@ export const KEYS_REPLACED_ELSEWHERE = "This device's keys were replaced on anot
 
 export const KEYS_UNSAVED = "Your new keys are in use, but this device could not store them. Try again, or log out and log in with your new password.";
 
+export const SIGNUP_CODE_NEEDED = "This server only takes new accounts with a sign-up code or a vault invite. Enter the sign-up code its admin gave you.";
+
+export const SIGNUP_CODE_REFUSED = "This sign-up code was not accepted. It may have been used already or expired: ask the server's admin for a new one.";
+
+export const WRONG_WORDS = "These recovery words do not match this account.";
+
+/** Asked before reconnecting a vault after a server restore. */
+export const RECONNECT_WARNING =
+  "Only reconnect if you restored this server from a backup yourself. If you did not, the server may be replaying old data, and reconnecting would accept it. A restore also brings back members removed since the backup; remove them again after reconnecting.";
+
+export const VAULT_GONE = new VaultGoneError().message;
+
+/** What a password reset with the recovery words left to tell. */
+export interface ResetResult {
+  lostNextKeyProtection: boolean;
+  nextKeyWithoutRecoveryCopy: boolean;
+}
+
+/** The notes to show after a reset, if any. */
+export function resetNotes(r: ResetResult): string[] {
+  const out: string[] = [];
+  if (r.lostNextKeyProtection) {
+    out.push(
+      "Your password is reset. Lost-device protection for your existing vaults is gone; members can confirm your keys by safety code if you ever lose a device.",
+    );
+  }
+  if (r.nextKeyWithoutRecoveryCopy) {
+    out.push("Your password is reset. Protection for a lost device was set up without a recovery copy; reset again with your words later to add one.");
+  }
+  return out;
+}
+
+/** The 24 words as typed or pasted: one line or several, numbered or not. */
+export function recoveryWordsOf(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[\s,;]+/)
+    .map((t) => t.replace(/^\(?\d+[.):]*/, ""))
+    .filter((t) => t.length > 0);
+}
+
+/** The server admin section's data, loaded afresh after each action. */
+export interface AdminView {
+  users: AdminUser[];
+  settings: AdminSettings;
+  codes: SignupCodeInfo[];
+  stats: AdminStats;
+}
+
 /** Plain-language messages for server error codes. */
 export function describeError(e: unknown): string {
   if (e instanceof SyncApiError) {
@@ -168,6 +232,20 @@ export function describeError(e: unknown): string {
         return "This device was signed out. Log in again.";
       case "bad_request":
         return "The server did not accept the request.";
+      case "bad_signup_code":
+        return SIGNUP_CODE_NEEDED;
+      case "account_disabled":
+        return "This account is disabled on this server. Ask the server's admin.";
+      case "forbidden":
+        return "Only the server's admins can do this.";
+      case "self":
+        return "You cannot disable your own account.";
+      case "last_admin":
+        return "The server needs at least one admin: make someone else an admin first.";
+      case "quota_exceeded":
+        return QUOTA_EXCEEDED_MESSAGE;
+      case "bad_reset_token":
+        return "The reset took too long. Start again.";
     }
     return `The sync server answered with an error (${e.code}).`;
   }
@@ -218,6 +296,27 @@ export class SyncController {
   keysUnsaved = $state(false);
   /** Whether sync ran before the replacement whose save failed. */
   private restartUnsaved = false;
+  /** The server says this account is an admin: Sync settings shows the
+   * "Server admin" section. */
+  isAdmin = $state(false);
+  /** The admin section's data; null until loaded, and for non-admins. */
+  admin = $state.raw<AdminView | null>(null);
+  /** Why the last admin action or load failed. */
+  adminError = $state<string | null>(null);
+  /** A sign-up code just made: shown once, until dismissed or the next
+   * admin action. The server keeps only its hash. */
+  newSignupCode = $state.raw<NewSignupCode | null>(null);
+  /** What the last "Clean up now" removed. */
+  cleanUpResult = $state<string | null>(null);
+  /** The server asked for a sign-up code: the sign-up form shows its field. */
+  signupCodeNeeded = $state(false);
+  /** Reconnecting after a server restore found the vault gone: Sync
+   * settings offers to upload it as a new vault. */
+  vaultGone = $state(false);
+  /** The cause the last reconnect ran with. */
+  private reconnectCause: RestoreCause | undefined;
+  /** The account whose admin flag is known or being asked. */
+  private adminCheck: { account: SyncAccount | null; done: Promise<void> } | null = null;
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -286,6 +385,7 @@ export class SyncController {
     if (this.account && this.accountState === "signed-out") return "signed-out";
     // Only once a saved session had its chance to be restored.
     if (!this.account && this.connection && this.ready) return "log-in";
+    if (this.vaultGone && this.connection) return "gone";
     if (!this.engine) return "off";
     return this.status.state;
   }
@@ -520,16 +620,30 @@ export class SyncController {
     return new SyncApi(url);
   }
 
-  async signUp(server: string, email: string, password: string, setupCode: string): Promise<void> {
+  /** `signupCode`: for a server that takes new accounts only with one
+   * (`signupCodeNeeded` turns on when it says so). */
+  async signUp(server: string, email: string, password: string, setupCode: string, signupCode = ""): Promise<void> {
     await this.run(async () => {
       if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
-      const { account, recoveryWords } = await SyncAccount.signUp(this.api(server), email, password, setupCode || undefined, this.device);
-      this.account = account;
+      const code = signupCode.trim();
+      let made: Awaited<ReturnType<typeof SyncAccount.signUp>>;
+      try {
+        made = await SyncAccount.signUp(this.api(server), email, password, setupCode || undefined, this.device, code ? { signupCode: code } : {});
+      } catch (e) {
+        if (e instanceof SyncApiError && e.code === "bad_signup_code") {
+          this.signupCodeNeeded = true;
+          throw new Error(code ? SIGNUP_CODE_REFUSED : SIGNUP_CODE_NEEDED, { cause: e });
+        }
+        throw e;
+      }
+      this.signupCodeNeeded = false;
+      this.account = made.account;
       this.accountState = "active";
       this.keyring = null;
-      this.recoveryWords = recoveryWords;
+      this.recoveryWords = made.recoveryWords;
       this.noteAccount();
       await this.persistAccount();
+      await this.refreshAdmin();
     });
   }
 
@@ -547,11 +661,43 @@ export class SyncController {
       this.keysUnsaved = false;
       this.noteAccount();
       await this.persistAccount();
+      await this.refreshAdmin();
       if (this.connection && this.connection.serverUrl === this.account.api.baseUrl) {
         await this.startEngine(this.connection.vaultId);
       }
       this.pinOwnVaults();
     });
+  }
+
+  /** "Forgot password?": set a new password with the 24 recovery words,
+   * which signs out every other device of the account, and log in here
+   * with it. The keys stay the same. Returns what is left to tell, or null
+   * when it failed (`error` says why). */
+  async recover(server: string, email: string, words: string, newPassword: string): Promise<ResetResult | null> {
+    const result = await this.run(async () => {
+      const list = recoveryWordsOf(words);
+      if (list.length !== 24) throw new Error("Enter all 24 recovery words.");
+      try {
+        recoveryKeyFromWords(list);
+      } catch {
+        // A typo or a word not in the list: told like words of another account.
+        throw new Error(WRONG_WORDS);
+      }
+      const account = await SyncAccount.recover(this.api(server), email, list, newPassword, this.device);
+      await this.stopEngine();
+      this.account = account;
+      this.accountState = "active";
+      this.keyring = null;
+      this.foreignKeys = null;
+      this.keysUnsaved = false;
+      this.noteAccount();
+      await this.persistAccount();
+      await this.refreshAdmin();
+      if (this.connection && this.connection.serverUrl === account.api.baseUrl) await this.startEngine(this.connection.vaultId);
+      this.pinOwnVaults();
+      return { lostNextKeyProtection: account.lostNextKeyProtection, nextKeyWithoutRecoveryCopy: account.nextKeyWithoutRecoveryCopy };
+    });
+    return result ?? null;
   }
 
   /** In the background, once signed in: pin this account's own vaults that
@@ -697,6 +843,7 @@ export class SyncController {
 
   private noteAccount() {
     this.nextKeyMissing = !!this.account && !this.account.nextSignHash;
+    void this.refreshAdmin();
   }
 
   /** Register a next key for an account that has none, so that a lost
@@ -820,6 +967,7 @@ export class SyncController {
       this.recoveryWords = null;
       this.foreignKeys = null;
       this.keysUnsaved = false;
+      this.vaultGone = false;
       this.noteAccount();
     });
   }
@@ -896,6 +1044,7 @@ export class SyncController {
       if (this.connection) await this.stateStore.forget(this.connection.vaultId);
       await saveConnection(this.app.vaultPath, null);
       this.connection = null;
+      this.vaultGone = false;
       this.noteAccess();
     });
   }
@@ -915,6 +1064,7 @@ export class SyncController {
    * server cannot be reached. */
   private async startEngine(vaultId: string) {
     await this.stopEngine();
+    this.vaultGone = false;
     const account = this.account!;
     const c = this.connection!;
     const engine = new SyncEngine({
@@ -1354,6 +1504,220 @@ export class SyncController {
     } else if (text !== null) await vault.create(path, text);
     else await vault.createBinary(path, bufferOf(bytes));
     return path;
+  }
+
+  // ----- a server restored from a backup -----
+
+  /** Reconnect this folder's vault after its server went back to a backup
+   * (`state: "restored"`), once the user confirmed it (`RECONNECT_WARNING`).
+   * This device's sync state for the vault starts over and the vault
+   * connects as an existing one, which never overwrites a local file. A
+   * vault the server no longer has sets `vaultGone` instead, changing
+   * nothing. */
+  async reconnect(): Promise<void> {
+    const account = this.account;
+    const c = this.connection;
+    if (!account || !c || !this.engine || this.status.state !== "restored") return;
+    let cause = this.status.restoredBy;
+    await this.run(async () => {
+      await this.stopEngine();
+      // The engine's keyring may be one the restore rolled back past.
+      this.keyring = null;
+      const opts = {
+        vault: this.app.vault,
+        api: account.api,
+        account,
+        useKeyring: true,
+        keyringSeen: keyringSeen(account),
+        state: this.stateStore,
+        deviceName: this.device.name,
+        options: c.options ?? DEFAULT_SYNC_OPTIONS,
+        vaultId: c.vaultId,
+        beforeStart: (engine: SyncEngine) => this.adopt(engine, c),
+      };
+      try {
+        try {
+          this.reconnectCause = cause;
+          await reconnectVault({ ...opts, ...(cause && { cause }) });
+        } catch (e) {
+          // The account's keyring went back as well (it pinned a vault made
+          // after the backup, say): its floor on this device starts over too.
+          if (!(e instanceof KeyringRollbackError) || cause === "keyring") throw e;
+          cause = this.reconnectCause = "keyring";
+          await reconnectVault({ ...opts, cause });
+        }
+      } catch (e) {
+        if (e instanceof VaultGoneError) {
+          this.vaultGone = true;
+          return;
+        }
+        // Not reconnected: sync starts again and shows what it finds.
+        if (!this.engine && this.account === account && this.connection === c) await this.startEngine(c.vaultId).catch(() => {});
+        throw e;
+      }
+    });
+  }
+
+  /** A vault reconnecting found gone: create it again on the server from
+   * this folder, under its name. Every file here is uploaded; none is
+   * changed. */
+  async uploadAsNew(): Promise<void> {
+    const account = this.account;
+    const c = this.connection;
+    if (!account || !c || !this.vaultGone) return;
+    await this.run(async () => {
+      // The keyring went back with the server: its floor here starts over.
+      if (this.reconnectCause === "keyring") await keyringSeen(account).clear();
+      this.keyring = null;
+      const keyring = await this.loadKeyring();
+      const options = c.options ?? DEFAULT_SYNC_OPTIONS;
+      await this.stateStore.forget(c.vaultId);
+      await connectNewVault({
+        vault: this.app.vault,
+        api: account.api,
+        account,
+        keyring,
+        keyringSeen: keyringSeen(account),
+        state: this.stateStore,
+        deviceName: this.device.name,
+        options,
+        name: c.vaultName,
+        beforeStart: (engine, vaultId) => {
+          this.vaultGone = false;
+          return this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName: c.vaultName, options });
+        },
+      });
+    });
+  }
+
+  // ----- server admin -----
+
+  /** Ask the server whether the signed-in account is an admin, once per
+   * account (again after a failure). */
+  private refreshAdmin(): Promise<void> {
+    const account = this.account;
+    if (this.adminCheck && this.adminCheck.account === account) return this.adminCheck.done;
+    this.isAdmin = false;
+    this.admin = null;
+    this.adminError = null;
+    this.newSignupCode = null;
+    this.cleanUpResult = null;
+    // Never throws: a failure only leaves the section hidden.
+    const done = account
+      ? Promise.resolve()
+          .then(() => account.api.me())
+          .then(
+          (me) => {
+            if (this.account === account) this.isAdmin = me.isAdmin;
+          },
+          () => {
+            // Asked again at the next chance.
+            if (this.adminCheck?.account === account) this.adminCheck = null;
+          },
+        )
+      : Promise.resolve();
+    this.adminCheck = { account, done };
+    return done;
+  }
+
+  /** Load the admin section's data afresh. */
+  async loadAdmin(): Promise<void> {
+    this.adminError = null;
+    await this.fetchAdmin();
+  }
+
+  private async fetchAdmin(): Promise<void> {
+    const account = this.account;
+    if (!account || !this.isAdmin) {
+      this.admin = null;
+      return;
+    }
+    try {
+      const api = account.api;
+      const [users, settings, codes, stats] = await Promise.all([api.adminUsers(), api.adminSettings(), api.adminSignupCodes(), api.adminStats()]);
+      if (this.account === account) this.admin = { users, settings, codes, stats };
+    } catch (e) {
+      this.adminFailed(account, e);
+    }
+  }
+
+  private adminFailed(account: SyncAccount, e: unknown) {
+    if (this.account !== account) return;
+    if (e instanceof SyncApiError && e.code === "forbidden") {
+      // No longer an admin: the section goes away.
+      this.isAdmin = false;
+      this.admin = null;
+      this.newSignupCode = null;
+      return;
+    }
+    this.adminError = describeError(e);
+  }
+
+  /** Run an admin call, then load the section again, also after a refusal.
+   * A sign-up code shown before is dropped. */
+  private async adminAction(fn: (api: SyncApi) => Promise<void>): Promise<void> {
+    const account = this.account;
+    if (!account || !this.isAdmin) return;
+    this.busy = true;
+    this.adminError = null;
+    this.newSignupCode = null;
+    try {
+      await fn(account.api);
+    } catch (e) {
+      this.adminFailed(account, e);
+    } finally {
+      this.busy = false;
+    }
+    await this.fetchAdmin();
+  }
+
+  /** Who can sign up; null hands it back to the server's configuration. */
+  setSignupMode(mode: SignupMode | null): Promise<void> {
+    return this.adminAction(async (api) => void (await api.adminUpdateSettings({ signupMode: mode })));
+  }
+
+  /** The default storage quota in MB (0 is unlimited); null hands it back
+   * to the server's configuration. */
+  setDefaultQuota(mb: number | null): Promise<void> {
+    return this.adminAction(async (api) => {
+      if (mb !== null && !(Number.isInteger(mb) && mb >= 0)) throw new Error("Enter a whole number of MB, or 0 for unlimited.");
+      await api.adminUpdateSettings({ defaultQuotaMB: mb });
+    });
+  }
+
+  /** Disable or enable an account, set its quota (null: the default), or
+   * make it an admin or not. */
+  setUser(id: string, patch: AdminUserPatch): Promise<void> {
+    return this.adminAction(async (api) => {
+      const q = patch.quotaMB;
+      if (q !== undefined && q !== null && !(Number.isInteger(q) && q >= 0)) throw new Error("Enter a whole number of MB, or leave it empty for the default.");
+      await api.adminUpdateUser(id, patch);
+    });
+  }
+
+  /** Make a sign-up code, shown once in `newSignupCode`. */
+  createSignupCode(note: string, days: number): Promise<void> {
+    return this.adminAction(async (api) => {
+      const made = await api.adminCreateSignupCode(note.trim() || undefined, days);
+      if (this.account?.api === api) this.newSignupCode = made;
+    });
+  }
+
+  dismissSignupCode(): void {
+    this.newSignupCode = null;
+  }
+
+  deleteSignupCode(id: string): Promise<void> {
+    return this.adminAction((api) => api.adminDeleteSignupCode(id));
+  }
+
+  /** "Clean up now": run housekeeping on the server. */
+  cleanUp(): Promise<void> {
+    this.cleanUpResult = null;
+    return this.adminAction(async (api) => {
+      const report = await api.adminHousekeeping();
+      if (this.account?.api === api) this.cleanUpResult = cleanUpText(report);
+    });
   }
 
   // ----- per-device choices -----
