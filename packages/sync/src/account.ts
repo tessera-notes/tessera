@@ -168,6 +168,11 @@ export class SyncAccount {
    * saved yet (`resolvePending`, `replaceKeys`, `recoveryReplace`): shown
    * until `recoveryConfirm` or `forgetPendingRecovery`. */
   pendingRecoveryWords: string[] | null = null;
+  /** New recovery words made here (`recoveryReplace`) whose answer was
+   * lost: the server may or may not have taken them, so they are not shown
+   * as the account's words. `recoveryConfirm` with them tells (or the user
+   * makes new words). Set by `resolvePending` ("unknown"). */
+  unverifiedRecoveryWords: string[] | null = null;
 
   private constructor(
     readonly api: SyncApi,
@@ -502,7 +507,8 @@ export class SyncAccount {
     this.previousKeys = previous;
     this.nextSignHash = request.nextSignHash;
     this.pendingRecoveryWords = recoveryWords;
-    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true }));
+    // Best effort: the server took them, and this session shows them anyway.
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true })).catch(() => {});
     return { recoveryWords, old };
   }
 
@@ -526,8 +532,10 @@ export class SyncAccount {
    * account after "adopted". For a key replacement, `/me` says which keys
    * the server holds: the new ones adopt it, others drop it (not taken, or
    * replaced again since). Without an answer one not answered stays for
-   * later ("unknown"). New words for the same keys cannot be checked so: they
-   * stay shown, and `recoveryConfirm` tells whether they work. Once `/me`
+   * later ("unknown"). New words for the same keys whose answer was lost
+   * cannot be checked so: they are kept, as `unverifiedRecoveryWords`
+   * ("unknown"), never as the account's words, until `recoveryConfirm`
+   * with them tells whether they work. Once `/me`
    * says the current words are confirmed, nothing is left to show. */
   async resolvePending(secrets: SecretStore): Promise<PendingResolution> {
     const p = await this.readPending(secrets);
@@ -563,6 +571,13 @@ export class SyncAccount {
       this.pendingRecoveryWords = null;
       return "none";
     }
+    if (!p.adopted) {
+      // New words whose answer was lost: maybe the account's, maybe not.
+      this.pendingRecoveryWords = null;
+      this.unverifiedRecoveryWords = p.recoveryWords;
+      return "unknown";
+    }
+    this.unverifiedRecoveryWords = null;
     this.pendingRecoveryWords = p.recoveryWords;
     return "adopted";
   }
@@ -571,6 +586,7 @@ export class SyncAccount {
    * shown again): forget them on this device only. */
   async forgetPendingRecovery(secrets: SecretStore): Promise<void> {
     this.pendingRecoveryWords = null;
+    this.unverifiedRecoveryWords = null;
     await secrets.delete(PENDING_RECOVERY_SECRET);
   }
 
@@ -627,7 +643,8 @@ export class SyncAccount {
       throw e;
     }
     this.pendingRecoveryWords = copies.recoveryWords;
-    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true }));
+    // Best effort: the server took them, and this session shows them anyway.
+    await secrets?.set(PENDING_RECOVERY_SECRET, JSON.stringify({ ...pending, adopted: true })).catch(() => {});
     return copies.recoveryWords;
   }
 
@@ -641,6 +658,10 @@ export class SyncAccount {
     }
     this.api.token = null;
     this.state = "signed-out";
+    this.pendingRecoveryWords = null;
+    this.unverifiedRecoveryWords = null;
     await secrets.delete(ACCOUNT_SECRET);
+    // The pending words and keys are this account's secrets too.
+    await secrets.delete(PENDING_RECOVERY_SECRET);
   }
 }

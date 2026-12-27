@@ -210,6 +210,14 @@ function restoreCause(e: unknown): RestoreCause | null {
   return null;
 }
 
+/** A file a restore lost on the server (version 0, see
+ * `recoverAfterRestore`): what this device synced of it is no base. Another
+ * device may put back an older version under the same id, so a remote
+ * change counts as changed on both sides (merged from nothing, or a
+ * conflict copy, unless it is the same content), and a remote deletion
+ * leaves the file to be uploaded again. */
+const untrusted = (e: SyncedFile) => e.version === 0;
+
 /** A restore of the server showed in the middle of a cycle: the cycle ends,
  * and the next one recovers from it (or stops) before anything else. */
 class RestoredMidCycleError extends Error {
@@ -1136,13 +1144,22 @@ export class SyncEngine {
     for (const [id, e] of Object.entries(this.st.files)) {
       const ch = atFrom.get(id);
       if (!ch) {
-        // Made after the backup: what this device holds goes up again.
+        // Made after the backup: what this device holds goes up again. What
+        // it last synced is no merge base any more: another device may put
+        // back an older version under the same id (see `untrusted`).
         if (e.deleted || e.absent) continue;
-        files[id] = { ...e, version: 0 };
+        const entry: SyncedFile = { ...e, version: 0 };
+        delete entry.base;
+        files[id] = entry;
         continue;
       }
-      // Newer than what this device saw: nothing of this device's was lost.
+      // Newer than what this device has: only a change it never applied (not
+      // reached yet, failed, or rejected) can be that. One it applied would
+      // mean the server's history is not the one this device saw.
       if (ch.version > e.version) {
+        const unapplied =
+          ch.seq > this.st.cursor || (this.st.failed ?? []).includes(ch.seq) || this.rejected.some((r) => r.seq === ch.seq);
+        if (!unapplied) throw new ServerRestoredError("changes");
         files[id] = e;
         continue;
       }
@@ -1165,7 +1182,10 @@ export class SyncEngine {
         files[id] = e;
         continue;
       }
-      if (meta.kind !== e.kind) throw new ServerRestoredError("changes");
+      // The version this device synced, with other content (or kind, path,
+      // or deletion): not the history this device saw. Committing over it
+      // could lose it, so the manual Reconnect decides.
+      if (ch.version === e.version || meta.kind !== e.kind) throw new ServerRestoredError("changes");
       // The restored server's version, checked as any change, with its
       // content as the merge base for text.
       let verified;
@@ -1377,7 +1397,7 @@ export class SyncEngine {
       const lp = this.localPathOf(ch.fileId);
       const here = await this.readLocal(lp);
       if (here && here.kind === "file") {
-        const ownText = here.sha !== synced.sha256 && (ch.deleted || here.sha !== meta.sha256);
+        const ownText = (untrusted(synced) || here.sha !== synced.sha256) && (ch.deleted || here.sha !== meta.sha256);
         if (ownText) await this.keepLocalOnly(lp);
         // Moved here, with text the server has (synced, or the incoming one).
         else if (lp !== synced.path) await this.deleteLocal(lp);
@@ -1394,7 +1414,7 @@ export class SyncEngine {
       if (owner !== undefined && owner !== ch.fileId) continue;
       const here = await this.readLocal(p);
       if (!here || here.kind !== "file") continue;
-      if (synced && here.sha === synced.sha256) continue;
+      if (synced && !untrusted(synced) && here.sha === synced.sha256) continue;
       if (!ch.deleted && here.sha === meta.sha256) continue;
       await this.keepLocalOnly(p);
     }
@@ -1527,7 +1547,8 @@ export class SyncEngine {
     const local = await this.readLocal(lp);
     // A reader's own text was already kept aside: what is left is synced.
     const changedHere =
-      this.k.role !== "reader" && (lp !== prev.path || (local && local.kind === "file" && local.sha !== prev.sha256));
+      this.k.role !== "reader" &&
+      (lp !== prev.path || (local && local.kind === "file" && (untrusted(prev) || local.sha !== prev.sha256)));
     if (local && changedHere) {
       // Local edit wins over a remote delete: keep the file, upload it again.
       this.st.files[ch.fileId] = { ...prev, version: ch.version, deleted: true };
@@ -1621,7 +1642,7 @@ export class SyncEngine {
       await this.moveLocal(lp, out);
       this.log("rename", out);
     }
-    const changedHere = prev.deleted || local.sha !== prev.sha256;
+    const changedHere = prev.deleted || untrusted(prev) || local.sha !== prev.sha256;
     if (!changedHere) {
       if (local.sha !== remoteSha) {
         await this.writeLocal(out, content, remoteText);

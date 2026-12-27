@@ -729,6 +729,54 @@ describe("SyncAccount recovery words", () => {
     expect(hex(later.keys.signPublic)).toBe(hex(other.keys.signPublic));
   });
 
+  it("new words whose answer was lost stay unverified until confirmed", async () => {
+    const e = email();
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), e, "pw unverified", undefined, laptop);
+    const secrets = new MemorySecretStore();
+    await account.save(secrets);
+    // The server takes the new words, but its answer is lost.
+    const dropping: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (String(input).endsWith("/auth/recovery/replace")) throw new TypeError("fetch failed");
+      return res;
+    };
+    const lossy = (await SyncAccount.restore(new SyncApi(own.url, dropping), secrets))!;
+    await expect(lossy.recoveryReplace("pw unverified", secrets)).rejects.toMatchObject({ code: "network" });
+    const next = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(await next.resolvePending(secrets)).toBe("unknown");
+    // Never shown as the account's words.
+    expect(next.pendingRecoveryWords).toBeNull();
+    const words = next.unverifiedRecoveryWords!;
+    expect(words).toHaveLength(24);
+    await next.recoveryConfirm(words, secrets);
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+    expect(next.unverifiedRecoveryWords).toBeNull();
+
+    // Words the server never got are refused when confirmed, and forgotten.
+    const unsent: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/auth/recovery/replace")) throw new TypeError("fetch failed");
+      return fetch(input, init);
+    };
+    const offline = (await SyncAccount.restore(new SyncApi(own.url, unsent), secrets))!;
+    await expect(offline.recoveryReplace("pw unverified", secrets)).rejects.toMatchObject({ code: "network" });
+    const later = (await SyncAccount.restore(new SyncApi(own.url), secrets))!;
+    expect(await later.resolvePending(secrets)).toBe("unknown");
+    await expect(later.recoveryConfirm(later.unverifiedRecoveryWords!, secrets)).rejects.toMatchObject({ code: "recovery_changed" });
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(false);
+    expect(later.unverifiedRecoveryWords).toBeNull();
+  });
+
+  it("logging out forgets the pending words and keys", async () => {
+    const { account } = await SyncAccount.signUp(new SyncApi(own.url), email(), "pw out", undefined, laptop);
+    const secrets = new MemorySecretStore();
+    await account.save(secrets);
+    await account.replaceKeys("pw out", "pw out new", undefined, secrets);
+    expect(secrets.values.has(PENDING_RECOVERY_SECRET)).toBe(true);
+    await account.logOut(secrets);
+    expect(secrets.values.size).toBe(0);
+    expect(account.pendingRecoveryWords).toBeNull();
+  });
+
   it("new recovery words void the old ones", async () => {
     const e = email();
     const { account, recoveryWords: first } = await SyncAccount.signUp(new SyncApi(own.url), e, "pw words", undefined, laptop);

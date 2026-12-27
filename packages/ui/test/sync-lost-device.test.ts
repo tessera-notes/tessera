@@ -455,6 +455,24 @@ describe("SyncController with a server", () => {
     expect(again.sync.uiState).toBe("idle");
   });
 
+  test("new recovery words whose answer was lost show as unverified, never as the account's", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    const dropping: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      if (String(input).endsWith("/auth/recovery/replace")) throw new TypeError("fetch failed");
+      return res;
+    };
+    const lossy = (await SyncAccount.restore(new SyncApi(server.url, dropping), a.secrets))!;
+    await expect(lossy.recoveryReplace("first password long", a.secrets)).rejects.toMatchObject({ code: "network" });
+    a.sync.dispose();
+    const again = await appFor("owner", a.secrets, a.app.vaultPath);
+    expect(again.sync.recoveryWords).toBeNull();
+    expect(again.sync.unverifiedRecoveryWords).toHaveLength(24);
+    await again.sync.logOut();
+    expect(again.sync.unverifiedRecoveryWords).toBeNull();
+    expect(await a.secrets.get(PENDING_RECOVERY_SECRET)).toBeNull();
+  });
+
   test("a failed save of the new keys stops there, and Try again saves them and finishes", { timeout: 60_000 }, async () => {
     const a = await ownerApp("owner", "first password long");
     // An owned vault this folder does not sync, made on the lost device.

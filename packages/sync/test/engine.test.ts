@@ -3201,6 +3201,77 @@ describe("SyncEngine recovers after a server restore", () => {
     for (const d of [laptop, phone]) expect(await snapshot(d.adapter)).toEqual({ "n.md": "laptop line\nbase\nphone line\n" });
   });
 
+  it("a stale re-upload of a file made after the backup never overwrites newer local text", async () => {
+    const laptop = await newDevice("Laptop", { "k.md": "keep\n" });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    const file = await own.backup();
+    // Made after the backup; the phone gets the first versions only.
+    await laptop.vault.create("b.md", "v1\n");
+    await laptop.vault.create("c.md", "c1\n");
+    await syncAll(laptop, phone);
+    await stopAll(phone);
+    await edit(laptop, "b.md", "v1\nv2 only on the laptop\n");
+    await edit(laptop, "c.md", "c1\nc2 only on the laptop\n");
+    await laptop.engine!.syncNow();
+    await stopAll(laptop);
+    await own.restore(file);
+
+    // The phone puts back its older versions under the same ids, then
+    // deletes one of them.
+    await relogin(phone);
+    await restart(phone, vaultId);
+    await phone.vault.delete(phone.vault.getFileByPath("c.md")!);
+    await phone.engine!.syncNow();
+    await relogin(laptop);
+    await restart(laptop, vaultId);
+    await syncAll(laptop, phone, laptop);
+    for (const d of [laptop, phone]) {
+      const all = Object.values(await snapshot(d.adapter)).join("|");
+      expect(all, d.name).toContain("v2 only on the laptop");
+      expect(all, d.name).toContain("c2 only on the laptop");
+    }
+  });
+
+  it("a restored history that differs from what this device saw keeps the manual path", async () => {
+    const laptop = await newDevice("Laptop", { "f.md": "one\n", "g.md": "g\n" });
+    const vaultId = await createRemote(laptop);
+    await edit(laptop, "g.md", "g\ntwo\n");
+    await laptop.engine!.syncNow();
+    const file = await own.backup();
+    await laptop.vault.create("after.md", "after the backup\n");
+    await laptop.engine!.syncNow();
+    await stopAll(laptop);
+    await own.restore(file);
+    const saved = (await laptop.state.load(vaultId))!;
+    const idOf = (p: string) => Object.entries(saved.files).find(([, f]) => f.path === p)![0];
+    const tampered = (change: (st: VaultSyncState) => void) => {
+      const st = structuredClone(saved);
+      change(st);
+      return st;
+    };
+    const cases: [string, VaultSyncState][] = [
+      // The version this device synced, with other content.
+      ["same version", tampered((st) => void (st.files[idOf("f.md")]!.sha256 = b64u(sha256(te.encode("other\n")))))],
+      // A version it applied (its seq is below the cursor), which it does not have.
+      ["newer", tampered((st) => void (st.files[idOf("g.md")]!.version = 1))],
+    ];
+    for (const [what, st] of cases) {
+      await laptop.state.save(st);
+      const log: string[] = [];
+      await relogin(laptop, logging(log));
+      const files = await snapshot(laptop.adapter);
+      const engine = await restart(laptop, vaultId);
+      expect(engine.status, what).toMatchObject({ state: "restored", restoredBy: "changes" });
+      expect(writesIn(log), what).toEqual([]);
+      expect(await snapshot(laptop.adapter), what).toEqual(files);
+      expect((await laptop.state.load(vaultId))!.files, what).toEqual(st.files);
+      await stopAll(laptop);
+    }
+  });
+
   it("membership rollback keeps the manual path", async () => {
     const laptop = await newDevice("Laptop", { "m.md": "mine\n" });
     const vaultId = await createRemote(laptop);

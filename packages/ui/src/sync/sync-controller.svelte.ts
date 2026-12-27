@@ -267,6 +267,10 @@ export class SyncController {
   rejected = $state.raw<RejectedChange[]>([]);
   /** Shown once after sign-up until the user confirms they saved them. */
   recoveryWords = $state.raw<string[] | null>(null);
+  /** New recovery words made on this device whose answer was lost: the
+   * server may not have taken them, so they are never shown as the
+   * account's words; confirming them (typed in) tells whether they work. */
+  unverifiedRecoveryWords = $state.raw<string[] | null>(null);
   serverUrl = $state("");
   busy = $state(false);
   error = $state<string | null>(null);
@@ -419,12 +423,14 @@ export class SyncController {
         // A key replacement or new recovery words whose answer was lost:
         // taken by the server, they are this account's now, and the words
         // show until confirmed.
-        if (restored && (await restored.resolvePending(this.secrets).catch(() => "unknown")) === "adopted") {
+        const pending = restored ? await restored.resolvePending(this.secrets).catch(() => "unknown" as const) : "none";
+        if (restored && pending === "adopted") {
           // Kept pending until confirmed: a failed save takes them again
           // on the next start.
           await restored.save(this.secrets).catch(() => {});
           this.recoveryWords = restored.pendingRecoveryWords;
         }
+        this.unverifiedRecoveryWords = restored?.unverifiedRecoveryWords ?? null;
         this.account = restored && (await this.withServerKeys(restored));
         if (restored && !this.account) this.error = KEYS_REPLACED_ELSEWHERE;
         this.noteAccount();
@@ -978,6 +984,7 @@ export class SyncController {
       this.account = null;
       this.keyring = null;
       this.recoveryWords = null;
+      this.unverifiedRecoveryWords = null;
       this.foreignKeys = null;
       this.keysUnsaved = false;
       this.vaultGone = false;
