@@ -5,8 +5,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vite
 
 vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memory-idb")).memoryIdb());
 
-import { b64u, newAccount, SyncAccount, SyncApi } from "@tessera-notes/sync";
-import { resetNotes, WRONG_WORDS, type SyncController } from "../src/sync/sync-controller.svelte";
+import { b64u, newAccount, SyncAccount, SyncApi, SyncApiError } from "@tessera-notes/sync";
+import { describeError, resetNotes, WRONG_WORDS, type SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { appFor, nextEmail } from "./helpers/app";
 
@@ -92,6 +92,10 @@ describe("forgot password", () => {
     expect(b.sync.recoveryWords).toHaveLength(24);
     expect(b64u(b.sync.account!.keys.signPublic)).not.toBe(keys);
     await SyncAccount.logIn(new SyncApi(server.url), email, "third password long", device);
+  });
+
+  test("a reset token that ran out says to start again", () => {
+    expect(describeError(new SyncApiError(401, "bad_reset_token"))).toBe("The reset took too long. Start again.");
   });
 
   test("the notes after a reset", () => {

@@ -244,6 +244,8 @@ export function describeError(e: unknown): string {
         return "The server needs at least one admin: make someone else an admin first.";
       case "quota_exceeded":
         return QUOTA_EXCEEDED_MESSAGE;
+      case "bad_reset_token":
+        return "The reset took too long. Start again.";
     }
     return `The sync server answered with an error (${e.code}).`;
   }
