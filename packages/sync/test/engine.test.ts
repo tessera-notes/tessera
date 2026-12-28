@@ -3352,6 +3352,54 @@ describe("SyncEngine recovers after a server restore", () => {
     expect(await text(phone, "r.md")).toBe("one\nafter the backup\nwhile away\n");
   });
 
+  it("a device that saw only a chain change past the backup is offered Reconnect when the change is done again", async () => {
+    const laptop = await newDevice("Laptop", { "s.md": "one\n" });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    const member = await newAccountUser(own, "member");
+    await addMember(laptop.account, vaultId, (await loadVaultKeys(laptop.account.api, laptop.account, vaultId)).epochs, member, "editor");
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    await stopAll(laptop, phone);
+    const file = await own.backup();
+    // After the backup only the chain changes (version 3), and the phone
+    // verifies it; no file changes, so the restore loses nothing it saw.
+    await appendRecord(laptop.account, vaultId, "role", memberOf(member), "reader");
+    await restart(phone, vaultId);
+    expect((await phone.state.load(vaultId))!.chainHead!.membershipVersion).toBe(3);
+    await stopAll(phone);
+    await own.restore(file);
+
+    // The laptop's owner does the change again in another way.
+    await relogin(laptop);
+    await restart(laptop, vaultId);
+    const removed = await appendRecord(laptop.account, vaultId, "remove", memberOf(member), "editor");
+    await rotate(laptop.account, vaultId, 2, removed, [memberOf(laptop.account)]);
+    await laptop.engine!.syncNow();
+
+    // The phone wrote while away; back, it stops as restored, and so it does
+    // again after a restart.
+    await edit(phone, "s.md", "one\nwhile away\n");
+    await relogin(phone);
+    const files = await snapshot(phone.adapter);
+    for (let i = 0; i < 2; i++) {
+      const engine = await restart(phone, vaultId);
+      expect(engine.status, `start ${i}`).toMatchObject({ state: "restored", restoredBy: "chain", errors: [{ path: "", message: RESTORED }] });
+      expect(await snapshot(phone.adapter)).toEqual(files);
+      await stopAll(phone);
+    }
+
+    let handed: SyncEngine | null = null;
+    await reconnectVault({
+      vault: phone.vault, api: phone.account.api, account: phone.account, state: phone.state, deviceName: phone.name,
+      options: ALL_ON, vaultId, ...fast, cause: "chain", beforeStart: (e) => void (handed = e),
+    });
+    phone.engine = handed!;
+    await syncAll(phone, laptop);
+    expect(phone.engine.status).toMatchObject({ state: "idle", errors: [] });
+    expect(await text(laptop, "s.md")).toBe("one\nwhile away\n");
+  });
+
   it("a chain fork no restore explains keeps its alarm", async () => {
     const laptop = await newDevice("Laptop", { "f.md": "one\n" });
     const vaultId = await createRemote(laptop);

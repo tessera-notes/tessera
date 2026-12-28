@@ -713,18 +713,21 @@ export class SyncEngine {
     try {
       // Before anything else: nothing is written to a server that went back,
       // unless what it lost is put back first (and the keys did not go back).
-      const restore = await this.checkNotRestored();
+      const { restore, listed, res } = await this.checkNotRestored();
       try {
         await this.refreshKeys();
       } catch (e) {
-        // A restore since this state synced, back below what this device
-        // saw, explains a chain that forks from the one seen: an owner
-        // device did a membership change again on the restored server
-        // (spec 5.3). The manual Reconnect decides, with its warning.
-        // Without such a restore a fork keeps its alarm.
-        if (restore && e instanceof ChainForkError) throw new ServerRestoredError("chain");
+        // A restore listed since this state's generation explains a chain
+        // that forks from the one seen: an owner device did a membership
+        // change again on the restored server (spec 5.3). The manual
+        // Reconnect decides, with its warning. Without a listed restore a
+        // fork keeps its alarm.
+        if (listed && e instanceof ChainForkError) throw new ServerRestoredError("chain");
         throw e;
       }
+      // Only once the keys passed: a fork a restore explains still shows as
+      // one after a restart.
+      if (!restore && res) await this.adoptGeneration(res);
       if (restore) await this.recoverAfterRestore(restore);
       await this.followKeyChange();
       await this.ownerDuties();
@@ -1034,9 +1037,16 @@ export class SyncEngine {
    * any. A vault the server does not know (404) is the vault of a removed
    * member, unless the keyring went back too: a vault created after the
    * backup the server was restored from, which the keyring pinned. So with a
-   * keyring, that read-only check comes first (`KeyringRollbackError`). */
-  private async checkNotRestored(): Promise<{ from: number; generation: string } | null> {
-    if (this.knownSeq() === 0) return null;
+   * keyring, that read-only check comes first (`KeyringRollbackError`).
+   * `listed`: the answer lists a restore since this state's generation.
+   * `res`: the answer, whose generation the cycle takes once the keys are
+   * loaded, when there is nothing to recover. */
+  private async checkNotRestored(): Promise<{
+    restore: { from: number; generation: string } | null;
+    listed: boolean;
+    res: ChangesResponse | null;
+  }> {
+    if (this.knownSeq() === 0) return { restore: null, listed: false, res: null };
     let res;
     try {
       res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1, this.st.generation));
@@ -1044,12 +1054,13 @@ export class SyncEngine {
       if (e instanceof RemovedError && this.useKeyring) await Keyring.load(this.api, this.account, this.keyringSeen);
       throw e;
     }
+    const listed =
+      res.generation !== undefined &&
+      this.st.generation !== undefined &&
+      res.generation !== this.st.generation &&
+      (res.restores?.length ?? 0) > 0;
     const from = this.restorePoint(res);
-    if (from === null) {
-      await this.adoptGeneration(res);
-      return null;
-    }
-    return { from, generation: res.generation! };
+    return { restore: from === null ? null : { from, generation: res.generation! }, listed, res };
   }
 
   /** Take the server's generation as the one this state syncs with. */
