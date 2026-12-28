@@ -4,7 +4,10 @@
   import Self from "./SplitView.svelte";
   import TabGroupView from "./TabGroupView.svelte";
 
-  let { app, node }: { app: TesseraApp; node: Split } = $props();
+  /** `topRight`: this split touches the window's top right corner, where the
+   * right sidebar toggle and the window buttons sit. */
+  let { app, node, topRight = true }: { app: TesseraApp; node: Split; topRight?: boolean } = $props();
+  const cornerChild = (i: number) => topRight && (node.direction === "vertical" ? i === node.children.length - 1 : i === 0);
   let el: HTMLDivElement | undefined = $state();
 
   /** Drag the divider after child `i` to resize it against the next one. */
@@ -42,9 +45,9 @@
     {/if}
     <div class="workspace-split-child" style:flex-grow={node.sizes[i] ?? 1}>
       {#if child instanceof TabGroup}
-        <TabGroupView {app} group={child} />
+        <TabGroupView {app} group={child} topRight={cornerChild(i)} />
       {:else}
-        <Self {app} node={child} />
+        <Self {app} node={child} topRight={cornerChild(i)} />
       {/if}
     </div>
   {/each}

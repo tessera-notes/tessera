@@ -24,6 +24,12 @@
     ["zk-prefixer", "Unique note creator", "Create notes named with a timestamp."],
   ];
 
+  let frameStyle = $state(app.platform.savedFrameStyle ?? app.platform.frameStyle ?? "hidden");
+  async function changeFrame(style: "hidden" | "native") {
+    frameStyle = style;
+    await app.platform.setFrameStyle?.(style);
+    if (style !== app.platform.frameStyle) app.notice("Restart Tessera to change the window frame.");
+  }
   const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["sync", "Sync"], ["about", "About"]];
   const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
 
@@ -192,6 +198,18 @@
                 {#if ap.accentColor}<button onclick={() => void app.setAppearanceSetting({ accentColor: "" })}>Reset</button>{/if}
               </div>
             </div>
+            {#if app.platform.setFrameStyle && app.platform.windowControls}
+              <div class="setting-item">
+                <div class="setting-item-info"><div class="setting-item-name">Window frame style</div>
+                  <div class="setting-item-description">Hidden draws the window buttons in the tab row. Takes effect after a restart.</div></div>
+                <div class="setting-item-control">
+                  <select class="dropdown" value={frameStyle} onchange={(e) => void changeFrame(e.currentTarget.value as "hidden" | "native")}>
+                    <option value="hidden">Hidden (default)</option>
+                    <option value="native">Native frame</option>
+                  </select>
+                </div>
+              </div>
+            {/if}
             <div class="setting-item setting-item-heading"><div class="setting-item-name">Themes</div></div>
             <div class="setting-item">
               <div class="setting-item-info"><div class="setting-item-name">Theme</div><div class="setting-item-description">Themes installed in {app.vault.configDir}/themes. Obsidian community themes work here.</div></div>

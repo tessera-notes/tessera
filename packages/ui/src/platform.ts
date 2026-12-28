@@ -35,6 +35,21 @@ export interface Platform {
    * "All files access"). `request` shows the system screen and resolves with
    * the answer once the user is back. */
   storageAccess?: { granted(): Promise<boolean>; request(): Promise<boolean> };
+  /** The window frame in use: "hidden" when the app draws the window
+   * buttons in the tab row (Obsidian's default on Linux), "native" for the
+   * system's frame. A change applies after a restart. */
+  readonly frameStyle?: "hidden" | "native";
+  /** The frame chosen in settings, which may differ until the restart. */
+  readonly savedFrameStyle?: "hidden" | "native";
+  setFrameStyle?(style: "hidden" | "native"): Promise<void>;
+  /** The window's own buttons, for a frame the app draws. */
+  windowControls?: {
+    minimize(): void;
+    toggleMaximize(): void;
+    close(): void;
+    isMaximized(): Promise<boolean>;
+    onMaximizedChange(cb: (maximized: boolean) => void): () => void;
+  };
   createAdapter(vaultPath: string): DataAdapter;
   /** URL the renderer can load for a vault file (images, PDFs, media). */
   resourceUrl(vaultPath: string, filePath: string): string;

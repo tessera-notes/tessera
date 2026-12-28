@@ -9,6 +9,7 @@
   import InviteAccept from "./InviteAccept.svelte";
   import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
   import StartPage from "./StartPage.svelte";
+  import WindowControls from "./WindowControls.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
   let { platform }: { platform: Platform } = $props();
@@ -87,6 +88,9 @@
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
+    const hidden = platform.frameStyle === "hidden" && !!platform.windowControls;
+    b.classList.toggle("is-frameless", hidden);
+    b.classList.toggle("is-hidden-frameless", hidden);
     // Appearance values go in a stylesheet placed before themes and snippets, so those can
     // override them (inline styles would win over everything).
     let el = document.getElementById("tessera-appearance") as HTMLStyleElement | null;
@@ -115,5 +119,6 @@
 {:else}
   <StartPage {platform} onOpen={(p, o) => void open(p, o)} onSync={() => remote.start()} {error} />
 {/if}
+<WindowControls {platform} />
 <InviteAccept flow={invites} />
 <RemoteVaultSetup flow={remote} />

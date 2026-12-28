@@ -79,11 +79,14 @@
 
 <div class="app-container">
   <div class="horizontal-main-container">
-    <div class="workspace" class:is-left-sidedock-open={ws.leftOpen}>
+    <div class="workspace" class:is-left-sidedock-open={ws.leftOpen} class:is-right-sidedock-open={ws.rightOpen}>
       {#if !mobile}
         <div class="workspace-ribbon side-dock-ribbon mod-left">
+          <div class="sidebar-toggle-button mod-left" role="button" tabindex="0" aria-label="Toggle left sidebar"
+            onclick={() => (ws.leftOpen = !ws.leftOpen)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (ws.leftOpen = !ws.leftOpen)}>
+            <div class="clickable-icon"><Icon name="panel-left" /></div>
+          </div>
           <div class="side-dock-actions">
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle file explorer" onclick={() => (ws.leftOpen = !ws.leftOpen)}><Icon name="panel-left" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             {#if app.corePluginEnabled("daily-notes")}
               <button class="clickable-icon side-dock-ribbon-action" aria-label="Open today's daily note" onclick={() => app.commands.execute("daily-notes")}><Icon name="calendar-days" /></button>
@@ -93,7 +96,6 @@
             {/if}
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle right sidebar" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
           </div>
           <div class="side-dock-settings">
             <button class="clickable-icon side-dock-ribbon-action" aria-label="Open another vault" onclick={onSwitchVault}><Icon name="vault" /></button>

@@ -15,7 +15,8 @@ body {
 
 body {
   font-family: var(--font-interface);
-  font-size: var(--font-ui-small);
+  font-size: var(--font-ui-medium);
+  line-height: var(--line-height-tight);
   color: var(--text-normal);
   background: var(--background-primary);
   -webkit-font-smoothing: antialiased;
@@ -135,6 +136,7 @@ select.dropdown:focus {
 }
 
 .workspace-ribbon {
+  position: relative;
   width: var(--ribbon-width);
   flex: none;
   background: var(--ribbon-background);
@@ -143,7 +145,84 @@ select.dropdown:focus {
   flex-direction: column;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 0;
+  /* The top corner holds the left sidebar toggle, level with the tab rows. */
+  margin-top: var(--header-height);
+  padding: 8px 4px 12px;
+  color: var(--text-muted);
+}
+
+/* ---------- window frame (drawn by the app on Linux) ---------- */
+
+.titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: calc(var(--header-height) - 1px);
+  z-index: 60;
+  pointer-events: none;
+}
+.titlebar-button-container.mod-right {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  display: flex;
+  background: var(--titlebar-background);
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}
+.titlebar-button {
+  width: 44px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-normal);
+  font-weight: var(--font-bold);
+  cursor: default;
+  -webkit-app-region: no-drag;
+}
+.titlebar-button:hover,
+.titlebar-button:focus-visible {
+  background: var(--background-modifier-hover);
+  outline: none;
+}
+.titlebar-button.mod-close:hover,
+.titlebar-button.mod-close:focus-visible {
+  background: var(--background-modifier-error);
+  color: var(--text-on-accent);
+}
+.sidebar-toggle-button {
+  display: flex;
+  -webkit-app-region: no-drag;
+}
+.sidebar-toggle-button.mod-left {
+  position: absolute;
+  top: calc(-1 * var(--header-height));
+  left: 0;
+  width: var(--ribbon-width);
+  height: calc(var(--header-height) - 1px);
+  padding: 8px 0 7px;
+  justify-content: center;
+}
+.sidebar-toggle-button.mod-right {
+  position: relative;
+  height: calc(var(--header-height) - 1px);
+  padding: 8px 8px 7px 0;
+}
+.is-frameless .workspace-tab-header-container {
+  -webkit-app-region: drag;
+}
+.is-frameless .workspace-tab-header,
+.is-frameless .workspace-tab-header-new-tab,
+.is-frameless .workspace-tab-header-tab-list {
+  -webkit-app-region: no-drag;
+}
+/* Room for the window buttons at the end of the top right tab row. */
+.is-hidden-frameless .workspace:not(.is-right-sidedock-open) .mod-top-right-space > .workspace-tab-header-container,
+.is-hidden-frameless .mod-right-split .workspace-tab-header-container {
+  padding-right: var(--frame-right-space);
 }
 .side-dock-actions,
 .side-dock-settings {
@@ -210,10 +289,11 @@ select.dropdown:focus {
 /* Tabs */
 .workspace-tab-header-container {
   height: var(--header-height);
+  flex: none;
   background: var(--background-secondary);
   display: flex;
-  align-items: flex-end;
-  padding: 0 8px;
+  align-items: stretch;
+  padding: 0 0 0 8px;
   border-bottom: 1px solid var(--divider-color);
 }
 .workspace-tab-header-container-inner {
@@ -222,44 +302,76 @@ select.dropdown:focus {
   gap: 2px;
   overflow-x: auto;
   min-width: 0;
+  flex: 0 1 auto;
 }
 .workspace-tab-header {
+  flex: 0 1 var(--tab-width);
+  width: var(--tab-width);
   max-width: var(--tab-max-width);
-  min-width: 80px;
-  height: 32px;
-  padding: 0 6px 0 12px;
-  border-radius: var(--radius-m) var(--radius-m) 0 0;
-  color: var(--tab-text-color-focused);
+  min-width: 40px;
+  height: calc(var(--header-height) - 6px);
+  padding: 0 4px 4px;
+  border-radius: 10px 10px 0 0;
+  color: var(--tab-text-color);
   cursor: pointer;
   display: flex;
-  align-items: center;
-}
-.workspace-tab-header:hover {
-  background: var(--background-modifier-hover);
+  align-items: flex-end;
 }
 .workspace-tab-header.is-active {
   background: var(--tab-background-active);
   color: var(--tab-text-color-focused-active);
+  box-shadow: 0 0 0 1px var(--tab-outline-color);
 }
 .workspace-tab-header-inner {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 0;
   width: 100%;
   min-width: 0;
+  box-sizing: border-box;
+  height: calc(100% - 1px);
+  padding: 0 3px 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+}
+.workspace-tab-header:not(.is-active):hover .workspace-tab-header-inner {
+  background: var(--background-modifier-hover);
 }
 .workspace-tab-header-inner-title {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: var(--font-ui-small);
+  line-height: var(--line-height-tight);
+}
+.workspace-tab-header.is-active .workspace-tab-header-inner-title {
+  color: var(--text-normal);
 }
 .workspace-tab-header-inner-close-button {
-  opacity: 0.6;
-  padding: 2px;
+  width: 20px;
+  height: 20px;
+  padding: 3px;
+  border-radius: var(--radius-m);
+}
+.workspace-tab-header-new-tab,
+.workspace-tab-header-tab-list {
+  display: flex;
+  align-items: flex-start;
+  padding: 8px 0 6px;
 }
 .workspace-tab-header-new-tab {
-  margin: 0 0 4px 4px;
+  margin: 0 4px 0 8px;
+}
+.workspace-tab-header-tab-list {
+  margin: 0 2px 0 0;
+}
+.workspace-tab-header-new-tab .clickable-icon,
+.workspace-tab-header-tab-list .clickable-icon {
+  padding: 4px;
+}
+.workspace-tab-header-spacer {
+  flex: 1;
 }
 
 /* Views */

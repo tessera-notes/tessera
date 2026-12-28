@@ -141,12 +141,15 @@ const isAccentPair = (o, t) => {
   return ho !== null && ht !== null && ho >= 240 && ho <= 290 && ht >= 150 && ht <= 200;
 };
 
+/** Obsidian keeps empty slots ("??") for user-chosen fonts at the front of its stacks. */
+const norm = (k, v) => (k === "fontFamily" && typeof v === "string" ? v.replace(/"\?\?",\s*/g, "") : v);
+
 function diff(o, t) {
   const out = [];
   for (const k of Object.keys(o)) {
     if (k === "error") continue;
-    const a = o[k];
-    const b = t[k];
+    const a = norm(k, o[k]);
+    const b = norm(k, t[k]);
     const na = px(a);
     const nb = px(b);
     if (na !== null && nb !== null) {
@@ -179,7 +182,11 @@ for (const screen of screens) {
       continue;
     }
     if (!a || !b || a.error || b.error) {
-      report.push(`- **${label}**: ${!a ? "missing in Obsidian" : a.error ? `Obsidian error: ${a.error}` : ""}${!b ? "missing in Tessera" : b.error ? `Tessera error: ${b.error}` : ""}`);
+      const present = a && !a.error ? ["Obsidian", a] : b && !b.error ? ["Tessera", b] : null;
+      const box = present
+        ? ` (${present[0]}: x ${fmt(present[1].x)}, y ${fmt(present[1].y)}, ${fmt(present[1].width)}x${fmt(present[1].height)}, padding ${present[1].paddingTop} ${present[1].paddingRight} ${present[1].paddingBottom} ${present[1].paddingLeft}, color ${present[1].color}, background ${present[1].backgroundColor})`
+        : "";
+      report.push(`- **${label}**: ${!a ? "missing in Obsidian" : a.error ? `Obsidian error: ${a.error}` : ""}${!b ? "missing in Tessera" : b.error ? `Tessera error: ${b.error}` : ""}${box}`);
       clean = false;
       total++;
       continue;
