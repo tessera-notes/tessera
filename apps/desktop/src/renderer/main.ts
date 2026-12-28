@@ -1,7 +1,7 @@
 // Desktop renderer: connects the Tessera UI to the local disk and the Electron main process.
 
 import type { RecentVault, SecretStore } from "@tessera-notes/ui";
-import { startTessera } from "@tessera-notes/ui";
+import { startTessera, VaultExistsError } from "@tessera-notes/ui";
 import { NodeFsAdapter } from "./node-adapter";
 import { electron, env, nodeRequire } from "./node";
 
@@ -35,15 +35,25 @@ ipcRenderer.on("invite:open", (_e, url: unknown) => {
 
 async function main() {
   const hasKeystore = (await ipcRenderer.invoke("secret:available")) as boolean;
-  start(hasKeystore ? secrets : undefined);
+  const version = (await ipcRenderer.invoke("app:version")) as string;
+  start(hasKeystore ? secrets : undefined, version);
 }
 
-function start(secretStore: SecretStore | undefined) {
+function start(secretStore: SecretStore | undefined, appVersion: string) {
   startTessera(document.getElementById("app")!, {
     isMobile: false,
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
     os: "linux",
+    appVersion,
+    documentsPath: () => ipcRenderer.invoke("app:documents") as Promise<string>,
+    pathExists: (p) => ipcRenderer.invoke("fs:exists", p) as Promise<boolean>,
+    createVault: async (parent, name) => {
+      const res = (await ipcRenderer.invoke("vault:create", parent, name)) as { path: string } | { exists: string };
+      if ("exists" in res) throw new VaultExistsError(res.exists);
+      return res.path;
+    },
+    pickParentFolder: () => ipcRenderer.invoke("vault:pick-parent") as Promise<string | null>,
     pickVaultFolder: (opts) => ipcRenderer.invoke("vault:pick", opts?.suggestedName ?? null) as Promise<string | null>,
     createAdapter: (vaultPath) =>
       new NodeFsAdapter(vaultPath, {
