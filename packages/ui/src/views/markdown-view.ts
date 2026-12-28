@@ -37,6 +37,8 @@ export class MarkdownView implements View {
   private readonly inlineTitleEl: HTMLElement;
   private readonly modeButton: HTMLElement;
   private readonly backButton: HTMLElement;
+  /** Escape was pressed while editing the header title. */
+  private titleCancelled = false;
   private readonly forwardButton: HTMLElement;
   private readonly accessEl: HTMLElement;
   /** The shared vault's role allows no editing here (reader, or pending). */
@@ -75,8 +77,10 @@ export class MarkdownView implements View {
         e.preventDefault();
         this.titleEl.blur();
       } else if (e.key === "Escape") {
+        // Cancel: put the name back; the blur that follows must not rename.
         e.preventDefault();
-        this.updateTitle();
+        this.titleCancelled = true;
+        this.titleEl.textContent = this.getDisplayText();
         this.titleEl.blur();
       }
     });
@@ -413,6 +417,11 @@ export class MarkdownView implements View {
   }
 
   private async commitTitle(el: HTMLElement) {
+    if (el === this.titleEl && this.titleCancelled) {
+      this.titleCancelled = false;
+      this.updateTitle();
+      return;
+    }
     const file = this.file;
     const name = el.textContent?.trim() ?? "";
     if (!file || !name || name === file.basename) {

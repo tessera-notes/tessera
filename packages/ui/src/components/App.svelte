@@ -103,6 +103,8 @@
     const hidden = platform.frameStyle === "hidden" && !!platform.windowControls;
     b.classList.toggle("is-frameless", hidden);
     b.classList.toggle("is-hidden-frameless", hidden);
+    // The start page (Obsidian's "starter" screen): its top strip drags the window.
+    b.classList.toggle("starter", !app);
     // Appearance values go in a stylesheet placed before themes and snippets, so those can
     // override them (inline styles would win over everything).
     let el = document.getElementById("tessera-appearance") as HTMLStyleElement | null;

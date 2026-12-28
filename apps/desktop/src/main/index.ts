@@ -64,8 +64,11 @@ function readAppSettings(): AppSettings {
     return {};
   }
 }
-/** The frame chosen at start: a change applies after a restart. */
-const frameStyle = (): "hidden" | "native" => (process.platform === "linux" && readAppSettings().frameStyle !== "native" ? "hidden" : "native");
+/** The frame chosen at start, read once: a change applies after a restart,
+ * and a reload of the window keeps the frame it was opened with. */
+let frameAtStart: "hidden" | "native" | null = null;
+const frameStyle = (): "hidden" | "native" =>
+  (frameAtStart ??= process.platform === "linux" && readAppSettings().frameStyle !== "native" ? "hidden" : "native");
 
 function createWindow(): BrowserWindow {
   const frame = frameStyle();

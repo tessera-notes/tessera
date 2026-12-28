@@ -91,4 +91,15 @@ describe("note header", () => {
     const items = await win.$$eval(".menu .menu-item-title", (els) => els.map((e) => e.textContent));
     for (const item of ["Read", "Source mode", "Copy path", "Reveal file in navigation", "Rename...", "Delete file"]) expect(items).toContain(item);
   });
+
+  test("Escape while editing the header title cancels the rename", async () => {
+    await open("Alpha");
+    await win.click(`${HEADER} .view-header-title`);
+    await win.keyboard.press("Control+a");
+    await win.keyboard.type("Changed");
+    await win.keyboard.press("Escape");
+    await win.click(`.nav-file-title:has-text('Bravo')`);
+    await new Promise((r) => setTimeout(r, 500));
+    expect((await fsp.readdir(vault)).sort()).toEqual(["Alpha.md", "Bravo.md", "Charlie.md"]);
+  });
 });

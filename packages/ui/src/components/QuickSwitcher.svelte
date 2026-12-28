@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { wantsCreateRow } from "../switcher-items";
   import { TFile } from "@tessera-notes/core";
   import type { TesseraApp } from "../app.svelte";
   import { fuzzyMatch } from "../fuzzy";
@@ -43,8 +44,7 @@
         .slice(0, 100)
         .map(({ e }) => ({ kind: "file", ...e }));
       const exact = files.some((f) => f.basename.toLowerCase() === q.trim().toLowerCase());
-      // As Obsidian: Shift+Enter creates; the create row only shows when nothing matches.
-      if (!exact && list.length === 0) list.push({ kind: "create", name: q.trim() });
+      if (wantsCreateRow({ query: q, matches: list.length, exact, mobile: app.platform.isMobile })) list.push({ kind: "create", name: q.trim() });
     }
     return list.map((it, i) => ({ key: it.kind === "file" ? `${it.file.path}|${it.alias ?? ""}` : `create-${i}`, value: it }));
   }

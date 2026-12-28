@@ -177,6 +177,14 @@ select.dropdown:focus {
   z-index: 60;
   pointer-events: none;
 }
+.starter.is-frameless .titlebar {
+  pointer-events: auto;
+  -webkit-app-region: drag;
+}
+/* The recent vaults list starts below that strip. */
+.starter.is-hidden-frameless .start-page-recent {
+  padding-top: var(--header-height);
+}
 .titlebar-button-container.mod-right {
   position: absolute;
   top: 0;
@@ -1323,9 +1331,9 @@ button.start-page-quick {
   background: var(--background-secondary);
 }
 .sidebar-tab-header .workspace-tab-header {
-  flex: none;
+  flex: 0 1 28px;
   width: 28px;
-  min-width: 0;
+  min-width: 20px;
   height: 25px;
   padding: 0;
   justify-content: center;
@@ -2373,4 +2381,18 @@ button.start-page-quick {
 
 .remote-vault-item.is-disabled .setting-item-name {
   color: var(--text-faint);
+}
+
+/* Phone layout as it was before the desktop polish pass (Android gets its own pass). */
+body.is-mobile {
+  font-size: var(--font-ui-small);
+}
+.is-mobile .tree-item-self {
+  align-items: center;
+}
+.is-mobile .modal {
+  max-width: calc(100vw - 32px);
+}
+.is-mobile .vertical-tab-content > .setting-item:not(.setting-item-heading) {
+  padding: 14px 12px;
 }

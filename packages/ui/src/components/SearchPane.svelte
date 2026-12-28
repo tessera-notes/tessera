@@ -20,8 +20,8 @@
 
   // Re-run when the query or vault changes, debounced.
   $effect(() => {
-    const typed = query.trim();
-    const q = typed && matchCase ? `match-case: ${typed}` : typed;
+    const q = query.trim();
+    const caseSensitive = matchCase;
     void app.treeVersion;
     const signal = { aborted: false };
     const timer = setTimeout(async () => {
@@ -34,7 +34,7 @@
       await searchVault(app.vault, app.metadataCache, q, (r) => {
         found.push(r);
         if (found.length % 20 === 0) results = [...found];
-      }, signal);
+      }, signal, { caseSensitive });
       if (!signal.aborted) {
         results = found;
         searching = false;
