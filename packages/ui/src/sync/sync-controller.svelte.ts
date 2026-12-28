@@ -193,6 +193,11 @@ export const OLD_WORDS_STOP = "Your old recovery words will stop working.";
 export const RECOVERY_CHANGED =
   "These are not your current recovery words. Check what you typed, or make new recovery words if they were replaced on another device.";
 
+/** New words just made here ("I saved them") that the server says are not
+ * the account's any more. */
+export const NEW_WORDS_NOT_TAKEN =
+  "The server did not take these new words: new recovery words were made on another device since, so they were forgotten. Type in your current recovery words, or make new ones.";
+
 /** New words made on this device whose answer was lost. */
 export const UNVERIFIED_WORDS =
   "New recovery words were made on this device, but the server may not have taken them. Keep your old recovery words until these are confirmed. To use these, write them down and type them in to check that the server has them, or make new recovery words.";
@@ -878,7 +883,14 @@ export class SyncController {
       this.recoveryConfirmed(true);
       return true;
     } catch (e) {
-      if (this.account === account) this.recoveryError = describeError(e);
+      if (this.account !== account) return false;
+      if (e instanceof SyncApiError && e.code === "recovery_changed") {
+        this.newRecoveryWords = null;
+        this.recoveryConfirmed(false);
+        this.recoveryError = NEW_WORDS_NOT_TAKEN;
+      } else {
+        this.recoveryError = describeError(e);
+      }
       return false;
     } finally {
       this.busy = false;

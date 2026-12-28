@@ -1248,13 +1248,36 @@ describe("accounts and recovery words in the app", () => {
     await expect(new SyncApi(server.url).recoverStart(email, recoveryAuthKey(recoveryKeyFromWords(made.recoveryWords)))).rejects.toMatchObject({
       code: "bad_credentials",
     });
+    /** The texts of every list item on the page, in order. */
+    const listed = async () => (await a.win.locator("li").allTextContents()).map((t) => t.trim()).join(" ");
+    expect(await listed()).toContain(fresh.join(" "));
+
+    // Another device makes new words before these are saved: "I saved
+    // them" is refused, the words go, and the start options come back.
+    const elsewhere = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" });
+    await elsewhere.recoveryReplace("e2e password long");
+    await a.win.click(".sync-recovery-reminder button:has-text('I saved them')");
+    await a.win.waitForSelector(".sync-recovery-reminder .sync-error:has-text('The server did not take these new words')");
+    await a.win.waitForSelector(`${reminder} button:has-text('Make new recovery words')`);
+    expect(await a.win.locator(`${reminder} button:has-text('I have them saved')`).count()).toBe(1);
+    expect(await a.win.locator(words).count()).toBe(0);
+    expect(await listed()).not.toContain(fresh.join(" "));
+
+    // New words again, then saved.
+    await a.win.click(`${reminder} button:has-text('Make new recovery words')`);
+    await a.win.fill(".sync-new-words input[name=newWordsPassword]", "e2e password long");
+    await a.win.click(".sync-new-words button[type=submit]");
+    await a.win.waitForSelector(words, { timeout: 30_000 });
+    const again = await a.win.locator(words).allTextContents();
+    expect(again).toHaveLength(24);
+    expect(await listed()).toContain(again.join(" "));
     await a.win.click(".sync-recovery-reminder button:has-text('I saved them')");
     await a.win.waitForSelector(".sync-words-confirmed");
     expect(await a.win.locator(words).count()).toBe(0);
     expect(await a.win.locator(reminder).count()).toBe(0);
     const confirmed = await SyncAccount.logIn(new SyncApi(server.url), email, "e2e password long", { name: "Check", platform: "test" });
     expect((await confirmed.api.me()).recoveryConfirmed).toBe(true);
-    expect(await a.win.content()).not.toContain(made.recoveryWords.join(" "));
+    expect(await listed()).not.toContain(again.join(" "));
   });
 });
 

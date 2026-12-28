@@ -8,6 +8,7 @@ vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memor
 
 import { PENDING_RECOVERY_SECRET, recoveryAuthKey, recoveryKeyFromWords, SyncAccount, SyncApi } from "@tessera-notes/sync";
 import {
+  NEW_WORDS_NOT_TAKEN,
   OLD_WORDS_STOP,
   RECOVERY_CHANGED,
   RECOVERY_REMINDER,
@@ -175,6 +176,33 @@ describe("recovery words", () => {
     expect(fourth.sync.unverifiedRecoveryWords).toBeNull();
     expect(fourth.sync.recoveryUnconfirmed).toBe(true);
     expect(await secrets.get(PENDING_RECOVERY_SECRET)).toBeNull();
+  });
+
+  test("new words replaced elsewhere before I saved them are cleared, with the start options", { timeout: 60_000 }, async () => {
+    const email = nextEmail("replaced");
+    const password = "replaced password long";
+    await SyncAccount.signUp(new SyncApi(server.url), email, password, undefined, device);
+    const a = await app("replaced");
+    await a.sync.logIn(server.url, email, password);
+    expect(await a.sync.makeNewRecoveryWords(password)).toBe(true);
+    const shown = a.sync.newRecoveryWords!;
+    // Another device makes new words before this one says they are saved.
+    const other = await SyncAccount.logIn(new SyncApi(server.url), email, password, device);
+    const theirs = await other.recoveryReplace(password);
+
+    expect(await a.sync.confirmNewRecoveryWords()).toBe(false);
+    expect(a.sync.newRecoveryWords).toBeNull();
+    expect(a.sync.recoveryError).toBe(NEW_WORDS_NOT_TAKEN);
+    expect(NEW_WORDS_NOT_TAKEN).toBe(
+      "The server did not take these new words: new recovery words were made on another device since, so they were forgotten. Type in your current recovery words, or make new ones.",
+    );
+    // The reminder shows its start options again.
+    expect(a.sync.recoveryUnconfirmed).toBe(true);
+    expect(await a.app.platform.secrets!.get(PENDING_RECOVERY_SECRET)).toBeNull();
+    // Nothing was changed on the server: the other device's words work.
+    const start = (words: string[]) => new SyncApi(server.url).recoverStart(email, recoveryAuthKey(recoveryKeyFromWords(words)));
+    await expect(start(shown)).rejects.toMatchObject({ code: "bad_credentials" });
+    await start(theirs);
   });
 
   test("too many wrong tries ask to wait a minute", { timeout: 60_000 }, async () => {

@@ -40,6 +40,9 @@
 
   async function savedNew() {
     confirmed = await sync.confirmNewRecoveryWords();
+    // Words the server did not take are gone: the start options show again,
+    // under the reason.
+    if (!confirmed && !sync.newRecoveryWords) step = "start";
   }
 
   async function makeNew(e: Event) {
