@@ -90,6 +90,12 @@ body {
   --header-height: 40px;
   --tab-max-width: 320px;
   --tab-width: 200px;
+  --search-result-background: var(--background-primary);
+  --search-icon: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>');
+  --clear-icon: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="black"/><path d="m15 9-6 6M9 9l6 6" stroke="white" stroke-width="2.5" stroke-linecap="round"/></svg>');
+  --icon-color: var(--text-muted);
+  --nav-item-size: var(--font-ui-small);
+  --nav-collapse-icon-color: var(--text-faint);
   --layer-status-bar: 15;
   --status-bar-border-color: var(--divider-color);
   --frame-right-space: 134px;

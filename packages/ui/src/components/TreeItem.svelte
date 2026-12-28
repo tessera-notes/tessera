@@ -23,7 +23,8 @@
     return app.workspace.activeFile === file;
   });
   const renaming = $derived(ex.renaming === file.path);
-  const label = $derived(file instanceof TFile && file.extension === "md" ? file.basename : file.name);
+  // Files show their name without the extension; other types carry a tag (as Obsidian).
+  const label = $derived(file instanceof TFile ? file.basename : file.name);
 
   function onClick(e: MouseEvent) {
     if (file instanceof TFolder) {
@@ -118,7 +119,7 @@
     class:is-active={active}
     class:is-being-dragged-over={dropTarget}
     data-path={file.path}
-    style="padding-inline-start: {8 + depth * 17}px"
+    style="padding-inline-start: {24 + depth * 17}px; margin-inline-start: {-depth * 17}px"
     draggable={!renaming}
     role="treeitem"
     aria-selected={active}
@@ -138,7 +139,7 @@
     ondrop={onDrop}
   >
     {#if isFolder}
-      <div class="tree-item-icon collapse-icon" class:is-collapsed={!expanded}><Icon name="chevron-down" size={14} /></div>
+      <div class="tree-item-icon collapse-icon" class:is-collapsed={!expanded}><Icon name="chevron-down" size={10} /></div>
     {/if}
     {#if renaming}
       <input

@@ -90,7 +90,13 @@ export const SCREENS = [
       ["status segment", ".status-bar-item.plugin-word-count .status-bar-item-segment", ".status-bar-item.plugin-word-count .status-bar-item-segment"],
       ["status sync item", ".status-bar-item.plugin-sync", ".status-bar-item.plugin-sync"],
       ["status mode item", ".status-bar-item.plugin-editor-status", ".status-bar-item.plugin-editor-status"],
-      ["vault switcher", ".workspace-sidedock-vault-profile", ".workspace-sidedock-vault-profile, .vault-profile"],
+      ["vault switcher", ".workspace-sidedock-vault-profile", ".workspace-sidedock-vault-profile"],
+      ["vault switcher button", ".workspace-drawer-vault-switcher", ".workspace-drawer-vault-switcher"],
+      ["vault name", ".workspace-drawer-vault-name", ".workspace-drawer-vault-name"],
+      ["vault actions", ".workspace-drawer-vault-actions", ".workspace-drawer-vault-actions"],
+      ["file explorer buttons", ".nav-buttons-container", ".nav-buttons-container"],
+      ["file explorer button", ".nav-buttons-container .clickable-icon", ".nav-buttons-container .clickable-icon", { hover: true }],
+      ["file tag", ".nav-file-tag", ".nav-file-tag"],
     ],
   },
   {
@@ -107,6 +113,46 @@ export const SCREENS = [
       ["reading p", ".markdown-preview-view p", ".markdown-preview-view p"],
       ["reading table cell", ".markdown-preview-view td", ".markdown-preview-view td"],
       ["reading callout", ".markdown-preview-view .callout", ".markdown-preview-view .callout"],
+    ],
+  },
+  {
+    name: "search",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await page.click(".mod-left-split .workspace-tab-header[aria-label='Search'], .mod-primary-split .workspace-tab-header[aria-label='Search']");
+      await page.waitForTimeout(300);
+      await page.keyboard.type("vault");
+      await page.waitForTimeout(1200);
+    },
+    pairs: [
+      ["search input container", "[data-type=search] .search-input-container", "[data-type=search] .search-input-container"],
+      ["search input", "[data-type=search] .search-input-container input", "[data-type=search] .search-input-container input"],
+      ["match case", "[data-type=search] .input-right-decorator", "[data-type=search] .input-right-decorator"],
+      ["search menu", "[data-type=search] .nav-action-button", "[data-type=search] .nav-action-button"],
+      ["result info", ".search-result-info, .search-results-info", ".search-result-info, .search-results-info"],
+      ["result file title", ".search-result-file-title", ".search-result-file-title"],
+      ["result match", ".search-result-file-match", ".search-result-file-match"],
+    ],
+  },
+  {
+    name: "right-sidebar",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      if (app === "obsidian") {
+        await page.evaluate(() => window.app.workspace.rightSplit.expand());
+        await page.click(".mod-right-split .workspace-tab-header[aria-label='Outline']");
+      } else {
+        await page.click("[aria-label='Toggle right sidebar']");
+        await page.click(".mod-right-split .workspace-tab-header[aria-label='Outline']");
+      }
+      await page.waitForTimeout(500);
+    },
+    pairs: [
+      ["right split", ".mod-right-split", ".mod-right-split"],
+      ["right tab row", ".mod-right-split .workspace-tab-header-container", ".mod-right-split .workspace-tab-header-container"],
+      ["right tab", ".mod-right-split .workspace-tab-header.is-active", ".mod-right-split .workspace-tab-header.is-active"],
+      ["outline item", ".mod-right-split .tree-item-self", ".mod-right-split .tree-item-self"],
     ],
   },
   {

@@ -117,21 +117,21 @@
             onclick={() => (ws.leftOpen = !ws.leftOpen)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (ws.leftOpen = !ws.leftOpen)}>
             <div class="clickable-icon"><Icon name="panel-left" /></div>
           </div>
+          <!-- Obsidian's ribbon order, for the features Tessera has. -->
           <div class="side-dock-actions">
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
             {#if app.corePluginEnabled("daily-notes")}
               <button class="clickable-icon side-dock-ribbon-action" aria-label="Open today's daily note" onclick={() => app.commands.execute("daily-notes")}><Icon name="calendar-days" /></button>
             {/if}
+            {#if app.corePluginEnabled("templates")}
+              <button class="clickable-icon side-dock-ribbon-action" aria-label="Insert template" onclick={() => app.commands.execute("insert-template")}><Icon name="files" /></button>
+            {/if}
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
             {#if app.corePluginEnabled("random-note")}
               <button class="clickable-icon side-dock-ribbon-action" aria-label="Open random note" onclick={() => app.commands.execute("random-note")}><Icon name="dices" /></button>
             {/if}
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
           </div>
-          <div class="side-dock-settings">
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open another vault" onclick={onSwitchVault}><Icon name="vault" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
-          </div>
+          <div class="side-dock-settings"></div>
         </div>
       {/if}
 
@@ -169,8 +169,16 @@
             </div>
           </div>
           {#if !mobile}
-            <div class="vault-profile">
-              <div class="workspace-drawer-vault-name">{app.name}</div>
+            <!-- The vault switcher and settings at the foot of the sidebar, as in Obsidian. -->
+            <div class="workspace-sidedock-vault-profile">
+              <div class="workspace-drawer-vault-switcher" role="button" tabindex="0" aria-label="Open another vault"
+                onclick={onSwitchVault} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && onSwitchVault()}>
+                <div class="workspace-drawer-vault-switcher-icon"><Icon name="chevrons-up-down" /></div>
+                <div class="workspace-drawer-vault-name">{app.name}</div>
+              </div>
+              <div class="workspace-drawer-vault-actions">
+                <button class="clickable-icon" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
+              </div>
             </div>
           {/if}
         </div>
