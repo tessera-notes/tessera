@@ -41,7 +41,11 @@ export const BACKUP_WARNINGS: Record<NonNullable<BackupStatus["warning"]>, strin
   failed: "The last backup failed",
   stale: "No backup in 2 days",
   drill_failed: "The last restore check failed",
+  drill_stale: "No restore check in over a month",
 };
+
+/** A backup warning this app does not know, from a newer server. */
+export const BACKUP_WARNING_UNKNOWN = "The backups need attention";
 
 const when = (t: number) => new Date(t).toLocaleString();
 const failure = (r: BackupReport) => `failed${r.error ? `: ${r.error}` : ""}`;

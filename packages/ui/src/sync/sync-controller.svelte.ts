@@ -70,7 +70,7 @@ import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, markKeyNoticeSeen, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
-import { BACKUP_WARNINGS, cleanUpText, DELETE_EMAIL_MISMATCH, MAX_RETENTION_DAYS, RETENTION_RESET_TEXT, retentionPreviewText } from "./admin-text";
+import { BACKUP_WARNING_UNKNOWN, BACKUP_WARNINGS, cleanUpText, DELETE_EMAIL_MISMATCH, MAX_RETENTION_DAYS, RETENTION_RESET_TEXT, retentionPreviewText } from "./admin-text";
 import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, pinNotices, type KeyringSaveResult } from "./keyring-tools";
@@ -1969,11 +1969,13 @@ export class SyncController {
     }
   }
 
-  /** The backup warning to show admins, worded as the server's guide does;
-   * null when all is well (or not an admin). */
+  /** The backup warning to show admins, worded as the server's guide does
+   * (a general one for a warning this app does not know); null when all is
+   * well (or not an admin). */
   get backupWarning(): string | null {
     const w = this.isAdmin ? this.backup?.warning : null;
-    return w ? BACKUP_WARNINGS[w] : null;
+    if (!w) return null;
+    return Object.hasOwn(BACKUP_WARNINGS, w) ? BACKUP_WARNINGS[w] : BACKUP_WARNING_UNKNOWN;
   }
 
   /** Check a retention period typed in: a whole number of days the server

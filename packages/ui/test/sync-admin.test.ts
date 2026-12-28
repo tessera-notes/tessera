@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vite
 
 vi.mock("../src/sync/idb-sync-state", async () => (await import("./helpers/memory-idb")).memoryIdb());
 
-import { SyncAccount, SyncApi } from "@tessera-notes/sync";
+import { SyncAccount, SyncApi, type BackupStatus } from "@tessera-notes/sync";
 import { DELETED_MEMBER, SIGNUP_CODE_NEEDED, SIGNUP_CODE_REFUSED, type SyncController } from "../src/sync/sync-controller.svelte";
 import {
   BACKUP_WARNINGS,
@@ -278,11 +278,25 @@ describe("server admin", () => {
     expect(lastBackupText(admin.backup!.lastBackup!)).toBe(`Last backup: ${new Date(now).toLocaleString()}, 1.5 KB`);
     expect(lastDrillText(admin.backup!.lastDrill!)).toBe(`Last restore check: ${new Date(now).toLocaleString()}`);
 
+    // Restore checks that stopped running.
+    await post({ kind: "drill", ok: true, at: now - 41 * day, bytes: 1536, snapshot: "c3d4", error: "" });
+    await admin.refreshBackup();
+    expect(admin.backup!.warning).toBe("drill_stale");
+    expect(admin.backupWarning).toBe("No restore check in over a month");
+    await post({ kind: "drill", ok: true, at: now, bytes: 1536, snapshot: "c3d4", error: "" });
+    await admin.refreshBackup();
+    expect(admin.backupWarning).toBeNull();
+
+    // A warning a newer server knows and this app does not still shows.
+    admin.backup = { ...admin.backup!, warning: "something_new" as NonNullable<BackupStatus["warning"]> };
+    expect(admin.backupWarning).toBe("The backups need attention");
+
     expect(BACKUP_WARNINGS).toEqual({
       none: "No automatic backups are set up",
       failed: "The last backup failed",
       stale: "No backup in 2 days",
       drill_failed: "The last restore check failed",
+      drill_stale: "No restore check in over a month",
     });
 
     // Not an admin: no banner, and nothing is asked for.

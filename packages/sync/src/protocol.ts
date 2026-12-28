@@ -484,11 +484,13 @@ export interface BackupReport {
 
 /** What the admin section shows about the backups. `warning` is the first
  * that applies: none was ever reported, the last backup failed, the last
- * restore drill failed, or the last backup is more than 2 days old. */
+ * restore drill failed, the last backup is more than 2 days old, or the
+ * last restore drill is more than 40 days old (or backups ran that long
+ * without one). A newer server may send others. */
 export interface BackupStatus {
   lastBackup: BackupReport | null;
   lastDrill: BackupReport | null;
-  warning: null | "none" | "failed" | "drill_failed" | "stale";
+  warning: null | "none" | "failed" | "drill_failed" | "stale" | "drill_stale";
 }
 
 export interface AdminStats {
