@@ -4,8 +4,10 @@
   import type { Platform } from "../platform";
   import { askWhereToSave } from "../share";
   import { InviteFlow } from "../sync/invite-flow.svelte";
+  import { RemoteVaultFlow } from "../sync/remote-vault-flow.svelte";
   import { writeWelcomeNote } from "../vault-create";
   import InviteAccept from "./InviteAccept.svelte";
+  import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
   import StartPage from "./StartPage.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
@@ -44,6 +46,8 @@
 
   // Invite links: pasted in Sync settings or opened with the app.
   const invites = new InviteFlow(untrack(() => platform), { current: () => app, open });
+  // "Open vault from Tessera Sync" on the start page.
+  const remote = new RemoteVaultFlow(untrack(() => platform), { current: () => app, open });
 
   function switchVault() {
     app?.close();
@@ -109,6 +113,7 @@
 {:else if loading}
   <div class="vault-loading">Opening {loading}...</div>
 {:else}
-  <StartPage {platform} onOpen={(p, o) => void open(p, o)} onSync={() => {}} {error} />
+  <StartPage {platform} onOpen={(p, o) => void open(p, o)} onSync={() => remote.start()} {error} />
 {/if}
 <InviteAccept flow={invites} />
+<RemoteVaultSetup flow={remote} />

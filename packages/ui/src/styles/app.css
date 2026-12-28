@@ -1832,3 +1832,7 @@ button.start-page-quick {
   padding-left: 1.5em;
   overflow-wrap: anywhere;
 }
+
+.remote-vault-item.is-disabled .setting-item-name {
+  color: var(--text-faint);
+}

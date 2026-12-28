@@ -6,17 +6,13 @@
 // The link holds the invite's secret: it is kept only until the invite is
 // accepted, and never logged or shown.
 
-import type { DataAdapter } from "@tessera-notes/core";
 import {
   acceptInvite,
-  DEFAULT_SYNC_OPTIONS,
   InviteError,
   KeyChangedError,
-  normalizeServerUrl,
   parseInviteLink,
   previewInvite,
   safetyCode,
-  shouldSync,
   SyncAccount,
   SyncApi,
   SyncApiError,
@@ -24,10 +20,9 @@ import {
   type Keyring,
   type PublicKeys,
 } from "@tessera-notes/sync";
-import type { TesseraApp } from "../app.svelte";
 import type { Platform } from "../platform";
-import { loadConnection } from "./idb-sync-state";
 import { loadKeyring, namesOtherOwner, pinConfirmedKeys, type KeyringSaveResult } from "./keyring-tools";
+import { checkFolder, deviceOf, findSignedInAccount, openAndJoin, shareFilesQuestion, type SetupHooks } from "./setup-steps";
 
 export const OTHER_OWNER =
   "This invite says the vault now belongs to someone else. Ask the person you know as its owner whether they handed it over, and for a new invite from them.";
@@ -39,20 +34,7 @@ export const INVITE_SIGNUP_REFUSED =
 
 export type InviteStep = "closed" | "signin" | "recovery" | "working" | "confirm" | "choose" | "share-files" | "error";
 
-/** Files in a folder that joining a vault would upload to its members: the
- * ones the default sync choices sync, outside hidden folders (settings
- * files in the config folder are not counted). */
-export async function countSharedFiles(adapter: DataAdapter): Promise<number> {
-  let n = 0;
-  const walk = async (dir: string) => {
-    if (!(await adapter.exists(dir))) return;
-    const listed = await adapter.list(dir);
-    for (const f of listed.files) if (shouldSync(f, "file", DEFAULT_SYNC_OPTIONS, ".obsidian")) n++;
-    for (const sub of listed.folders) if (shouldSync(sub, "folder", DEFAULT_SYNC_OPTIONS, ".obsidian")) await walk(sub);
-  };
-  await walk("/");
-  return n;
-}
+export { countSharedFiles } from "./setup-steps";
 
 export interface AcceptedVault {
   vaultId: string;
@@ -62,12 +44,7 @@ export interface AcceptedVault {
   ownerCode: string;
 }
 
-export interface InviteHooks {
-  /** The vault open now, if any. */
-  current(): TesseraApp | null;
-  /** Open a folder as the vault, closing the current one. */
-  open(path: string): Promise<TesseraApp | null>;
-}
+export type InviteHooks = SetupHooks;
 
 export class InviteFlow {
   step = $state<InviteStep>("closed");
@@ -158,8 +135,7 @@ export class InviteFlow {
   }
 
   private get device() {
-    const p = this.platform;
-    return { name: p.deviceName ?? (p.isMobile ? "Phone" : "Desktop"), platform: p.os };
+    return deviceOf(this.platform);
   }
 
   /** Start with a link. A link for the same server while one is being
@@ -190,20 +166,8 @@ export class InviteFlow {
 
   /** An account signed in to the link's server: the open vault's, or the
    * one saved on this device. */
-  private async findAccount(serverUrl: string): Promise<SyncAccount | null> {
-    const sync = this.hooks.current()?.sync;
-    if (sync?.account && sync.accountState === "active" && normalizeServerUrl(sync.account.api.baseUrl) === serverUrl) {
-      return sync.account;
-    }
-    const secrets = this.platform.secrets;
-    if (!secrets) return null;
-    try {
-      const saved = await SyncAccount.savedServer(secrets);
-      if (!saved || normalizeServerUrl(saved) !== serverUrl) return null;
-      return await SyncAccount.restore(new SyncApi(saved), secrets);
-    } catch {
-      return null;
-    }
+  private findAccount(serverUrl: string): Promise<SyncAccount | null> {
+    return findSignedInAccount(this.platform, this.hooks.current(), serverUrl);
   }
 
   /** On a server that takes new accounts only with a sign-up code or a
@@ -373,21 +337,15 @@ export class InviteFlow {
     this.error = null;
     const path = await this.platform.pickVaultFolder({ suggestedName: vault.vaultName });
     if (!path) return;
-    const existing = await loadConnection(path).catch(() => null);
-    if (existing && existing.vaultId !== vault.vaultId) {
-      this.error = "This folder already syncs with another vault. Choose another folder.";
+    const checked = await checkFolder(this.platform, path, vault.vaultId);
+    if ("error" in checked) {
+      this.error = checked.error;
       return;
     }
-    let count: number;
-    try {
-      count = await countSharedFiles(this.platform.createAdapter(path));
-    } catch {
-      this.error = "Could not read that folder. Choose another folder.";
-      return;
-    }
+    const count = checked.count;
     if (count > 0) {
       this.picked = path;
-      this.message = `${count} ${count === 1 ? "file" : "files"} here will be shared with the members of "${vault.vaultName}". Continue?`;
+      this.message = shareFilesQuestion(count, vault.vaultName);
       this.step = "share-files";
       return;
     }
@@ -419,15 +377,9 @@ export class InviteFlow {
     this.step = "working";
     this.message = `Opening "${vault.vaultName}"...`;
     this.busy = true;
-    const app = await this.hooks.open(path);
-    if (!app) {
-      this.fail(new Error("Could not open that folder."));
-      return;
-    }
-    for (const r of this.conflicts.splice(0)) app.sync.keyringConflicts(r);
-    const joined = await app.sync.joinAccepted(account, keyring, { id: vault.vaultId, name: vault.vaultName });
-    if (!joined) {
-      this.fail(new Error(app.sync.error ?? "Could not connect the folder to the vault."));
+    const failed = await openAndJoin(this.hooks, path, account, keyring, { id: vault.vaultId, name: vault.vaultName }, this.conflicts);
+    if (failed) {
+      this.fail(new Error(failed));
       return;
     }
     this.reset();
