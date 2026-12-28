@@ -712,12 +712,12 @@ button.start-page-quick {
   width: 100%;
   background: var(--background-secondary);
   border-radius: 8px;
-  padding: 4px 20px;
+  padding: 4px 18px;
 }
 .start-page-row {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   padding: 16px 0;
 }
 .start-page-row + .start-page-row {
@@ -728,7 +728,7 @@ button.start-page-quick {
   min-width: 0;
 }
 .start-page-row-name {
-  font-size: var(--font-ui-medium);
+  font-size: 14px;
   color: var(--text-normal);
 }
 .start-page-row-desc {
@@ -736,7 +736,7 @@ button.start-page-quick {
   margin-top: 2px;
 }
 .start-page-row button {
-  min-width: 100px;
+  min-width: 88px;
   justify-content: center;
 }
 .start-page-location {

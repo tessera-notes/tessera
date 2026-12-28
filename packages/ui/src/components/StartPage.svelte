@@ -94,6 +94,13 @@
     await platform.saveRecentVaults(recent);
   }
 
+  /** Close the menu, then act on the vault it was for. */
+  function fromMenu(act: (v: RecentVault) => void) {
+    const v = menuFor?.vault;
+    menuFor = null;
+    if (v) act(v);
+  }
+
   function showMenu(e: MouseEvent, v: RecentVault) {
     e.stopPropagation();
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -207,20 +214,19 @@
 </div>
 
 {#if menuFor}
-  {@const v = menuFor.vault}
   <div class="menu-backdrop" role="presentation" onmousedown={() => (menuFor = null)}></div>
   <div class="menu" role="menu" style="left: {menuFor.x}px; top: {menuFor.y}px">
     {#if platform.showInFolder}
       <div class="menu-item" role="menuitem" tabindex="0"
-        onclick={() => { menuFor = null; platform.showInFolder!(v.path, ""); }}
-        onkeydown={(e) => e.key === "Enter" && (menuFor = null, platform.showInFolder!(v.path, ""))}>
+        onclick={() => fromMenu((v) => platform.showInFolder!(v.path, ""))}
+        onkeydown={(e) => e.key === "Enter" && fromMenu((v) => platform.showInFolder!(v.path, ""))}>
         <div class="menu-item-icon"><Icon name="folder-open" size={16} /></div>
         <div class="menu-item-title">Show in folder</div>
       </div>
     {/if}
     <div class="menu-item" role="menuitem" tabindex="0"
-      onclick={() => { menuFor = null; void remove(v); }}
-      onkeydown={(e) => e.key === "Enter" && (menuFor = null, void remove(v))}>
+      onclick={() => fromMenu((v) => void remove(v))}
+      onkeydown={(e) => e.key === "Enter" && fromMenu((v) => void remove(v))}>
       <div class="menu-item-icon"><Icon name="x" size={16} /></div>
       <div class="menu-item-title">Remove from list</div>
     </div>
