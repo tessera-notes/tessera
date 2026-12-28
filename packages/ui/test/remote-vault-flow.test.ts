@@ -46,7 +46,7 @@ async function ownerWithVault(name: string) {
 
 /** A device with no vault open: the start page's flow, with folders that
  * open as vaults in a controller of their own. */
-function startPageDevice(folder = `/joined-${++folders}`) {
+function startPageDevice(folder = `/joined-${++folders}`, openGate?: Promise<void>) {
   const secrets = new MemorySecrets();
   const opened: string[] = [];
   const apps: TesseraApp[] = [];
@@ -62,6 +62,10 @@ function startPageDevice(folder = `/joined-${++folders}`) {
     current: () => apps.at(-1) ?? null,
     open: async (path: string) => {
       opened.push(path);
+      if (openGate) {
+        await openGate;
+        return null; // the folder could not be opened
+      }
       const a = await appFor("joined", {}, path, secrets);
       controllers.push(a.sync);
       (a.app as unknown as { sync: SyncController }).sync = a.sync;
@@ -133,5 +137,23 @@ describe("RemoteVaultFlow", () => {
     void d.flow.setServer("http://example.com");
     expect(d.flow.step).toBe("server");
     expect(d.flow.error).toMatch(/https/);
+  });
+
+  test("closed while opening, a failure afterwards does not bring the dialog back", { timeout: 120_000 }, async () => {
+    const owner = await ownerWithVault("Closed notes");
+    let release!: () => void;
+    const d = startPageDevice(undefined, new Promise<void>((ok) => (release = ok)));
+    d.flow.start();
+    await d.flow.setServer(server.url);
+    await d.flow.signIn("login", owner.email, owner.password, "");
+    d.flow.pick(d.flow.vaults.find((v) => v.id === owner.vaultId)!);
+    const choosing = d.flow.chooseFolder();
+    await vi.waitFor(() => expect(d.opened).toHaveLength(1));
+    expect(d.flow.step).toBe("working");
+    d.flow.close();
+    release();
+    await choosing;
+    expect(d.flow.step).toBe("closed");
+    expect(d.flow.error).toBeNull();
   });
 });

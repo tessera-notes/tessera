@@ -279,7 +279,10 @@ export class RemoteVaultFlow {
     this.step = "working";
     this.message = `Opening "${vault.name}"...`;
     this.busy = true;
+    const generation = this.generation;
     const failed = await openAndJoin(this.hooks, path, account, keyring, { id: vault.id, name: vault.name }, this.conflicts);
+    // Closed meanwhile: the dialog stays closed.
+    if (generation !== this.generation) return;
     if (failed) {
       this.error = failed;
       this.step = "error";

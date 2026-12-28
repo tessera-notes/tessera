@@ -192,7 +192,9 @@ function setupIpc() {
       return { path: await createVaultDir(parent, name, process.platform === "win32" ? "windows" : process.platform) };
     } catch (e) {
       if (e instanceof VaultExistsError) return { exists: e.path };
-      throw e;
+      // Sent as a value: a thrown error reaches the renderer wrapped in Electron's prefix.
+      const code = (e as NodeJS.ErrnoException).code;
+      return { error: code ? `Could not create the folder (${code}).` : (e as Error).message };
     }
   });
   ipcMain.handle("vault:pick-parent", async (event) => {

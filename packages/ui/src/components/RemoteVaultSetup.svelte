@@ -119,7 +119,8 @@
           </div>
         {/if}
       </div>
-      {#if flow.step !== "share-files"}
+      <!-- Opening the folder cannot be undone once started. -->
+      {#if flow.step !== "share-files" && !(flow.step === "working" && flow.vault)}
         <div class="modal-button-container">
           <button onclick={() => flow.close()}>{flow.step === "error" ? "Close" : "Cancel"}</button>
         </div>

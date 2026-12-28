@@ -120,7 +120,7 @@
           tabindex="0"
           title={v.path}
           onclick={() => void openRecent(v)}
-          onkeydown={(e) => e.key === "Enter" && void openRecent(v)}
+          onkeydown={(e) => e.key === "Enter" && e.target === e.currentTarget && void openRecent(v)}
         >
           <div class="recent-vaults-list-item-name">{v.name}</div>
           <div class="recent-vaults-list-item-path">{v.path}</div>

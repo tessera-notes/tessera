@@ -38,3 +38,11 @@ describe("createVaultDir", () => {
     await expect(createVaultDir(dir, "", "linux")).rejects.toThrow("Enter a name");
   });
 });
+
+describe("createVaultDir with a missing parent", () => {
+  test("makes the parent folder too (a desktop with no Documents folder yet)", async () => {
+    const parent = path.join(dir, "Documents");
+    const p = await createVaultDir(parent, "Tessera Vault", "linux");
+    expect((await fsp.stat(p)).isDirectory()).toBe(true);
+  });
+});

@@ -122,6 +122,20 @@ describe("start page", () => {
   });
 });
 
+describe("recent vaults by keyboard", () => {
+  test("Enter on a vault's options button opens its menu, not the vault", async () => {
+    await fsp.mkdir(path.join(docs, "Kept"));
+    await fsp.writeFile(path.join(userData, "vaults.json"), JSON.stringify([{ path: path.join(docs, "Kept"), name: "Kept", lastOpened: 1 }]));
+    await launch();
+    await win.focus(".recent-vaults-list-item [aria-label='Vault options']");
+    await win.keyboard.press("Enter");
+    await win.waitForSelector(".menu-item:has-text('Remove from list')");
+    await new Promise((r) => setTimeout(r, 500));
+    expect(await win.$(".workspace-leaf")).toBeNull();
+    expect(await win.$(".start-page")).not.toBeNull();
+  });
+});
+
 describe("open vault from Tessera Sync", () => {
   let server: TestServer;
   beforeAll(async () => {

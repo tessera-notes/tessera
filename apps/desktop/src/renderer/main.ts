@@ -49,8 +49,9 @@ function start(secretStore: SecretStore | undefined, appVersion: string) {
     documentsPath: () => ipcRenderer.invoke("app:documents") as Promise<string>,
     pathExists: (p) => ipcRenderer.invoke("fs:exists", p) as Promise<boolean>,
     createVault: async (parent, name) => {
-      const res = (await ipcRenderer.invoke("vault:create", parent, name)) as { path: string } | { exists: string };
+      const res = (await ipcRenderer.invoke("vault:create", parent, name)) as { path: string } | { exists: string } | { error: string };
       if ("exists" in res) throw new VaultExistsError(res.exists);
+      if ("error" in res) throw new Error(res.error);
       return res.path;
     },
     pickParentFolder: () => ipcRenderer.invoke("vault:pick-parent") as Promise<string | null>,
