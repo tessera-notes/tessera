@@ -80,10 +80,21 @@ async function measure(page, selector, opts = {}) {
   if (opts.focus) await loc.focus().catch(() => {});
   if (opts.hover || opts.focus) await page.waitForTimeout(250);
   return loc.evaluate((el, props) => {
+    // Colours in one form (rgba from a drawn pixel), whatever syntax the app used.
+    const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const rgba = (c) => {
+      if (!c || c === "transparent" || c === "rgba(0, 0, 0, 0)") return "rgba(0, 0, 0, 0)";
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = "rgba(0, 0, 0, 0)";
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return `rgba(${r}, ${g}, ${b}, ${Math.round((a / 255) * 100) / 100})`;
+    };
     const r = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
     const out = { x: r.x, y: r.y, width: r.width, height: r.height };
-    for (const p of props) out[p] = cs[p];
+    for (const p of props) out[p] = /color$/i.test(p) ? rgba(cs[p]) : cs[p];
     return out;
   }, PROPS);
 }
@@ -144,6 +155,15 @@ const isAccentPair = (o, t) => {
 /** Obsidian keeps empty slots ("??") for user-chosen fonts at the front of its stacks. */
 const norm = (k, v) => (k === "fontFamily" && typeof v === "string" ? v.replace(/"\?\?",\s*/g, "") : v);
 
+/** Two rgba() colours within 3 per channel and 0.02 alpha. */
+function closeColors(a, b) {
+  const pa = /rgba\((\d+), (\d+), (\d+), ([\d.]+)\)/.exec(a);
+  const pb = /rgba\((\d+), (\d+), (\d+), ([\d.]+)\)/.exec(b);
+  if (!pa || !pb) return false;
+  if (Number(pa[4]) === 0 && Number(pb[4]) === 0) return true;
+  return [1, 2, 3].every((i) => Math.abs(Number(pa[i]) - Number(pb[i])) <= 3) && Math.abs(Number(pa[4]) - Number(pb[4])) <= 0.02;
+}
+
 function diff(o, t) {
   const out = [];
   for (const k of Object.keys(o)) {
@@ -155,7 +175,7 @@ function diff(o, t) {
     if (na !== null && nb !== null) {
       if (Math.abs(na - nb) > 1) out.push([k, a, b]);
     } else if (a !== b) {
-      if (/color/i.test(k) && isAccentPair(a, b)) continue;
+      if (/color$/i.test(k) && (isAccentPair(a, b) || closeColors(a, b))) continue;
       out.push([k, a, b]);
     }
   }

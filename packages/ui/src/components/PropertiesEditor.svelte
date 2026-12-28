@@ -152,7 +152,7 @@
                   {#each asList(value) as item, i (i + item)}
                     <div class="multi-select-pill" class:is-tag={t === "tags"}>
                       <span class="multi-select-pill-content" role="link" tabindex="-1"
-                        onclick={(e) => { if (!openLink(item, e) && t === "tags") app.openSearch(`tag:#${item}`); }} onkeydown={() => {}}>{t === "tags" ? `#${item}` : item}</span>
+                        onclick={(e) => { if (!openLink(item, e) && t === "tags") app.openSearch(`tag:#${item}`); }} onkeydown={() => {}}>{item}</span>
                       <button class="multi-select-pill-remove-button clickable-icon" aria-label="Remove" onclick={() => set(key, asList(value).filter((_, j) => j !== i))}><Icon name="x" size={12} /></button>
                     </div>
                   {/each}

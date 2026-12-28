@@ -1307,33 +1307,62 @@ button.start-page-quick {
 
 .metadata-container {
   max-width: var(--file-line-width);
-  margin: 4px auto 16px;
-  font-size: var(--font-ui-small);
+  margin: 0 auto 32px;
+  padding: 8px 0;
+  font-size: var(--font-text-size);
+  line-height: var(--line-height-normal);
+  color: var(--text-muted);
   font-family: var(--font-interface);
 }
 .file-properties-pane .metadata-container {
   margin: 8px 0;
 }
+/* Sizes measured from Obsidian's properties. */
+.metadata-container {
+  position: relative;
+  left: -4px;
+}
 .metadata-properties-heading {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
+  position: relative;
+  padding: 4px;
+  margin-bottom: 8px;
+  line-height: 1.2;
   color: var(--text-muted);
-  font-weight: var(--font-semibold);
   cursor: pointer;
-  padding: 4px 0;
+}
+.metadata-properties-heading .collapse-indicator {
+  position: absolute;
+  left: -22px;
+  padding: 0 6px;
+  display: flex;
+  opacity: 0;
+}
+.metadata-properties-heading:hover .collapse-indicator,
+.metadata-properties-heading .collapse-indicator.is-collapsed {
+  opacity: 1;
+}
+.metadata-properties-title {
+  font-weight: var(--font-medium);
+  color: var(--text-normal);
+}
+.metadata-content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
 }
 .metadata-properties {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  align-self: stretch;
 }
 .metadata-property {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  min-height: 30px;
-  border-radius: var(--radius-s);
+  min-height: 29px;
+  border-radius: 6px;
 }
 .metadata-property:hover {
   background: var(--background-modifier-hover);
@@ -1341,26 +1370,36 @@ button.start-page-quick {
 .metadata-property-key {
   display: flex;
   align-items: center;
-  gap: 2px;
-  width: 160px;
+  width: 9em;
+  min-height: 29px;
   flex: none;
 }
-.metadata-property-icon {
-  padding: 4px;
+.metadata-property-icon.clickable-icon {
+  width: 20px;
+  height: 28px;
+  padding: 4px 0;
+  border-radius: 0;
+  font-size: var(--font-text-size);
+  line-height: var(--line-height-normal);
+  flex: none;
 }
 .metadata-container .metadata-property-key-input,
 .metadata-container .metadata-input,
 .metadata-container .multi-select-input {
   font: inherit;
+  font-size: var(--font-smaller);
+  line-height: normal;
   color: var(--text-normal);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--radius-s);
-  padding: 4px 6px;
+  border-radius: 0;
+  padding: 4px 8px;
+  height: 28px;
   min-width: 0;
   width: 100%;
+  box-sizing: border-box;
 }
-.metadata-property-key-input {
+.metadata-container .metadata-property-key-input {
   color: var(--text-muted);
 }
 .metadata-container .metadata-property-key-input:focus,
@@ -1375,7 +1414,7 @@ button.start-page-quick {
   min-width: 0;
   display: flex;
   align-items: center;
-  min-height: 30px;
+  min-height: 29px;
 }
 .metadata-input-checkbox {
   margin: 0 6px;
@@ -1388,28 +1427,39 @@ button.start-page-quick {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 3px 0;
+  padding: 0 8px;
+  min-height: 29px;
   width: 100%;
+  box-sizing: border-box;
 }
 .multi-select-pill {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px 2px 1px 8px;
-  border-radius: var(--radius-l);
+  padding: 0.25em 0;
+  font-size: var(--font-smaller);
+  line-height: 1;
+  border-radius: 2em;
   background: var(--background-modifier-hover);
-  border: 1px solid var(--background-modifier-border);
 }
 .multi-select-pill.is-tag {
   color: var(--tag-color);
   background: var(--tag-background);
-  border-color: transparent;
 }
 .multi-select-pill-content {
+  margin-left: 0.65em;
   cursor: pointer;
 }
-.multi-select-pill-remove-button {
-  padding: 2px;
+.multi-select-pill-remove-button.clickable-icon {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin-right: 6px;
+  line-height: 1;
+  color: inherit;
+}
+.multi-select-pill-remove-button:hover {
+  background: transparent;
 }
 .multi-select-input {
   flex: 1;
@@ -1428,11 +1478,17 @@ button.start-page-quick {
   cursor: pointer;
 }
 .metadata-add-button {
+  display: flex;
+  width: fit-content;
+  gap: 4px;
   background: transparent;
   box-shadow: none;
-  color: var(--text-faint);
-  padding: 4px 6px;
-  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: var(--font-smaller);
+  line-height: 1.5;
+  padding: 4px 4px 4px 6px;
+  margin-top: 7px;
+  border-radius: 5px;
 }
 .metadata-add-button:hover {
   color: var(--text-normal);

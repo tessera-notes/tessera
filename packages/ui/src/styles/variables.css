@@ -94,8 +94,13 @@ body {
   --tab-outline-color: var(--background-modifier-border);
   --sidebar-width: 300px;
   --status-bar-font-size: var(--font-ui-smaller);
+  --list-spacing: 0.075em;
   --list-indent: calc(.5625em * 4);
   --checkbox-size: var(--font-text-size);
+  --checkbox-radius: var(--radius-s);
+  --checkbox-marker-color: var(--background-primary);
+  --checkbox-border-color-hover: var(--text-muted);
+  --checkbox-check: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>');
   --callout-padding: 16px;
   --callout-radius: var(--radius-m);
   --callout-title-weight: var(--font-semibold);

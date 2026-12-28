@@ -3,6 +3,8 @@
 import { searchVault, type TFile } from "@tessera-notes/core";
 import { createSanitizer, renderToHtml, type Sanitizer } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
+import { setIcon } from "../dom";
+import { calloutIcon } from "./callout-icons";
 import { renderEmbed } from "./embeds";
 import { renderMath, renderMermaidIn } from "./math";
 
@@ -63,6 +65,10 @@ function postProcess(app: TesseraApp, el: HTMLElement, sourcePath: string, opts:
     }
     box.addEventListener("click", () => opts.onToggleTask!(i, box.checked));
   });
+
+  for (const icon of el.querySelectorAll<HTMLElement>(".callout > .callout-title > .callout-icon")) {
+    if (icon.childElementCount === 0) setIcon(icon, calloutIcon(icon.closest<HTMLElement>(".callout")?.dataset["callout"] ?? "note"));
+  }
 
   for (const fold of el.querySelectorAll<HTMLElement>(".callout.is-collapsible .callout-title")) {
     fold.addEventListener("click", () => {
