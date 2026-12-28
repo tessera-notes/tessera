@@ -139,3 +139,15 @@ describe("matching", () => {
     ]);
   });
 });
+
+describe("case-sensitive search for the whole query (the search pane's Aa toggle)", () => {
+  const doc: SearchDoc = { path: "N.md", name: "N", content: "Alpha beta\nalpha Beta", meta: null };
+  test("applies to every term, not only the first", () => {
+    const q = parseQuery("Alpha beta")!;
+    expect(matchDocument(q, doc, { caseSensitive: true })?.content).toEqual([[0, 5], [6, 10]]);
+    expect(matchDocument(parseQuery("alpha BETA")!, doc, { caseSensitive: true })).toBeNull();
+  });
+  test("stays case-insensitive by default", () => {
+    expect(matchDocument(parseQuery("alpha BETA")!, doc)).not.toBeNull();
+  });
+});

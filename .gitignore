@@ -12,3 +12,4 @@ apps/desktop/out/
 apps/android/dist/
 apps/android/android/local.properties
 apps/desktop/release/
+tools/compare-obsidian/out/

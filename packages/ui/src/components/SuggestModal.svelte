@@ -73,6 +73,9 @@
   <div class="prompt" role="dialog" aria-modal="true">
     <div class="prompt-input-container">
       <input class="prompt-input" type="text" spellcheck="false" enterkeyhint="go" {placeholder} bind:value={query} bind:this={input} onkeydown={onKey} />
+      {#if query}
+        <div class="search-input-clear-button" role="button" tabindex="-1" aria-label="Clear" onclick={() => { query = ""; input?.focus(); }} onkeydown={() => {}}></div>
+      {/if}
     </div>
     <div class="prompt-results" role="listbox" bind:this={results}>
       {#each items as it, i (it.key)}

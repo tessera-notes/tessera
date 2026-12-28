@@ -102,6 +102,12 @@ export class CommandManager {
     return this.commands.get(id)?.hotkeys ?? [];
   }
 
+  /** Whether the command `id` exists and can run now. */
+  canRun(id: string): boolean {
+    const cmd = this.commands.get(id);
+    return !!cmd && this.isAvailable(cmd);
+  }
+
   isAvailable(cmd: Command): boolean {
     if (cmd.checkCallback) return cmd.checkCallback(true) !== false;
     return true;

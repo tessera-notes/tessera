@@ -28,6 +28,21 @@
   const mobile = app.platform.isMobile;
   if (mobile) ws.leftOpen = false;
 
+  /** Backlinks to and properties of the active note, for the status bar (as Obsidian's). */
+  const noteCounts = $derived.by(() => {
+    void ws.version;
+    void app.treeVersion;
+    void tick;
+    const file = ws.activeFile;
+    if (!file || !ws.activeMarkdownView) return null;
+    const links = app.metadataCache.resolvedLinks;
+    let backlinks = 0;
+    for (const src in links) if (src !== file.path && links[src]?.[file.path]) backlinks++;
+    const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+    const properties = fm ? Object.keys(fm).filter((k) => k !== "position").length : 0;
+    return { backlinks, properties };
+  });
+
   const counts = $derived.by(() => {
     void ws.version;
     void tick;
@@ -74,31 +89,49 @@
     void ws.version;
     return ws.activeMarkdownView;
   });
+
+  /** The editor mode menu, as Obsidian's status bar offers it. */
+  function editorModeMenu(e: MouseEvent | KeyboardEvent) {
+    const v = mdView;
+    if (!v) return;
+    const at = e instanceof MouseEvent ? e : new MouseEvent("click", { clientX: (e.currentTarget as HTMLElement).getBoundingClientRect().left, clientY: (e.currentTarget as HTMLElement).getBoundingClientRect().top });
+    const setEditing = (livePreview: boolean) => {
+      if (v.mode === "preview") v.toggleMode();
+      void app.setAppSetting({ livePreview });
+    };
+    app.showMenu(at, [
+      { title: "Live Preview", icon: "pencil", action: () => setEditing(true) },
+      { title: "Source mode", icon: "code", action: () => setEditing(false) },
+      { title: "Reading", icon: "book-open", action: () => v.mode !== "preview" && v.toggleMode() },
+    ]);
+  }
 </script>
 
 
 <div class="app-container">
   <div class="horizontal-main-container">
-    <div class="workspace" class:is-left-sidedock-open={ws.leftOpen}>
+    <div class="workspace" class:is-left-sidedock-open={ws.leftOpen} class:is-right-sidedock-open={ws.rightOpen}>
       {#if !mobile}
         <div class="workspace-ribbon side-dock-ribbon mod-left">
+          <div class="sidebar-toggle-button mod-left" role="button" tabindex="0" aria-label="Toggle left sidebar"
+            onclick={() => (ws.leftOpen = !ws.leftOpen)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (ws.leftOpen = !ws.leftOpen)}>
+            <div class="clickable-icon"><Icon name="panel-left" /></div>
+          </div>
+          <!-- Obsidian's ribbon order, for the features Tessera has. -->
           <div class="side-dock-actions">
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle file explorer" onclick={() => (ws.leftOpen = !ws.leftOpen)}><Icon name="panel-left" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
             {#if app.corePluginEnabled("daily-notes")}
               <button class="clickable-icon side-dock-ribbon-action" aria-label="Open today's daily note" onclick={() => app.commands.execute("daily-notes")}><Icon name="calendar-days" /></button>
             {/if}
+            {#if app.corePluginEnabled("templates")}
+              <button class="clickable-icon side-dock-ribbon-action" aria-label="Insert template" onclick={() => app.commands.execute("insert-template")}><Icon name="files" /></button>
+            {/if}
+            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
             {#if app.corePluginEnabled("random-note")}
               <button class="clickable-icon side-dock-ribbon-action" aria-label="Open random note" onclick={() => app.commands.execute("random-note")}><Icon name="dices" /></button>
             {/if}
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="file-search" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Command palette" onclick={() => (app.prompt = "palette")}><Icon name="terminal" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Toggle right sidebar" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
           </div>
-          <div class="side-dock-settings">
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Open another vault" onclick={onSwitchVault}><Icon name="vault" /></button>
-            <button class="clickable-icon side-dock-ribbon-action" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
-          </div>
+          <div class="side-dock-settings"></div>
         </div>
       {/if}
 
@@ -136,8 +169,16 @@
             </div>
           </div>
           {#if !mobile}
-            <div class="vault-profile">
-              <div class="workspace-drawer-vault-name">{app.name}</div>
+            <!-- The vault switcher and settings at the foot of the sidebar, as in Obsidian. -->
+            <div class="workspace-sidedock-vault-profile">
+              <div class="workspace-drawer-vault-switcher" role="button" tabindex="0" aria-label="Open another vault"
+                onclick={onSwitchVault} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && onSwitchVault()}>
+                <div class="workspace-drawer-vault-switcher-icon"><Icon name="chevrons-up-down" /></div>
+                <div class="workspace-drawer-vault-name">{app.name}</div>
+              </div>
+              <div class="workspace-drawer-vault-actions">
+                <button class="clickable-icon" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
+              </div>
             </div>
           {/if}
         </div>
@@ -170,11 +211,24 @@
   </div>
   {#if !mobile}
     <div class="status-bar">
-      <SyncStatus {app} />
+      {#if noteCounts}
+        <div class="status-bar-item plugin-backlink mod-clickable" role="button" tabindex="0"
+          onclick={() => { ws.rightOpen = true; ws.rightTab = "backlinks"; }} onkeydown={(e) => e.key === "Enter" && ((ws.rightOpen = true), (ws.rightTab = "backlinks"))}>
+          {noteCounts.backlinks} {noteCounts.backlinks === 1 ? "backlink" : "backlinks"}
+        </div>
+        {#if noteCounts.properties}
+          <div class="status-bar-item plugin-properties mod-clickable" role="button" tabindex="0"
+            onclick={() => { ws.rightOpen = true; ws.rightTab = "properties"; }} onkeydown={(e) => e.key === "Enter" && ((ws.rightOpen = true), (ws.rightTab = "properties"))}>
+            {noteCounts.properties} {noteCounts.properties === 1 ? "property" : "properties"}
+          </div>
+        {/if}
+      {/if}
       {#if mdView}
-        <div class="status-bar-item mod-clickable" role="button" tabindex="0" aria-label="Toggle Live Preview"
-          onclick={() => void app.setAppSetting({ livePreview: !app.config.app().livePreview })}
-          onkeydown={() => {}}>{mdView.mode === "preview" ? "Reading" : mdView.isLivePreview ? "Live Preview" : "Source mode"}</div>
+        {@const mode = mdView.mode === "preview" ? "Reading" : mdView.isLivePreview ? "Live Preview" : "Source mode"}
+        <div class="status-bar-item plugin-editor-status mod-clickable" role="button" tabindex="0" aria-label={mode}
+          onclick={editorModeMenu} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && editorModeMenu(e)}>
+          <span class="status-bar-item-icon"><Icon name={mdView.mode === "preview" ? "book-open" : mdView.isLivePreview ? "pencil" : "code"} size={16} /></span>
+        </div>
       {/if}
       {#if counts}
         <div class="status-bar-item plugin-word-count">
@@ -182,6 +236,7 @@
           <span class="status-bar-item-segment">{counts.chars} {counts.chars === 1 ? "character" : "characters"}</span>
         </div>
       {/if}
+      <SyncStatus {app} />
     </div>
   {/if}
 </div>

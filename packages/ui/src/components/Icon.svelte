@@ -1,7 +1,8 @@
 <script lang="ts">
   import { createElement, icons } from "lucide";
 
-  let { name, size = 18 }: { name: string; size?: number } = $props();
+  // 16 px by default, as Obsidian draws its icons (--icon-size).
+  let { name, size = 16 }: { name: string; size?: number } = $props();
 
   function pascal(n: string) {
     return n.replace(/(^|-)([a-z0-9])/g, (_m, _d, c: string) => c.toUpperCase());

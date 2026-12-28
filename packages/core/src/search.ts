@@ -450,11 +450,11 @@ function unitsFor(op: Operator, doc: SearchDoc): { text: string; offset: number 
 }
 
 /** Match one document against a parsed query. Returns null if it does not match. */
-export function matchDocument(query: QueryNode, doc: SearchDoc): DocMatch | null {
+export function matchDocument(query: QueryNode, doc: SearchDoc, opts: { caseSensitive?: boolean } = {}): DocMatch | null {
   const r = evalNode(
     query,
     { text: doc.content, offset: 0, withName: true },
-    { doc, caseSensitive: false },
+    { doc, caseSensitive: opts.caseSensitive ?? false },
   );
   if (!r.ok) return null;
   const ranges = [...r.ranges].sort((a, b) => a[0] - b[0]);
@@ -485,6 +485,7 @@ export async function searchVault(
   query: string,
   onResult: (r: FileResult) => void | boolean,
   signal?: { aborted: boolean },
+  opts: { caseSensitive?: boolean } = {},
 ): Promise<void> {
   const node = parseQuery(query);
   if (!node) return;
@@ -499,7 +500,7 @@ export async function searchVault(
         name: file.basename,
         content,
         meta: cache.getFileCache(file),
-      });
+      }, opts);
       if (match && onResult({ file, match, content }) === true) return;
     }
     await new Promise((r) => setTimeout(r, 0));

@@ -1,6 +1,6 @@
 /* Note content: editor (CodeMirror) and reading view, using Obsidian's class names. */
 
-.markdown-source-view-wrapper > .markdown-source-view.cm-editor {
+.markdown-source-view-wrapper .cm-sizer > .cm-editor {
   flex: 1;
   outline: none;
   font-family: var(--font-text);
@@ -9,24 +9,29 @@
   color: var(--text-normal);
   background: transparent;
 }
-.markdown-source-view.cm-editor.cm-focused {
+.markdown-source-view .cm-editor.cm-focused {
   outline: none;
 }
-.markdown-source-view.cm-editor .cm-scroller {
+.markdown-source-view .cm-editor .cm-scroller {
   font-family: var(--font-text);
   line-height: var(--line-height-normal);
-  padding: 8px 32px 30vh;
+  padding: 0 0 50vh;
 }
-.markdown-source-view.cm-editor .cm-content {
+.markdown-source-view .cm-editor .cm-content {
   caret-color: var(--caret-color);
   padding: 0;
 }
-.markdown-source-view.cm-editor.is-readable-line-width .cm-content {
-  max-width: var(--file-line-width);
+.markdown-source-view .cm-sizer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
   width: 100%;
   margin: 0 auto;
 }
-.markdown-source-view.cm-editor .cm-line {
+.markdown-source-view.is-readable-line-width .cm-sizer {
+  max-width: var(--file-line-width);
+}
+.markdown-source-view .cm-editor .cm-line {
   padding: 0;
 }
 .markdown-source-view .cm-cursor {
@@ -43,18 +48,38 @@
   color: var(--text-faint) !important;
 }
 
-.markdown-source-view-wrapper > .inline-title {
-  max-width: calc(var(--file-line-width) + 64px);
+/* The note column: 32px around it, readable line width in the middle (as Obsidian's .cm-sizer). */
+.markdown-source-view-wrapper {
+  padding: 32px 32px 0;
+  box-sizing: border-box;
+  font-size: var(--font-text-size);
+}
+/* Fold arrows show on hover only, as Obsidian's; a folded section keeps its arrow. */
+.markdown-source-view .cm-foldGutter .cm-gutterElement > span {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.markdown-source-view .cm-foldGutter .cm-gutterElement:hover > span,
+.markdown-source-view .cm-foldGutter .cm-gutterElement > span[title="Unfold line"] {
+  opacity: 1;
+}
+/* Fold arrows take no room, so the text stays centred (Obsidian draws them in the margin). */
+.markdown-source-view .cm-gutters:not(:has(.cm-lineNumbers)) {
+  width: 0;
+  overflow: visible;
+}
+.markdown-source-view-wrapper .cm-sizer > .inline-title {
+  max-width: none;
 }
 .inline-title {
   font-size: var(--inline-title-size);
   font-weight: var(--inline-title-weight);
-  line-height: 1.2;
+  line-height: var(--h1-line-height);
   outline: none;
-  margin: 24px auto 8px;
-  padding: 0 32px;
+  margin: 0 auto 0.5em;
+  padding: 0;
   width: 100%;
-  max-width: calc(var(--file-line-width) + 64px);
+  max-width: var(--file-line-width);
   color: var(--heading-color);
   font-family: var(--font-text);
 }
@@ -63,36 +88,42 @@
 }
 
 /* Headings */
+.HyperMD-header-1,
 .cm-header-1,
 .markdown-rendered h1 {
   font-size: var(--h1-size);
   font-weight: var(--h1-weight);
   line-height: var(--h1-line-height);
 }
+.HyperMD-header-2,
 .cm-header-2,
 .markdown-rendered h2 {
   font-size: var(--h2-size);
   font-weight: var(--h2-weight);
   line-height: var(--h2-line-height);
 }
+.HyperMD-header-3,
 .cm-header-3,
 .markdown-rendered h3 {
   font-size: var(--h3-size);
   font-weight: var(--h3-weight);
   line-height: var(--h3-line-height);
 }
+.HyperMD-header-4,
 .cm-header-4,
 .markdown-rendered h4 {
   font-size: var(--h4-size);
   font-weight: var(--h4-weight);
   line-height: var(--h4-line-height);
 }
+.HyperMD-header-5,
 .cm-header-5,
 .markdown-rendered h5 {
   font-size: var(--h5-size);
   font-weight: var(--h5-weight);
   line-height: var(--h5-line-height);
 }
+.HyperMD-header-6,
 .cm-header-6,
 .markdown-rendered h6 {
   font-size: var(--h6-size);
@@ -103,8 +134,13 @@
 .markdown-rendered :is(h1, h2, h3, h4, h5, h6) {
   color: var(--heading-color);
 }
-.HyperMD-header {
-  padding-top: 0.6em !important;
+/* The heading text inherits the size set on its line. */
+.cm-line.HyperMD-header .cm-header {
+  font-size: inherit;
+  line-height: inherit;
+}
+.markdown-source-view .cm-line.HyperMD-header {
+  padding-top: var(--p-spacing) !important;
 }
 
 .cm-strong,
@@ -252,13 +288,41 @@
   width: 0.9em;
   text-align: center;
 }
+/* Checkboxes drawn as Obsidian's: rounded box, accent fill and a check when done. */
 .task-list-item-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
   width: var(--checkbox-size);
   height: var(--checkbox-size);
-  margin: 0 6px 0 0;
+  margin: 0 calc(var(--checkbox-size) * 0.2083) 0 0;
   vertical-align: -0.15em;
-  accent-color: var(--checkbox-color);
+  border: 1px solid var(--checkbox-border-color);
+  border-radius: var(--checkbox-radius);
+  background: transparent;
+  position: relative;
   cursor: pointer;
+}
+.markdown-source-view .cm-line.HyperMD-list-line {
+  padding-top: var(--list-spacing);
+  padding-bottom: var(--list-spacing);
+}
+.markdown-source-view .HyperMD-task-line .task-list-item-checkbox {
+  margin-left: 0.4em;
+}
+.task-list-item-checkbox:hover {
+  border-color: var(--checkbox-border-color-hover);
+}
+.task-list-item-checkbox:checked {
+  background-color: var(--checkbox-color);
+  border-color: var(--checkbox-color);
+}
+.task-list-item-checkbox:checked::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: var(--checkbox-marker-color);
+  -webkit-mask: var(--checkbox-check) center / 80% no-repeat;
 }
 .HyperMD-task-line[data-task]:not([data-task=" "]),
 .markdown-rendered li.is-checked {
@@ -302,7 +366,8 @@
 .markdown-rendered th,
 .markdown-rendered td {
   border: var(--table-border-width) solid var(--table-border-color);
-  padding: 4px 10px;
+  padding: 4px 8px;
+  line-height: var(--line-height-tight);
 }
 .markdown-rendered th {
   background: var(--table-header-background);
@@ -313,17 +378,33 @@
 .callout {
   --callout-color: var(--color-blue-rgb);
   background: rgba(var(--callout-color), 0.1);
-  border-left: 3px solid rgb(var(--callout-color));
+  border: var(--callout-border-width) solid rgba(var(--callout-color), var(--callout-border-opacity));
   border-radius: var(--callout-radius);
   padding: var(--callout-padding);
   margin: 1em 0;
 }
+.cm-embed-block > .callout {
+  margin: 0;
+}
 .callout-title {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
   color: rgb(var(--callout-color));
+  line-height: var(--line-height-tight);
+}
+.callout-title-inner {
   font-weight: var(--callout-title-weight);
+}
+.callout-icon {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: calc(1em * var(--line-height-tight));
+}
+.callout-icon .svg-icon {
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
 .callout.is-collapsible .callout-title {
   cursor: pointer;
@@ -336,6 +417,10 @@
 }
 .callout-fold.is-collapsed::after {
   content: "\25B8";
+}
+.callout-content {
+  display: flow-root;
+  padding-inline-start: calc(var(--icon-size) + 8px);
 }
 .callout-content > :first-child {
   margin-top: 0.5em;
@@ -454,12 +539,18 @@
   font-family: var(--font-text);
   font-size: var(--font-text-size);
   line-height: var(--line-height-normal);
-  padding: 8px 32px 30vh;
+  padding: 32px;
   user-select: text;
 }
 .markdown-preview-view.is-readable-line-width .markdown-preview-sizer {
   max-width: var(--file-line-width);
   margin: 0 auto;
+}
+.markdown-rendered :is(h1, h2, h3, h4, h5, h6) {
+  margin: var(--heading-spacing) 0 var(--p-spacing);
+}
+.markdown-rendered h1 {
+  margin-top: 0;
 }
 .markdown-rendered p {
   margin: var(--p-spacing) 0;

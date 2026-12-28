@@ -9,6 +9,7 @@
   import InviteAccept from "./InviteAccept.svelte";
   import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
   import StartPage from "./StartPage.svelte";
+  import WindowControls from "./WindowControls.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
   let { platform }: { platform: Platform } = $props();
@@ -64,6 +65,18 @@
     }
   });
 
+  // body.is-focused while the window has focus, as Obsidian (themes style the frame with it).
+  onMount(() => {
+    const set = () => document.body.classList.toggle("is-focused", document.hasFocus());
+    set();
+    window.addEventListener("focus", set);
+    window.addEventListener("blur", set);
+    return () => {
+      window.removeEventListener("focus", set);
+      window.removeEventListener("blur", set);
+    };
+  });
+
   onMount(() => {
     platform.onShare?.((s) => (pendingShare = s));
     platform.onInviteLink?.((url) => void invites.start(url));
@@ -87,6 +100,11 @@
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
+    const hidden = platform.frameStyle === "hidden" && !!platform.windowControls;
+    b.classList.toggle("is-frameless", hidden);
+    b.classList.toggle("is-hidden-frameless", hidden);
+    // The start page (Obsidian's "starter" screen): its top strip drags the window.
+    b.classList.toggle("starter", !app);
     // Appearance values go in a stylesheet placed before themes and snippets, so those can
     // override them (inline styles would win over everything).
     let el = document.getElementById("tessera-appearance") as HTMLStyleElement | null;
@@ -115,5 +133,6 @@
 {:else}
   <StartPage {platform} onOpen={(p, o) => void open(p, o)} onSync={() => remote.start()} {error} />
 {/if}
+<WindowControls {platform} />
 <InviteAccept flow={invites} />
 <RemoteVaultSetup flow={remote} />

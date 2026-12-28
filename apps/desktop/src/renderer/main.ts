@@ -36,16 +36,34 @@ ipcRenderer.on("invite:open", (_e, url: unknown) => {
 async function main() {
   const hasKeystore = (await ipcRenderer.invoke("secret:available")) as boolean;
   const version = (await ipcRenderer.invoke("app:version")) as string;
-  start(hasKeystore ? secrets : undefined, version);
+  const frame = (await ipcRenderer.invoke("app:frame-style")) as "hidden" | "native";
+  const saved = (await ipcRenderer.invoke("app-settings:get")) as { frameStyle?: "hidden" | "native" };
+  start(hasKeystore ? secrets : undefined, version, frame, saved.frameStyle ?? frame);
 }
 
-function start(secretStore: SecretStore | undefined, appVersion: string) {
+const maximizedListeners = new Set<(m: boolean) => void>();
+ipcRenderer.on("window:maximized", (_e, m: unknown) => maximizedListeners.forEach((cb) => cb(m === true)));
+
+function start(secretStore: SecretStore | undefined, appVersion: string, frameStyle: "hidden" | "native", savedFrameStyle: "hidden" | "native") {
   startTessera(document.getElementById("app")!, {
     isMobile: false,
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
     os: "linux",
     appVersion,
+    frameStyle,
+    savedFrameStyle,
+    setFrameStyle: (style) => ipcRenderer.invoke("app-settings:set", { frameStyle: style }) as Promise<void>,
+    windowControls: {
+      minimize: () => void ipcRenderer.invoke("window:minimize"),
+      toggleMaximize: () => void ipcRenderer.invoke("window:toggle-maximize"),
+      close: () => void ipcRenderer.invoke("window:close"),
+      isMaximized: () => ipcRenderer.invoke("window:is-maximized") as Promise<boolean>,
+      onMaximizedChange: (cb) => {
+        maximizedListeners.add(cb);
+        return () => maximizedListeners.delete(cb);
+      },
+    },
     documentsPath: () => ipcRenderer.invoke("app:documents") as Promise<string>,
     pathExists: (p) => ipcRenderer.invoke("fs:exists", p) as Promise<boolean>,
     createVault: async (parent, name) => {

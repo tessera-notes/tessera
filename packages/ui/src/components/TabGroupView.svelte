@@ -3,7 +3,12 @@
   import type { Leaf, TabGroup, View } from "../workspace.svelte";
   import Icon from "./Icon.svelte";
 
-  let { app, group, mobile = false }: { app: TesseraApp; group: TabGroup; mobile?: boolean } = $props();
+  let { app, group, mobile = false, topRight = false }: { app: TesseraApp; group: TabGroup; mobile?: boolean; topRight?: boolean } = $props();
+  const controls = $derived(app.platform.frameStyle === "hidden" ? app.platform.windowControls : undefined);
+
+  function tabList(e: MouseEvent) {
+    app.showMenu(e, group.leaves.map((l) => ({ title: l.title, icon: l.id === group.activeLeaf?.id ? "check" : undefined, action: () => ws.setActive(l) })));
+  }
   const ws = app.workspace;
   const focused = $derived(ws.activeLeaf?.group === group);
 
@@ -44,7 +49,7 @@
   }
 </script>
 
-<div class="workspace-tabs mod-top" class:mod-active={focused} role="presentation" onmousedown={() => { const a = group.activeLeaf; if (a && ws.activeId !== a.id) ws.setActive(a); }}>
+<div class="workspace-tabs mod-top" class:mod-active={focused} class:mod-top-right-space={topRight} role="presentation" onmousedown={() => { const a = group.activeLeaf; if (a && ws.activeId !== a.id) ws.setActive(a); }}>
   {#if !mobile}
     <div class="workspace-tab-header-container">
       <div class="workspace-tab-header-container-inner" role="tablist">
@@ -73,8 +78,21 @@
             </div>
           </div>
         {/each}
-        <button class="workspace-tab-header-new-tab clickable-icon" aria-label="New tab" onclick={() => ws.newTab(group)}><Icon name="plus" /></button>
       </div>
+      <div class="workspace-tab-header-new-tab">
+        <button class="clickable-icon" aria-label="New tab" onclick={() => ws.newTab(group)}><Icon name="plus" /></button>
+      </div>
+      <!-- Empty part of the row: drags the window; a double-click maximizes it. -->
+      <div class="workspace-tab-header-spacer" role="presentation" ondblclick={() => controls?.toggleMaximize()}></div>
+      <div class="workspace-tab-header-tab-list">
+        <button class="clickable-icon" aria-label="Tab list" onclick={tabList}><Icon name="chevron-down" /></button>
+      </div>
+      {#if topRight}
+        <div class="sidebar-toggle-button mod-right" role="button" tabindex="0" aria-label="Toggle right sidebar"
+          onclick={() => (ws.rightOpen = !ws.rightOpen)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (ws.rightOpen = !ws.rightOpen)}>
+          <div class="clickable-icon"><Icon name="panel-right" /></div>
+        </div>
+      {/if}
     </div>
   {/if}
   <div class="workspace-tab-container">

@@ -40,6 +40,12 @@ export interface ConfirmRequest {
   title: string;
   message: string;
   confirmText: string;
+  /** More paragraphs under the message; `warning` ones show in the warning colour. */
+  details?: { text: string; warning?: boolean }[];
+  /** Shows a "Don't ask again" checkbox; called with its state when confirmed. */
+  dontAskAgain?: (checked: boolean) => void;
+  /** The confirm button deletes or discards something. */
+  destructive?: boolean;
   resolve: (ok: boolean) => void;
 }
 
@@ -278,12 +284,19 @@ export class TesseraApp {
     setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), ms);
   }
 
-  confirm(title: string, message: string, confirmText = "OK"): Promise<boolean> {
+  confirm(
+    title: string,
+    message: string,
+    confirmText = "OK",
+    extra: Pick<ConfirmRequest, "details" | "dontAskAgain" | "destructive"> = {},
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       this.confirmRequest = {
         title,
         message,
         confirmText,
+        destructive: confirmText === "Delete",
+        ...extra,
         resolve: (ok) => {
           this.confirmRequest = null;
           resolve(ok);
@@ -420,12 +433,27 @@ export class TesseraApp {
   async deleteFile(file: TAbstractFile) {
     const a = this.config.app();
     if (a.promptDelete) {
-      const ok = await this.confirm(
-        "Delete file",
-        `Are you sure you want to delete "${file.name}"?`,
-        "Delete",
-      );
+      // Worded as Obsidian's dialog: where the file goes, and links that would break.
+      const where =
+        a.trashOption === "none"
+          ? "It will be deleted permanently."
+          : a.trashOption === "system"
+            ? "It will be moved to your system trash."
+            : "It will be moved to the vault's .trash folder.";
+      let links = 0;
+      if (file instanceof TFile) {
+        const resolved = this.metadataCache.resolvedLinks;
+        for (const src in resolved) if (src !== file.path) links += resolved[src]?.[file.path] ?? 0;
+      }
+      const details: { text: string; warning?: boolean }[] = [{ text: where }];
+      if (links) details.push({ text: `There ${links === 1 ? "is" : "are"} currently ${links} ${links === 1 ? "link" : "links"} pointing to this file.`, warning: true });
+      let skipNextTime = false;
+      const ok = await this.confirm("Delete file", `Are you sure you want to delete "${file.name}"?`, "Delete", {
+        details,
+        dontAskAgain: (checked) => (skipNextTime = checked),
+      });
       if (!ok) return;
+      if (skipNextTime) await this.setAppSetting({ promptDelete: false });
     }
     // Keep a last snapshot of deleted notes.
     if (file instanceof TFile && file.extension === "md" && this.recovery) {

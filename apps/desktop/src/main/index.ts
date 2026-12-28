@@ -1,6 +1,7 @@
 // Electron main process: windows, dialogs, OS trash. All vault work happens in the renderer.
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,8 +49,31 @@ function isSafeExternal(url: string) {
   return /^(https?:|mailto:)/i.test(url);
 }
 
+// ----- app settings (per device, not per vault) -----
+
+interface AppSettings {
+  /** "hidden": Tessera draws the window buttons in the tab row, as Obsidian
+   * does on Linux; "native": the system's own frame. */
+  frameStyle?: "hidden" | "native";
+}
+const appSettingsFile = () => join(app.getPath("userData"), "app-settings.json");
+function readAppSettings(): AppSettings {
+  try {
+    return JSON.parse(readFileSync(appSettingsFile(), "utf8")) as AppSettings;
+  } catch {
+    return {};
+  }
+}
+/** The frame chosen at start, read once: a change applies after a restart,
+ * and a reload of the window keeps the frame it was opened with. */
+let frameAtStart: "hidden" | "native" | null = null;
+const frameStyle = (): "hidden" | "native" =>
+  (frameAtStart ??= process.platform === "linux" && readAppSettings().frameStyle !== "native" ? "hidden" : "native");
+
 function createWindow(): BrowserWindow {
+  const frame = frameStyle();
   const win = new BrowserWindow({
+    frame: frame === "native",
     width: 1200,
     height: 800,
     minWidth: 480,
@@ -71,6 +95,9 @@ function createWindow(): BrowserWindow {
   });
 
   win.once("ready-to-show", () => win.show());
+  const sendMaximized = () => !win.isDestroyed() && win.webContents.send("window:maximized", win.isMaximized());
+  win.on("maximize", sendMaximized);
+  win.on("unmaximize", sendMaximized);
 
   // Let the renderer save unsaved edits before the window closes.
   let readyToClose = false;
@@ -207,6 +234,24 @@ function setupIpc() {
     return res.canceled ? null : (res.filePaths[0] ?? null);
   });
   ipcMain.handle("app:documents", () => app.getPath("documents"));
+  ipcMain.handle("app:frame-style", () => frameStyle());
+  ipcMain.handle("app-settings:set", async (_e, patch: unknown) => {
+    if (!patch || typeof patch !== "object") return;
+    const next: AppSettings = { ...readAppSettings() };
+    const style = (patch as AppSettings).frameStyle;
+    if (style === "hidden" || style === "native") next.frameStyle = style;
+    await writeFile(appSettingsFile(), JSON.stringify(next, null, 2));
+  });
+  ipcMain.handle("app-settings:get", () => readAppSettings());
+  ipcMain.handle("window:minimize", (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
+  ipcMain.handle("window:toggle-maximize", (event) => {
+    const w = BrowserWindow.fromWebContents(event.sender);
+    if (!w) return;
+    if (w.isMaximized()) w.unmaximize();
+    else w.maximize();
+  });
+  ipcMain.handle("window:close", (event) => BrowserWindow.fromWebContents(event.sender)?.close());
+  ipcMain.handle("window:is-maximized", (event) => BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false);
   ipcMain.handle("fs:exists", async (_e, p: unknown) => {
     if (typeof p !== "string") return false;
     return access(p).then(

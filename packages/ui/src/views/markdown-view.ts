@@ -13,6 +13,7 @@ import PropertiesEditor from "../components/PropertiesEditor.svelte";
 import { type EditorHost, type LinkSuggestion, MarkdownEditor } from "@tessera-notes/editor";
 import { extractMetadata } from "@tessera-notes/markdown";
 import type { TesseraApp } from "../app.svelte";
+import { setIcon } from "../dom";
 import { ACCESS_NOTICE } from "../sync/access-notice";
 import type { Access } from "../sync/sync-controller.svelte";
 import { renderEmbed } from "../render/embeds";
@@ -35,6 +36,10 @@ export class MarkdownView implements View {
   private readonly titleEl: HTMLElement;
   private readonly inlineTitleEl: HTMLElement;
   private readonly modeButton: HTMLElement;
+  private readonly backButton: HTMLElement;
+  /** Escape was pressed while editing the header title. */
+  private titleCancelled = false;
+  private readonly forwardButton: HTMLElement;
   private readonly accessEl: HTMLElement;
   /** The shared vault's role allows no editing here (reader, or pending). */
   private readOnly = false;
@@ -53,20 +58,47 @@ export class MarkdownView implements View {
     c.className = "workspace-leaf-content";
     c.dataset["type"] = "markdown";
 
+    // Laid out as Obsidian's: back and forward, the title (click to rename),
+    // then the reading view button and "More options".
     const header = c.createDiv("view-header");
+    const nav = header.createDiv("view-header-left").createDiv("view-header-nav-buttons");
+    const navButton = (label: string, icon: string, dir: -1 | 1) => {
+      const b = nav.createEl("button", { cls: "clickable-icon", attr: { "aria-label": label, type: "button" } });
+      setIcon(b, icon);
+      b.addEventListener("click", () => void app.workspace.go(dir, leaf));
+      return b;
+    };
+    this.backButton = navButton("Navigate back", "arrow-left", -1);
+    this.forwardButton = navButton("Navigate forward", "arrow-right", 1);
     const titleWrap = header.createDiv("view-header-title-container mod-at-start");
-    this.titleEl = titleWrap.createDiv("view-header-title");
-    const actions = header.createDiv("view-actions");
-    this.modeButton = actions.createEl("button", {
-      cls: "clickable-icon view-action",
-      attr: { "aria-label": "Toggle reading view", type: "button" },
+    this.titleEl = titleWrap.createDiv({ cls: "view-header-title", attr: { contenteditable: "true", spellcheck: "false" } });
+    this.titleEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.titleEl.blur();
+      } else if (e.key === "Escape") {
+        // Cancel: put the name back; the blur that follows must not rename.
+        e.preventDefault();
+        this.titleCancelled = true;
+        this.titleEl.textContent = this.getDisplayText();
+        this.titleEl.blur();
+      }
     });
+    this.titleEl.addEventListener("blur", () => void this.commitTitle(this.titleEl));
+    const actions = header.createDiv("view-actions");
+    this.modeButton = actions.createEl("button", { cls: "clickable-icon view-action mod-view-mode", attr: { type: "button" } });
     this.modeButton.addEventListener("click", () => this.toggleMode());
+    const more = actions.createEl("button", { cls: "clickable-icon view-action", attr: { "aria-label": "More options", type: "button" } });
+    setIcon(more, "more-vertical");
+    more.addEventListener("click", (e) => this.showMoreOptions(e));
 
     const content = c.createDiv("view-content");
     this.accessEl = content.createDiv({ cls: "sync-readonly-notice", attr: { role: "status" } });
+    // Obsidian's structure: the editor classes on this wrapper, and a .cm-sizer
+    // column holding the inline title and the editor, which themes size.
     this.sourceEl = content.createDiv("markdown-source-view-wrapper");
-    this.inlineTitleEl = this.sourceEl.createDiv({
+    const sizer = this.sourceEl.createDiv("cm-sizer");
+    this.inlineTitleEl = sizer.createDiv({
       cls: "inline-title",
       attr: { contenteditable: "true", spellcheck: "false" },
     });
@@ -76,11 +108,12 @@ export class MarkdownView implements View {
         this.editor.focus();
       }
     });
-    this.inlineTitleEl.addEventListener("blur", () => void this.commitInlineTitle());
+    this.inlineTitleEl.addEventListener("blur", () => void this.commitTitle(this.inlineTitleEl));
 
     const a = app.config.app();
     this.editor = new MarkdownEditor({
-      parent: this.sourceEl,
+      parent: sizer,
+      classHost: this.sourceEl,
       doc: "",
       host: this.makeHost(),
       settings: this.editorSettings(),
@@ -245,8 +278,8 @@ export class MarkdownView implements View {
     const reading = this.mode === "preview";
     this.sourceEl.style.display = reading ? "none" : "";
     this.readingEl.style.display = reading ? "" : "none";
-    this.modeButton.textContent = reading ? "Edit" : "Read";
-    this.modeButton.setAttribute("aria-label", reading ? "Edit (Ctrl+E)" : "Reading view (Ctrl+E)");
+    setIcon(this.modeButton, reading ? "pencil" : "book-open");
+    this.modeButton.setAttribute("aria-label", reading ? "Current view: reading\nClick to edit" : "Current view: editing\nClick to read");
     if (reading) {
       void this.flush();
       this.renderPreview();
@@ -337,14 +370,60 @@ export class MarkdownView implements View {
   private updateTitle() {
     if (this.file) this.containerEl.dataset["sourcePath"] = this.file.path;
     const name = this.getDisplayText();
-    this.titleEl.textContent = name;
+    if (document.activeElement !== this.titleEl) this.titleEl.textContent = name;
     if (document.activeElement !== this.inlineTitleEl) this.inlineTitleEl.textContent = name;
     this.leaf.title = name;
   }
 
-  private async commitInlineTitle() {
+  /** Back and forward show whether this tab has somewhere to go. */
+  refreshNav() {
+    for (const [b, dir] of [[this.backButton, -1], [this.forwardButton, 1]] as const) {
+      const can = this.app.workspace.canGo(dir, this.leaf);
+      b.setAttribute("aria-disabled", String(!can));
+      b.classList.toggle("is-disabled", !can);
+    }
+  }
+
+  private showMoreOptions(e: MouseEvent) {
+    const app = this.app;
     const file = this.file;
-    const name = this.inlineTitleEl.textContent?.trim() ?? "";
+    const run = (id: string) => () => void app.commands.execute(id);
+    type Item = { title: string; icon: string; action: () => void; warning?: boolean } | "separator";
+    const items: Item[] = [
+      this.mode === "preview"
+        ? { title: "Edit", icon: "pencil", action: () => this.toggleMode() }
+        : { title: "Read", icon: "book-open", action: () => this.toggleMode() },
+      { title: this.isLivePreview ? "Source mode" : "Live Preview", icon: "code", action: run("editor:toggle-source") },
+      "separator",
+    ];
+    if (app.commands.canRun("markdown:add-metadata-property")) items.push({ title: "Add file property", icon: "plus-circle", action: run("markdown:add-metadata-property") });
+    if (app.commands.canRun("workspace:export-pdf")) items.push({ title: "Export to PDF...", icon: "file-output", action: run("workspace:export-pdf") });
+    items.push("separator");
+    if (app.commands.canRun("sync:open-history")) items.push({ title: "Open version history", icon: "history", action: run("sync:open-history") });
+    if (file) items.push({ title: "Copy path", icon: "link", action: () => void navigator.clipboard.writeText(file.path) });
+    items.push("separator", { title: "Reveal file in navigation", icon: "folder-open", action: run("file-explorer:reveal-active-file") });
+    if (file && app.platform.showInFolder) {
+      items.push("separator", { title: "Show in system explorer", icon: "arrow-up-right", action: () => app.platform.showInFolder!(app.vaultPath, file.path) });
+    }
+    items.push(
+      "separator",
+      { title: "Rename...", icon: "pencil", action: () => this.titleEl.focus() },
+      { title: "Delete file", icon: "trash-2", warning: true, action: run("app:delete-file") },
+    );
+    // No separator at the ends or twice in a row.
+    const clean = items.filter((it, i, all) => it !== "separator" || (i > 0 && i < all.length - 1 && all[i + 1] !== "separator"));
+    app.workspace.setActive(this.leaf);
+    app.showMenu(e, clean);
+  }
+
+  private async commitTitle(el: HTMLElement) {
+    if (el === this.titleEl && this.titleCancelled) {
+      this.titleCancelled = false;
+      this.updateTitle();
+      return;
+    }
+    const file = this.file;
+    const name = el.textContent?.trim() ?? "";
     if (!file || !name || name === file.basename) {
       this.updateTitle();
       return;

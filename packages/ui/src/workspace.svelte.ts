@@ -270,18 +270,18 @@ export class Workspace {
       leaf.historyIndex = leaf.history.length - 1;
     }
     this.recentFiles = [file, ...this.recentFiles.filter((f) => f !== file)].slice(0, 50);
+    if (leaf.view instanceof MarkdownView) leaf.view.refreshNav();
   }
 
-  canGo(dir: -1 | 1): boolean {
-    const leaf = this.activeLeaf;
+  /** Whether `leaf` (the active one by default) has a file to go back or forward to. */
+  canGo(dir: -1 | 1, leaf: Leaf | null = this.activeLeaf): boolean {
     if (!leaf) return false;
     const i = leaf.historyIndex + dir;
     return i >= 0 && i < leaf.history.length;
   }
 
-  async go(dir: -1 | 1) {
-    const leaf = this.activeLeaf;
-    if (!leaf || !this.canGo(dir)) return;
+  async go(dir: -1 | 1, leaf: Leaf | null = this.activeLeaf) {
+    if (!leaf || !this.canGo(dir, leaf)) return;
     let i = leaf.historyIndex + dir;
     // Skip files deleted since they were opened.
     while (
@@ -297,6 +297,7 @@ export class Workspace {
     if (v instanceof MarkdownView) {
       await v.openFile(file, { fromHistory: true });
       leaf.title = v.getDisplayText();
+      v.refreshNav();
       this.version++;
     }
   }

@@ -24,7 +24,18 @@
     ["zk-prefixer", "Unique note creator", "Create notes named with a timestamp."],
   ];
 
+  let frameStyle = $state(app.platform.savedFrameStyle ?? app.platform.frameStyle ?? "hidden");
+  async function changeFrame(style: "hidden" | "native") {
+    frameStyle = style;
+    await app.platform.setFrameStyle?.(style);
+    if (style !== app.platform.frameStyle) app.notice("Restart Tessera to change the window frame.");
+  }
   const MAIN_TABS: [string, string][] = [["editor", "Editor"], ["files", "Files and links"], ["appearance", "Appearance"], ["core", "Core plugins"], ["sync", "Sync"], ["about", "About"]];
+  /** Sidebar icons, as Obsidian's settings sidebar has them. */
+  const TAB_ICONS: Record<string, string> = {
+    editor: "pencil", files: "folder-cog", appearance: "palette", core: "plug", sync: "refresh-cw", about: "info",
+    "daily-notes": "calendar-days", templates: "files", "zk-prefixer": "file-plus", "file-recovery": "history",
+  };
   const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
 
   let themeList = $state<string[]>([]);
@@ -93,13 +104,13 @@
   <div class="modal-container mod-dim">
     <div class="modal-bg" role="presentation" onclick={close}></div>
     <div class="modal mod-settings" role="dialog" aria-modal="true" aria-label="Settings">
-      <button class="modal-close-button" aria-label="Close" onclick={close}><Icon name="x" /></button>
+      <button class="modal-close-button clickable-icon" aria-label="Close" onclick={close}><Icon name="x" /></button>
       <div class="vertical-tab-header">
         <div class="vertical-tab-header-group">
           <div class="vertical-tab-header-group-title">Options</div>
           {#each MAIN_TABS as [id, title] (id)}
             <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
-              onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}>{title}</div>
+              onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}</div>
           {/each}
         </div>
         <div class="vertical-tab-header-group">
@@ -107,7 +118,7 @@
           {#each PLUGIN_TABS as [id, title] (id)}
             {#if app.corePluginEnabled(id)}
               <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
-                onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}>{title}</div>
+                onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}</div>
             {/if}
           {/each}
         </div>
@@ -192,6 +203,18 @@
                 {#if ap.accentColor}<button onclick={() => void app.setAppearanceSetting({ accentColor: "" })}>Reset</button>{/if}
               </div>
             </div>
+            {#if app.platform.setFrameStyle && app.platform.windowControls}
+              <div class="setting-item">
+                <div class="setting-item-info"><div class="setting-item-name">Window frame style</div>
+                  <div class="setting-item-description">Hidden draws the window buttons in the tab row. Takes effect after a restart.</div></div>
+                <div class="setting-item-control">
+                  <select class="dropdown" value={frameStyle} onchange={(e) => void changeFrame(e.currentTarget.value as "hidden" | "native")}>
+                    <option value="hidden">Hidden (default)</option>
+                    <option value="native">Native frame</option>
+                  </select>
+                </div>
+              </div>
+            {/if}
             <div class="setting-item setting-item-heading"><div class="setting-item-name">Themes</div></div>
             <div class="setting-item">
               <div class="setting-item-info"><div class="setting-item-name">Theme</div><div class="setting-item-description">Themes installed in {app.vault.configDir}/themes. Obsidian community themes work here.</div></div>
