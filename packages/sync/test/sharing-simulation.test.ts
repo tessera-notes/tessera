@@ -19,20 +19,38 @@
 // delete another, and housekeeping prunes rows it never received. At the end
 // the server still holds every file's newest version, which is what the
 // devices hold, and no text is lost.
+//
+// Devices and the server also crash (spec "notes never get lost", 5.7). A
+// device's app is killed between a blob upload and its commit, between a
+// commit and the state save that records it, or in the middle of a pull,
+// and starts again from what it had saved. The server is restarted on the
+// same data, sometimes killed. Now and then it is backed up and, a few
+// rounds later, restored from that backup, which signs everyone out: each
+// device logs in again and either puts back what the server lost by itself
+// or, when the vault's members or keys went back too, stops for the manual
+// Reconnect, which the simulation then does as a user would. In each seed
+// one writer's device writes, goes away and stays away through two
+// restores, and its text comes back when it returns. Deleted files show in
+// the deleted listing, with an earlier version to restore, while their
+// tombstones are younger than the retention period. Account keys are not
+// replaced while a backup waits to be restored (spec 5.3: those changes are
+// not re-applied after a restore, and users replace keys again by hand).
 
 import { DatabaseSync } from "node:sqlite";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TFile } from "@tessera-notes/core";
+import { Vault, type TFile } from "@tessera-notes/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, decrypt, equalBytes, fromB64u, newAccount, openSealed, sha256, verify, type UserKeys } from "../src/crypto";
-import { connectExistingVault, connectNewVault, SyncEngine } from "../src/engine";
+import { connectExistingVault, connectNewVault, reconnectVault, SyncEngine, VaultGoneError, type RestoreCause } from "../src/engine";
 import { finishKeyChange } from "../src/finish-keychange";
-import { KeyChangedError, Keyring, MemoryKeyringVersionStore, type KeyNotice } from "../src/keyring";
+import { KeyChangedError, Keyring, KeyringRollbackError, MemoryKeyringVersionStore, type KeyNotice } from "../src/keyring";
 import { CHANGE_DOMAIN, type ChangeRecord, type Role } from "../src/records";
 import type { RemoteChange } from "../src/protocol";
-import { openContent, verifyRecord } from "../src/verify";
+import { MemorySyncState, type VaultSyncState } from "../src/state";
+import { openContent, openMeta, verifyRecord } from "../src/verify";
 import { acceptInvite, changeRole, createInvite, parseInviteLink, removeMember, revokeInvite } from "../src/sharing";
 import { loadVaultKeys } from "../src/vault-keys";
 import { ALL_ON, device, newUser, snapshot, type Device } from "./helpers/devices";
@@ -85,6 +103,41 @@ let prunedRows = 0;
 let missedRows = 0;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Where a device's app is killed (see `crash`). */
+type KillPoint = "after blob upload" | "after commit" | "mid-pull";
+/** The crash and restore actions, and the recovery paths after a restore,
+ * as often as they ran across the seeds. */
+const ran = {
+  "kill after blob upload": 0,
+  "kill after commit": 0,
+  "kill mid-pull": 0,
+  "server restart": 0,
+  "server kill": 0,
+  backup: 0,
+  restore: 0,
+  "two restores while away": 0,
+  /** Its text, which only it held, was back on the server after. */
+  "text back after two restores": 0,
+  "automatic recovery": 0,
+  "reconnect (changes)": 0,
+  "reconnect (chain)": 0,
+  "reconnect (keyring)": 0,
+  "vault gone": 0,
+  "deleted listed": 0,
+  "deleted too old to check": 0,
+};
+/** Kills armed that never fired (nothing to upload or pull). */
+let unfiredKills = 0;
+
+/** A device's saved sync state: once its app is killed, nothing more is
+ * saved, so a restart finds only what was saved before. */
+class CrashState extends MemorySyncState {
+  dead = false;
+  override async save(state: VaultSyncState): Promise<void> {
+    if (!this.dead) await super.save(state);
+  }
+}
 
 let oldAccounts = 0;
 /** A user signed up the way clients before next keys did. */
@@ -160,6 +213,24 @@ interface SimDevice extends Device {
    * halted at a removal, followed through renames: a known limit (see the
    * rename). */
   haltRenamed: Set<string>;
+  /** Files here that a restore of the server took off it (made or
+   * uploaded after the backup), followed through renames: a reader's may
+   * stay only here, as it cannot upload them again. */
+  restoreOnly: Set<string>;
+  state: CrashState;
+  /** The app was killed: every request fails and nothing is saved until
+   * it starts again. */
+  dead: boolean;
+  /** Where the app is to be killed next, and how far it got. */
+  kill: { point: KillPoint; blobs: number; fired: boolean } | null;
+  /** Signed out by a restore of the server: it logs in again and starts
+   * from its saved state. */
+  fromState: boolean;
+  /** Since the last restore that it has not synced past yet: the
+   * generation its state synced with then, and whether a restore since
+   * went back below what it had seen (so the server lost something it
+   * holds). */
+  lost: { generation: string | undefined; behind: boolean } | null;
 }
 
 interface Token {
@@ -212,10 +283,27 @@ function openWith(sealed: string, keys: UserKeys[]): Uint8Array | null {
   return null;
 }
 
+/** Requests of a user's clients: one from before next keys registers
+ * none. */
+function nextKeyGate(user: { bootstrapped: boolean }): typeof fetch {
+  return async (input, init) => {
+    if (!user.bootstrapped && String(input).endsWith("/auth/next-key")) {
+      return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } });
+    }
+    return fetch(input, init);
+  };
+}
+
 async function runSeed(seed: number) {
   const rand = rng(seed);
   const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)]!;
-  const trace = process.env.SIM_TRACE === String(seed) ? (...a: unknown[]) => void process.stderr.write(`${a.join(" ")}\n`) : () => {};
+  // SIM_TRACE=<seed> prints a seed's trace; SIM_TRACE_DIR=<folder> keeps
+  // the trace of every seed that fails there.
+  const traced: string[] = [];
+  const trace = (...a: unknown[]) => {
+    if (process.env.SIM_TRACE === String(seed)) process.stderr.write(`${a.join(" ")}\n`);
+    if (process.env.SIM_TRACE_DIR) traced.push(a.join(" "));
+  };
   let tick = 0;
 
   const users: SimUser[] = [];
@@ -240,18 +328,42 @@ async function runSeed(seed: number) {
         created: new Set<string>(),
         ownNew: new Set<string>(),
         haltRenamed: new Set<string>(),
+        restoreOnly: new Set<string>(),
+        dead: false,
+        kill: null,
+        fromState: false,
+        lost: null,
       } as SimDevice;
+      const die = () => {
+        d.dead = true;
+        d.state.dead = true;
+        d.kill!.fired = true;
+        d.kill = null;
+        return new TypeError("killed");
+      };
       const gate: typeof fetch = async (input, init) => {
-        if (!d.online) throw new TypeError("offline");
-        // A client from before next keys registers none.
-        if (!user.bootstrapped && String(input).endsWith("/auth/next-key")) {
-          return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Content-Type": "application/json" } });
+        if (!d.online || d.dead) throw new TypeError("offline");
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const k = d.kill;
+        const blob = /\/blobs\/[^/]+$/.test(url);
+        if (k?.point === "after blob upload") {
+          if (method === "PUT" && blob) k.blobs++;
+          else if (method === "POST" && url.endsWith("/commit") && k.blobs > 0) throw die();
+        } else if (k?.point === "after commit" && method === "POST" && url.endsWith("/commit")) {
+          // The server commits; the app dies before it hears so.
+          await (await fetch(input, init)).arrayBuffer();
+          throw die();
+        } else if (k?.point === "mid-pull" && method === "GET" && blob) {
+          // The first change fetched is written to disk; the app dies
+          // fetching the next.
+          if (++k.blobs === 2) throw die();
         }
-        return fetch(input, init);
+        return nextKeyGate(user)(input, init);
       };
       d.gate = gate;
       const files: Record<string, string> = name === "Owner" && which === "laptop" ? { "start.md": "start\n" } : {};
-      Object.assign(d, await device(server, creds, `${name} ${which}`, files, gate));
+      Object.assign(d, await device(server, creds, `${name} ${which}`, files, gate), { state: new CrashState() });
       user.devices.push(d);
       all.push(d);
     }
@@ -267,20 +379,46 @@ async function runSeed(seed: number) {
   });
   first.engine = created.engine;
   const vaultId = created.vaultId;
+  const listen = (d: SimDevice, e: SyncEngine) => {
+    e.on("activity", (x) => trace(`  ${d.name} ${JSON.stringify(x)}`));
+    e.on("error", (x) => trace(`  ${d.name} error ${String(x)}`));
+  };
   const connect = async (d: SimDevice) => {
     d.engine = await connectExistingVault({
       vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
       options: ALL_ON, vaultId, keyring: await ringOf(d), keyringSeen: d.seen, ...timing,
     });
-    d.engine.on("activity", (x) => trace(`  ${d.name} ${JSON.stringify(x)}`));
-    d.engine.on("error", (e) => trace(`  ${d.name} error ${String(e)}`));
+    listen(d, d.engine);
+  };
+  /** The app starts its engine from the saved sync state, as after a
+   * restart or a new login. */
+  const startFromState = async (d: SimDevice) => {
+    d.engine = new SyncEngine({
+      vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
+      options: ALL_ON, vaultId, useKeyring: true, keyringSeen: d.seen, ...timing,
+    });
+    listen(d, d.engine);
+    await d.engine.start();
   };
   first.engine.on("activity", (x) => trace(`  ${first.name} ${JSON.stringify(x)}`));
   await connect(owner.devices[1]!);
 
+  /** Sessions of users none of whose devices is signed in since a restore
+   * (all of them offline then), for reading what the server holds. */
+  const watchers = new Map<SimUser, SyncApi>();
   /** The user's session on a device still signed in (the one that replaced
    * the keys last always is), without the gate. */
-  const session = (u: SimUser) => ungated(u.devices.find((x) => !x.relogin)!);
+  const session = (u: SimUser) => {
+    const d = u.devices.find((x) => !x.relogin);
+    return d ? ungated(d) : watchers.get(u)!;
+  };
+  const watch = async () => {
+    for (const u of users) {
+      if (u.devices.some((x) => !x.relogin) || watchers.has(u)) continue;
+      const a = await SyncAccount.logIn(new SyncApi(server.url, nextKeyGate(u)), u.email, u.password, { name: `${u.name} watcher`, platform: "test" });
+      watchers.set(u, a.api);
+    }
+  };
   // The chain and invite list, read as the owner without the gate.
   const observer = () => session(owner);
   const observe = async () => {
@@ -401,7 +539,10 @@ async function runSeed(seed: number) {
       await d.engine?.stop();
       d.account = await SyncAccount.logIn(new SyncApi(server.url, d.gate), u.email, u.password, { name: d.name, platform: "test" });
       d.relogin = false;
-      if (u.standing !== "out") {
+      if (d.fromState) {
+        d.fromState = false;
+        await startFromState(d);
+      } else if (u.standing !== "out") {
         await connect(d);
       } else {
         d.engine = new SyncEngine({
@@ -453,6 +594,7 @@ async function runSeed(seed: number) {
       expect(gone instanceof SyncApiError && gone.status, `seed ${seed}: ${x.name} still signed in`).toBe(401);
     }
     const notices: KeyNotice[] = [];
+    watchers.delete(u);
     const done = await finishKeyChange(d.account.api, d.account, notices, await ringOf(d));
     for (const w of done.warnings) trace(`  ${d.name} warning: ${w}`);
     if (u === owner) {
@@ -461,16 +603,70 @@ async function runSeed(seed: number) {
     }
   };
 
+  /** After a restore of the server, a device whose engine stopped as
+   * restored is reconnected by its user, as the app's Reconnect does it:
+   * when the keyring went back as well, its floor on this device starts
+   * over. A vault the server no longer has for this user (one they joined
+   * after the backup) is let go: the user moves on, and an engine on the
+   * same state finds them out of the vault. */
+  const reconnect = async (d: SimDevice) => {
+    let cause: RestoreCause | undefined = d.engine!.status.restoredBy;
+    ran[`reconnect (${cause ?? "changes"})`]++;
+    trace(`${d.name} reconnects after a restore (${cause})`);
+    d.lost = null;
+    await d.engine!.stop();
+    const opts = {
+      vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
+      options: ALL_ON, vaultId, useKeyring: true, keyringSeen: d.seen, ...timing,
+      beforeStart: (e: SyncEngine) => {
+        d.engine = e;
+        listen(d, e);
+      },
+    };
+    try {
+      try {
+        await reconnectVault({ ...opts, ...(cause && { cause }) });
+      } catch (e) {
+        if (!(e instanceof KeyringRollbackError) || cause === "keyring") throw e;
+        cause = "keyring";
+        await reconnectVault({ ...opts, cause });
+      }
+    } catch (e) {
+      if (!(e instanceof VaultGoneError)) throw e;
+      ran["vault gone"]++;
+      trace(`${d.name}: the vault is gone for ${d.user.name}`);
+      if (cause === "keyring") await d.seen.clear();
+      await startFromState(d);
+    }
+  };
+
+  /** A device that synced with the server since a restore that lost what
+   * it had seen, and did so by itself, recovered automatically. */
+  const noteRecovered = async (d: SimDevice) => {
+    if (!d.lost || d.engine!.status.state === "restored") return;
+    const st = await d.state.load(vaultId);
+    if (st?.generation === d.lost.generation) return;
+    if (d.lost.behind) {
+      ran["automatic recovery"]++;
+      trace(`${d.name} recovered by itself`);
+    }
+    d.lost = null;
+  };
+
   /** A device whose engine stopped at a removal starts again once its user
-   * is back in the vault (pending or active). */
+   * is back in the vault (pending or active); one stopped by a restore is
+   * reconnected. */
   const revive = async () => {
     await relogin();
     for (const d of all) {
-      if (d.online && d.user.standing !== "out" && d.engine!.status.state === "removed") {
+      if (!d.online || d.relogin) continue;
+      if (d.engine!.status.state === "restored") await reconnect(d);
+      if (d.user.standing !== "out" && d.engine!.status.state === "removed") {
         trace(`${d.name} reconnects`);
         await d.engine!.stop();
         await connect(d);
       }
+      await noteRecovered(d);
     }
   };
 
@@ -527,8 +723,13 @@ async function runSeed(seed: number) {
     await d.vault.modify(f, (await d.vault.read(f)) + text + "\n");
     trace(`${d.name} (${d.user.standing}) append ${text} to ${f.path}`);
   };
+  /** Files deleted on purpose that the server knew, by file id, and the
+   * seq of the last tombstone of each checked in the deleted listing. */
+  const deletions = new Map<string, number>();
   const deleteFile = async (d: SimDevice, f: TFile) => {
     for (const t of (await d.vault.read(f)).split("\n")) if (t.startsWith("token-")) knowinglyDeleted.add(t);
+    const id = d.engine?.fileIdOf(f.path);
+    if (id && !deletions.has(id)) deletions.set(id, 0);
     trace(`${d.name} delete ${f.path}`);
     await d.vault.delete(f);
   };
@@ -547,6 +748,10 @@ async function runSeed(seed: number) {
   const offlinePastRetention = async () => {
     for (const x of all) x.online = true;
     await revive();
+    // Everyone settles first, the owner's devices first: a key change a
+    // restore took back is accepted again, and the member's devices rekey,
+    // so that the writer below can commit at once.
+    for (let i = 0; i < 2; i++) for (const x of all) await x.engine!.syncNow();
     // The owner's devices always qualify.
     const away = pick(all.filter((x) => x.user.standing !== "out" && x.user.standing !== "pending"));
     await away.engine!.syncNow();
@@ -596,12 +801,232 @@ async function runSeed(seed: number) {
     await away.engine!.syncNow();
   };
 
+  /** Every change the server holds for the vault, oldest first. */
+  const allChangesNow = async () => {
+    const out: RemoteChange[] = [];
+    for (let since = 0; ; ) {
+      const page = await observer().changes(vaultId, since, 500);
+      out.push(...page.changes);
+      const last = page.changes.at(-1)?.seq;
+      if (last === undefined || last >= page.headSeq) return out;
+      since = last;
+    }
+  };
+
+  /** A file deleted on purpose whose tombstone on the server is younger
+   * than the retention period is in the deleted listing, and the server
+   * still holds an earlier version of it, with its content, to restore. A
+   * tombstone put back after a restore is checked again. */
+  const checkDeletedListed = async () => {
+    if (deletions.size === 0) return;
+    const newest = new Map<string, RemoteChange>();
+    for (const c of await allChangesNow()) newest.set(c.fileId, c);
+    let listed: Set<string> | null = null;
+    for (const [id, checked] of deletions) {
+      const c = newest.get(id);
+      if (!c?.deleted || c.seq === checked) continue;
+      deletions.set(id, c.seq);
+      // Read the listing and the versions well within the period.
+      if (Date.now() - c.time > RETENTION_S * 1000 - 400) {
+        ran["deleted too old to check"]++;
+        continue;
+      }
+      listed ??= new Set((await observer().deleted(vaultId)).map((x) => x.fileId));
+      const earlier = (await observer().versions(vaultId, id)).filter((v) => v.version < c.version && !v.deleted).at(-1);
+      // Deleted before it ever had content on the server: nothing to list.
+      if (!earlier) continue;
+      expect(listed.has(id), `seed ${seed}: deleted file ${id} (seq ${c.seq}) is not in the deleted listing`).toBe(true);
+      if (earlier.contentBlobId) await observer().getBlob(vaultId, earlier.contentBlobId);
+      ran["deleted listed"]++;
+    }
+  };
+
+  /** A device's app is killed at `point` and starts again from what it
+   * saved: a new vault scan, the same account, and a new engine on the
+   * saved sync state. Before a kill after an upload or a commit, the
+   * device writes something; before a kill mid-pull, another writer's
+   * device writes to two files. */
+  const crash = async (point: KillPoint) => {
+    const ready = (x: SimDevice) =>
+      x.online && !x.relogin && x.user.standing !== "out" && x.user.standing !== "pending" &&
+      !["restored", "removed", "signed-out"].includes(x.engine!.status.state);
+    const writers = all.filter((x) => ready(x) && writes(x.user.standing));
+    const shared = (x: SimDevice) => x.vault.getMarkdownFiles().filter((f) => !isLocalOnly(x, f.path));
+    const write = async (w: SimDevice) => {
+      const xs = shared(w);
+      if (xs.length && rand() < 0.8) return append(w, pick(xs));
+      const p = `crash${seed}-${counter++}.md`;
+      w.created.add(p);
+      await append(w, await w.vault.create(p, ""));
+    };
+    let d: SimDevice;
+    const plan = { point, blobs: 0, fired: false };
+    if (point === "mid-pull") {
+      const readers = all.filter(ready);
+      if (!readers.length) return;
+      d = pick(readers);
+      const others = writers.filter((x) => x !== d);
+      if (!others.length) return;
+      const w = pick(others);
+      await d.engine!.syncNow();
+      d.kill = plan;
+      trace(`${d.name} is to be killed mid-pull`);
+      for (let i = 0; i < 2; i++) await write(w);
+      await w.engine!.syncNow();
+      await d.engine!.syncNow();
+    } else {
+      if (!writers.length) return;
+      d = pick(writers);
+      d.kill = plan;
+      trace(`${d.name} is to be killed ${point}`);
+      await write(d);
+      await d.engine!.syncNow();
+    }
+    d.kill = null;
+    if (!plan.fired) {
+      unfiredKills++;
+      trace(`${d.name} was not killed: nothing came to that point`);
+      return;
+    }
+    ran[`kill ${point}`]++;
+    trace(`${d.name} killed ${point}; it starts again`);
+    await d.engine!.stop();
+    d.vault.close();
+    d.vault = new Vault(d.adapter);
+    await d.vault.load();
+    d.dead = false;
+    d.state.dead = false;
+    await startFromState(d);
+  };
+
+  /** The server process is restarted on the same data, or killed and
+   * started again. */
+  const restartServer = async () => {
+    const kill = rand() < 0.5;
+    trace(`server ${kill ? "killed" : "restarted"}`);
+    await server.restart({ kill });
+    ran[kill ? "server kill" : "server restart"]++;
+  };
+
+  interface Backup {
+    file: string;
+    /** Each user's invite link when it was taken: a restore brings those
+     * invites back as they were. */
+    links: Map<SimUser, string | null>;
+    round: number;
+  }
+  let open: Backup | null = null;
+  const takeBackup = async (round: number): Promise<Backup> => {
+    trace("server backed up");
+    ran.backup++;
+    return { file: await server.backup(), links: new Map(users.map((u) => [u, u.link])), round };
+  };
+  /** The admin restores the server from `b`, which signs everyone out:
+   * each online device logs in again and starts from its saved state, and
+   * the others do once they come back. */
+  const restoreFrom = async (b: Backup) => {
+    trace(`server restored from the backup of round ${b.round}`);
+    await server.restore(b.file);
+    ran.restore++;
+    // What the restored server holds, read as the owner on a session of
+    // its own, before any device puts anything back.
+    const o = await SyncAccount.logIn(new SyncApi(server.url, nextKeyGate(owner)), owner.email, owner.password, { name: "Owner watcher", platform: "test" });
+    const view = await loadVaultKeys(o.api, o, vaultId);
+    const newestOf = new Map<string, RemoteChange>();
+    for (let since = 0; ; ) {
+      const page = await o.api.changes(vaultId, since, 500);
+      for (const c of page.changes) newestOf.set(c.fileId, c);
+      const last = page.changes.at(-1)?.seq;
+      if (last === undefined || last >= page.headSeq) break;
+      since = last;
+    }
+    const held = new Set([...newestOf.values()].filter((c) => !c.deleted).map((c) => openMeta(vaultId, view.epochs.get(c.epoch)!, c).path));
+    for (const d of all) {
+      for (const p of Object.keys(await snapshot(d.adapter))) if (!held.has(p) && !isLocalOnly(d, p)) d.restoreOnly.add(p);
+    }
+    const head = fromDb<{ head: number | null }>("SELECT MAX(seq) AS head FROM changes WHERE vault_id = ?", vaultId)[0]?.head ?? 0;
+    for (const d of all) {
+      const st = await d.state.load(vaultId);
+      const known = Math.max(st?.cursor ?? 0, st?.committedSeq ?? 0);
+      if (d.lost && d.lost.generation === st?.generation) d.lost.behind ||= known > head;
+      else d.lost = { generation: st?.generation, behind: known > head };
+      d.relogin = true;
+      d.fromState = true;
+    }
+    for (const u of users) u.link = b.links.get(u) ?? null;
+    admin = await SyncAccount.logIn(new SyncApi(server.url), "admin@example.com", "admin pw", { name: "x", platform: "test" });
+    watchers.clear();
+    await relogin();
+    await watch();
+    await observe();
+    await revive();
+    await observe();
+  };
+
+  /** A writer's device writes and syncs past a backup, alone, and goes
+   * away. The server is restored from that backup; the others write on,
+   * past its cursor, and the server is backed up and restored once more.
+   * Then it comes back, and puts back what it wrote. */
+  const twoRestoresAway = async () => {
+    if (open) {
+      await restoreFrom(open);
+      open = null;
+    }
+    for (const x of all) x.online = true;
+    await revive();
+    const away = pick(all.filter((x) => !x.relogin && writes(x.user.standing) && x.engine!.status.state !== "restored"));
+    for (const x of all) await x.engine!.syncNow();
+    const first = await takeBackup(-1);
+    for (const x of all) if (x !== away) x.online = false;
+    const mine = away.vault.getMarkdownFiles().filter((f) => !isLocalOnly(away, f.path));
+    const f = mine.length ? pick(mine) : await away.vault.create(`away${seed}-${counter++}.md`, "");
+    if (!mine.length) away.created.add(f.path);
+    await append(away, f);
+    const token = tokens.at(-1)!.text;
+    await away.engine!.syncNow();
+    const st = (await away.state.load(vaultId))!;
+    const uploaded = Object.values(st.files).some((e) => e.base?.includes(token));
+    trace(`${away.name} goes away through two restores (${token} ${uploaded ? "uploaded" : "not uploaded"})`);
+    away.online = false;
+    for (const x of all) if (x !== away) x.online = true;
+    await restoreFrom(first);
+    const w = pick(all.filter((x) => x !== away && x.online && !x.relogin && writes(x.user.standing)));
+    const step = async () => {
+      for (let i = 0; i < 2; i++) {
+        const p = `between${seed}-${counter++}.md`;
+        w.created.add(p);
+        await append(w, await w.vault.create(p, ""));
+      }
+      await w.engine!.syncNow();
+    };
+    await step();
+    const second = await takeBackup(-1);
+    await step();
+    await restoreFrom(second);
+    away.online = true;
+    await revive();
+    await away.engine!.syncNow();
+    ran["two restores while away"]++;
+    if (uploaded && writes(away.user.standing)) {
+      // Another device of the owner gets it from the server.
+      const o = owner.devices.find((x) => x !== away)!;
+      await o.engine!.syncNow();
+      const text = Object.values(await snapshot(o.adapter)).join("\n");
+      expect(text.includes(token), `seed ${seed}: ${away.name}'s ${token} did not come back after two restores`).toBe(true);
+      ran["text back after two restores"]++;
+    }
+  };
+
   try {
     for (let round = 0; round < 40; round++) {
       await observe();
       await revive();
       if (round === 20) {
         await offlinePastRetention();
+        await observe();
+      }
+      if (round === 30) {
+        await twoRestoresAway();
         await observe();
       }
       if (rand() < 0.3) await sharingAction();
@@ -622,7 +1047,7 @@ async function runSeed(seed: number) {
         const to = `${pick(["", "notes/", "moved/"])}renamed${seed}-${counter++}.md`;
         trace(`${d.name} rename ${f.path} -> ${to}`);
         if (!d.vault.getAbstractFileByPath(to)) {
-          for (const set of [d.created, d.ownNew, d.haltRenamed]) if (set.delete(f.path)) set.add(to);
+          for (const set of [d.created, d.ownNew, d.haltRenamed, d.restoreOnly]) if (set.delete(f.path)) set.add(to);
           if (isLocalOnly(d, f.path)) d.localOnly.add(to);
           // Known limit (parked for milestone 3, like renames made outside
           // Tessera): an engine halted at a removal does not follow the
@@ -639,8 +1064,9 @@ async function runSeed(seed: number) {
         d.online = !d.online;
         trace(`${d.name} online=${d.online}`);
       } else if (action < 0.95) {
-        if (d.online && !d.relogin && !d.user.bootstrapped) await bootstrap(d.user);
-      } else if (d.online && !d.relogin) {
+        // Not while a backup waits to be restored: see the top.
+        if (!open && d.online && !d.relogin && !d.user.bootstrapped) await bootstrap(d.user);
+      } else if (!open && d.online && !d.relogin) {
         await lostDevice(d);
       }
       for (const x of all) {
@@ -650,6 +1076,26 @@ async function runSeed(seed: number) {
         }
       }
       if (rand() < 0.15) await housekeeping();
+      const crashes = rand();
+      if (crashes < 0.15) {
+        await revive();
+        await crash(pick<KillPoint>(["after blob upload", "after commit", "mid-pull"]));
+      } else if (crashes < 0.2) {
+        await restartServer();
+      }
+      const backups = rand();
+      if (!open && backups < 0.08) {
+        open = await takeBackup(round);
+      } else if (open && round - open.round >= 2 && backups < 0.25) {
+        await restoreFrom(open);
+        open = null;
+      }
+      await checkDeletedListed();
+    }
+    // A backup still waiting is restored now.
+    if (open) {
+      await restoreFrom(open);
+      open = null;
     }
 
     // Past the retention period, housekeeping runs once more: the devices
@@ -727,7 +1173,8 @@ async function runSeed(seed: number) {
         const localOnly = new Set(st.localOnly ?? []);
         // Local copies stay on their device, and so do a reader's own new
         // files that never reached the server. Every other file must match.
-        const ownOnly = (p: string) => u.standing === "reader" && !tracked.has(p) && (d.ownNew.has(p) || d.haltRenamed.has(p));
+        const ownOnly = (p: string) =>
+          u.standing === "reader" && !tracked.has(p) && (d.ownNew.has(p) || d.haltRenamed.has(p) || d.restoreOnly.has(p));
         const shared = Object.fromEntries(Object.entries(snaps.get(d)!).filter(([p]) => !localOnly.has(p) && !ownOnly(p)));
         // No local copy reaches the shared files, apart from the known limit
         // of one renamed while the engine was halted at a removal.
@@ -911,6 +1358,9 @@ async function runSeed(seed: number) {
         }
       }
     }
+  } catch (e) {
+    if (process.env.SIM_TRACE_DIR) writeFileSync(join(process.env.SIM_TRACE_DIR, `seed-${seed}.txt`), `${traced.join("\n")}\n${String(e)}\n`);
+    throw e;
   } finally {
     for (const d of all) await d.engine?.stop();
   }
@@ -936,5 +1386,12 @@ describe("sharing simulation", () => {
   it("checked the commitments of users from before next keys across the seeds", () => {
     expect(commitmentChecks).toBeGreaterThan(0);
     expect(bootstrapChecks).toBeGreaterThan(0);
+  });
+  it("ran every crash and restore action and every recovery path across the seeds", () => {
+    process.stderr.write(`crash and restore counts: ${JSON.stringify({ ...ran, unfiredKills })}\n`);
+    const manual = ran["reconnect (changes)"] + ran["reconnect (chain)"] + ran["reconnect (keyring)"];
+    const required = Object.entries(ran).filter(([k]) => !k.startsWith("reconnect") && k !== "vault gone" && k !== "deleted too old to check");
+    expect(required.filter(([, n]) => n === 0).map(([k]) => k)).toEqual([]);
+    expect(manual, "no device took the manual Reconnect").toBeGreaterThan(0);
   });
 });
