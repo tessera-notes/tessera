@@ -37,14 +37,22 @@
 // not re-applied after a restore, and users replace keys again by hand).
 
 import { DatabaseSync } from "node:sqlite";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Vault, type TFile } from "@tessera-notes/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, decrypt, equalBytes, fromB64u, newAccount, openSealed, sha256, verify, type UserKeys } from "../src/crypto";
-import { connectExistingVault, connectNewVault, reconnectVault, SyncEngine, VaultGoneError, type RestoreCause } from "../src/engine";
+import {
+  connectExistingVault,
+  connectNewVault,
+  reconnectVault,
+  SyncEngine,
+  uploadAsNewVault,
+  VaultGoneError,
+  type RestoreCause,
+} from "../src/engine";
 import { finishKeyChange } from "../src/finish-keychange";
 import { KeyChangedError, Keyring, KeyringRollbackError, MemoryKeyringVersionStore, type KeyNotice } from "../src/keyring";
 import { CHANGE_DOMAIN, type ChangeRecord, type Role } from "../src/records";
@@ -124,9 +132,14 @@ const ran = {
   "reconnect (chain)": 0,
   "reconnect (keyring)": 0,
   "vault gone": 0,
+  /** A user the vault was gone for uploaded their folder as a vault of
+   * their own, as the app offers. */
+  "upload as new": 0,
   "deleted listed": 0,
   "deleted too old to check": 0,
 };
+/** Users who moved to a vault of their own, checked at the end of a seed. */
+let movedChecked = 0;
 /** Kills armed that never fired (nothing to upload or pull). */
 let unfiredKills = 0;
 
@@ -189,6 +202,10 @@ interface SimUser {
   old: boolean;
   /** It has one: logins register one from then on. */
   bootstrapped: boolean;
+  /** The vault this user uploaded their folder as after the shared vault
+   * was gone for them (see `moveOn`): they are out of the shared vault for
+   * good, and their devices sync that one. */
+  home: string | null;
 }
 
 interface SimDevice extends Device {
@@ -231,6 +248,9 @@ interface SimDevice extends Device {
    * went back below what it had seen (so the server lost something it
    * holds). */
   lost: { generation: string | undefined; behind: boolean } | null;
+  /** The vault this device's folder syncs: the shared one, or its user's
+   * own (`SimUser.home`). */
+  home: string;
 }
 
 interface Token {
@@ -316,7 +336,7 @@ async function runSeed(seed: number) {
     const user: SimUser = {
       name, ...creds, replaced: 0, thieves: [],
       devices: [], link: null, standing: name === "Owner" ? "owner" : "out", lastDemotion: 0, held: [],
-      old, bootstrapped: !old,
+      old, bootstrapped: !old, home: null,
     };
     for (const which of ["laptop", "phone"]) {
       const d = {
@@ -333,6 +353,7 @@ async function runSeed(seed: number) {
         kill: null,
         fromState: false,
         lost: null,
+        home: "",
       } as SimDevice;
       const die = () => {
         d.dead = true;
@@ -351,8 +372,11 @@ async function runSeed(seed: number) {
           if (method === "PUT" && blob) k.blobs++;
           else if (method === "POST" && url.endsWith("/commit") && k.blobs > 0) throw die();
         } else if (k?.point === "after commit" && method === "POST" && url.endsWith("/commit")) {
-          // The server commits; the app dies before it hears so.
-          await (await fetch(input, init)).arrayBuffer();
+          // The server commits; the app dies before it hears so. A commit
+          // the server refused leaves nothing to lose: no kill yet.
+          const res = await fetch(input, init);
+          const body = res.ok ? ((await res.clone().json()) as { results?: { ok: boolean }[] }) : {};
+          if (!body.results?.some((r) => r.ok)) return res;
           throw die();
         } else if (k?.point === "mid-pull" && method === "GET" && blob) {
           // The first change fetched is written to disk; the app dies
@@ -379,14 +403,16 @@ async function runSeed(seed: number) {
   });
   first.engine = created.engine;
   const vaultId = created.vaultId;
+  for (const d of all) d.home = vaultId;
   const listen = (d: SimDevice, e: SyncEngine) => {
     e.on("activity", (x) => trace(`  ${d.name} ${JSON.stringify(x)}`));
     e.on("error", (x) => trace(`  ${d.name} error ${String(x)}`));
   };
-  const connect = async (d: SimDevice) => {
+  const connect = async (d: SimDevice, id = vaultId) => {
+    d.home = id;
     d.engine = await connectExistingVault({
       vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
-      options: ALL_ON, vaultId, keyring: await ringOf(d), keyringSeen: d.seen, ...timing,
+      options: ALL_ON, vaultId: id, keyring: await ringOf(d), keyringSeen: d.seen, ...timing,
     });
     listen(d, d.engine);
   };
@@ -395,7 +421,7 @@ async function runSeed(seed: number) {
   const startFromState = async (d: SimDevice) => {
     d.engine = new SyncEngine({
       vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
-      options: ALL_ON, vaultId, useKeyring: true, keyringSeen: d.seen, ...timing,
+      options: ALL_ON, vaultId: d.home, useKeyring: true, keyringSeen: d.seen, ...timing,
     });
     listen(d, d.engine);
     await d.engine.start();
@@ -545,11 +571,7 @@ async function runSeed(seed: number) {
       } else if (u.standing !== "out") {
         await connect(d);
       } else {
-        d.engine = new SyncEngine({
-          vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
-          options: ALL_ON, vaultId, useKeyring: true, keyringSeen: d.seen, ...timing,
-        });
-        await d.engine.start();
+        await startFromState(d);
       }
     }
   };
@@ -607,8 +629,8 @@ async function runSeed(seed: number) {
    * restored is reconnected by its user, as the app's Reconnect does it:
    * when the keyring went back as well, its floor on this device starts
    * over. A vault the server no longer has for this user (one they joined
-   * after the backup) is let go: the user moves on, and an engine on the
-   * same state finds them out of the vault. */
+   * after the backup, or their own made after it) is left for one of their
+   * own (`moveOn`). */
   const reconnect = async (d: SimDevice) => {
     let cause: RestoreCause | undefined = d.engine!.status.restoredBy;
     ran[`reconnect (${cause ?? "changes"})`]++;
@@ -617,7 +639,7 @@ async function runSeed(seed: number) {
     await d.engine!.stop();
     const opts = {
       vault: d.vault, api: d.account.api, account: d.account, state: d.state, deviceName: d.name,
-      options: ALL_ON, vaultId, useKeyring: true, keyringSeen: d.seen, ...timing,
+      options: ALL_ON, vaultId: d.home, useKeyring: true, keyringSeen: d.seen, ...timing,
       beforeStart: (e: SyncEngine) => {
         d.engine = e;
         listen(d, e);
@@ -635,8 +657,34 @@ async function runSeed(seed: number) {
       if (!(e instanceof VaultGoneError)) throw e;
       ran["vault gone"]++;
       trace(`${d.name}: the vault is gone for ${d.user.name}`);
-      if (cause === "keyring") await d.seen.clear();
-      await startFromState(d);
+      await moveOn(d, cause === "keyring");
+    }
+  };
+
+  /** The vault this device syncs is gone for its user. The app offers to
+   * upload the folder as a new vault: the user's first device to find it
+   * gone does so (with the keyring's floor starting over when the keyring
+   * went back with the server, as the app does), and the user connects
+   * their other devices to that vault. From then on the user is out of the
+   * shared vault for good (not invited again). */
+  const moveOn = async (d: SimDevice, keyringBack: boolean) => {
+    const u = d.user;
+    if (keyringBack) await d.seen.clear();
+    if (!u.home || u.home === d.home) {
+      const made = await uploadAsNewVault({
+        fromVaultId: d.home, vault: d.vault, api: d.account.api, account: d.account, keyring: await ringOf(d),
+        keyringSeen: d.seen, state: d.state, deviceName: d.name, options: ALL_ON, name: `${u.name}'s notes`, ...timing,
+        beforeStart: (e) => {
+          d.engine = e;
+          listen(d, e);
+        },
+      });
+      u.home = d.home = made.vaultId;
+      ran["upload as new"]++;
+      trace(`${d.name} uploads the folder as ${u.name}'s own vault ${u.home}`);
+    } else {
+      trace(`${d.name} connects to ${u.name}'s own vault`);
+      await connect(d, u.home);
     }
   };
 
@@ -644,7 +692,7 @@ async function runSeed(seed: number) {
    * it had seen, and did so by itself, recovered automatically. */
   const noteRecovered = async (d: SimDevice) => {
     if (!d.lost || d.engine!.status.state === "restored") return;
-    const st = await d.state.load(vaultId);
+    const st = await d.state.load(d.home);
     if (st?.generation === d.lost.generation) return;
     if (d.lost.behind) {
       ran["automatic recovery"]++;
@@ -661,6 +709,13 @@ async function runSeed(seed: number) {
     for (const d of all) {
       if (!d.online || d.relogin) continue;
       if (d.engine!.status.state === "restored") await reconnect(d);
+      // A user who moved to a vault of their own connects their other
+      // devices to it once they find themselves out of the shared one.
+      if (d.user.home && d.home !== d.user.home && d.engine!.status.state === "removed") {
+        trace(`${d.name} connects to ${d.user.name}'s own vault`);
+        await d.engine!.stop();
+        await connect(d, d.user.home);
+      }
       if (d.user.standing !== "out" && d.engine!.status.state === "removed") {
         trace(`${d.name} reconnects`);
         await d.engine!.stop();
@@ -682,7 +737,7 @@ async function runSeed(seed: number) {
     const choices: (() => Promise<void>)[] = [];
     // Twice as likely as any one owner action, so more members end active.
     for (const u of members) {
-      if (u.link && u.devices[0]!.online) choices.push(() => accept(u), () => accept(u));
+      if (u.link && !u.home && u.devices[0]!.online) choices.push(() => accept(u), () => accept(u));
     }
     if (od.length) {
       const d = pick(od);
@@ -708,7 +763,7 @@ async function runSeed(seed: number) {
             u.link = null;
           });
         }
-        if (u.standing === "out" && !u.link) choices.push(() => invite(d, u, rand() < 0.5 ? "editor" : "reader"));
+        if (u.standing === "out" && !u.link && !u.home) choices.push(() => invite(d, u, rand() < 0.5 ? "editor" : "reader"));
       }
     }
     if (choices.length) await pick(choices)();
@@ -748,16 +803,16 @@ async function runSeed(seed: number) {
   const offlinePastRetention = async () => {
     for (const x of all) x.online = true;
     await revive();
-    // Everyone settles first, the owner's devices first: a key change a
-    // restore took back is accepted again, and the member's devices rekey,
-    // so that the writer below can commit at once.
-    for (let i = 0; i < 2; i++) for (const x of all) await x.engine!.syncNow();
     // The owner's devices always qualify.
     const away = pick(all.filter((x) => x.user.standing !== "out" && x.user.standing !== "pending"));
     await away.engine!.syncNow();
+    // Preconditions, so that a failure below names its cause: the device
+    // synced cleanly, and its cursor is not past the server's head.
+    expect(away.engine!.status, `seed ${seed}: ${away.name} before going offline`).toMatchObject({ state: "idle", errors: [] });
     away.online = false;
     const known = await away.state.load(vaultId);
     const cursor = known?.cursor ?? 0;
+    expect(cursor, `seed ${seed}: ${away.name}'s cursor is past the head`).toBeLessThanOrEqual(dbHead());
     const knownPaths = new Set(Object.values(known?.files ?? {}).filter((f) => !f.deleted).map((f) => f.path));
     trace(`${away.name} goes offline past the retention period at ${cursor}`);
     // It writes while offline.
@@ -778,10 +833,17 @@ async function runSeed(seed: number) {
       w.created.add(f.path);
       await w.engine!.syncNow();
     }
+    const versionOf = async () => (await w.state.load(vaultId))!.files[w.engine!.fileIdOf(f.path) ?? ""]?.version ?? 0;
+    const startVersion = await versionOf();
+    const startHead = dbHead();
     for (let i = 0; i < 2; i++) {
       await append(w, f);
       await w.engine!.syncNow();
+      expect(w.engine!.status, `seed ${seed}: ${w.name} writing while ${away.name} is away`).toMatchObject({ state: "idle", errors: [] });
     }
+    // Both commits landed.
+    expect(await versionOf(), `seed ${seed}: ${w.name}'s two versions of ${f.path}`).toBeGreaterThanOrEqual(startVersion + 2);
+    expect(dbHead(), `seed ${seed}: the head after ${w.name}'s commits`).toBeGreaterThanOrEqual(startHead + 2);
     const others = shared().filter((x) => x !== f);
     const g = others.length ? pick(others) : null;
     if (g) {
@@ -801,6 +863,9 @@ async function runSeed(seed: number) {
     await away.engine!.syncNow();
   };
 
+  /** The vault's head seq, as the server's database holds it. */
+  const dbHead = () => fromDb<{ head: number | null }>("SELECT MAX(seq) AS head FROM changes WHERE vault_id = ?", vaultId)[0]?.head ?? 0;
+
   /** Every change the server holds for the vault, oldest first. */
   const allChangesNow = async () => {
     const out: RemoteChange[] = [];
@@ -819,23 +884,34 @@ async function runSeed(seed: number) {
    * tombstone put back after a restore is checked again. */
   const checkDeletedListed = async () => {
     if (deletions.size === 0) return;
-    const newest = new Map<string, RemoteChange>();
-    for (const c of await allChangesNow()) newest.set(c.fileId, c);
-    let listed: Set<string> | null = null;
-    for (const [id, checked] of deletions) {
-      const c = newest.get(id);
-      if (!c?.deleted || c.seq === checked) continue;
-      deletions.set(id, c.seq);
+    const newestNow = async () => {
+      const out = new Map<string, RemoteChange>();
+      for (const c of await allChangesNow()) out.set(c.fileId, c);
+      return out;
+    };
+    const candidates: RemoteChange[] = [];
+    for (const [id, c] of await newestNow()) {
+      if (!deletions.has(id) || !c.deleted || c.seq === deletions.get(id)) continue;
       // Read the listing and the versions well within the period.
       if (Date.now() - c.time > RETENTION_S * 1000 - 400) {
+        deletions.set(id, c.seq);
         ran["deleted too old to check"]++;
         continue;
       }
-      listed ??= new Set((await observer().deleted(vaultId)).map((x) => x.fileId));
-      const earlier = (await observer().versions(vaultId, id)).filter((v) => v.version < c.version && !v.deleted).at(-1);
+      candidates.push(c);
+    }
+    if (candidates.length === 0) return;
+    const listed = new Set((await observer().deleted(vaultId)).map((x) => x.fileId));
+    // Devices sync meanwhile: only a tombstone that was the file's newest
+    // change both before and after the listing was read must be in it.
+    const after = await newestNow();
+    for (const c of candidates) {
+      if (after.get(c.fileId)?.seq !== c.seq) continue;
+      deletions.set(c.fileId, c.seq);
+      const earlier = (await observer().versions(vaultId, c.fileId)).filter((v) => v.version < c.version && !v.deleted).at(-1);
       // Deleted before it ever had content on the server: nothing to list.
       if (!earlier) continue;
-      expect(listed.has(id), `seed ${seed}: deleted file ${id} (seq ${c.seq}) is not in the deleted listing`).toBe(true);
+      expect(listed.has(c.fileId), `seed ${seed}: deleted file ${c.fileId} (seq ${c.seq}) is not in the deleted listing`).toBe(true);
       if (earlier.contentBlobId) await observer().getBlob(vaultId, earlier.contentBlobId);
       ran["deleted listed"]++;
     }
@@ -928,6 +1004,9 @@ async function runSeed(seed: number) {
     trace(`server restored from the backup of round ${b.round}`);
     await server.restore(b.file);
     ran.restore++;
+    // Each backup is restored once: its copy goes, so that runs of many
+    // seeds do not fill the temporary folder.
+    rmSync(dirname(b.file), { recursive: true, force: true });
     // What the restored server holds, read as the owner on a session of
     // its own, before any device puts anything back.
     const o = await SyncAccount.logIn(new SyncApi(server.url, nextKeyGate(owner)), owner.email, owner.password, { name: "Owner watcher", platform: "test" });
@@ -944,9 +1023,9 @@ async function runSeed(seed: number) {
     for (const d of all) {
       for (const p of Object.keys(await snapshot(d.adapter))) if (!held.has(p) && !isLocalOnly(d, p)) d.restoreOnly.add(p);
     }
-    const head = fromDb<{ head: number | null }>("SELECT MAX(seq) AS head FROM changes WHERE vault_id = ?", vaultId)[0]?.head ?? 0;
+    const head = dbHead();
     for (const d of all) {
-      const st = await d.state.load(vaultId);
+      const st = await d.state.load(d.home);
       const known = Math.max(st?.cursor ?? 0, st?.committedSeq ?? 0);
       if (d.lost && d.lost.generation === st?.generation) d.lost.behind ||= known > head;
       else d.lost = { generation: st?.generation, behind: known > head };
@@ -961,6 +1040,58 @@ async function runSeed(seed: number) {
     await observe();
     await revive();
     await observe();
+  };
+
+  /** The admin restores a backup from a timeline an earlier restore
+   * abandoned. A writer's device W writes to a shared file after backup 1,
+   * alone, and goes away; backup 2 holds that version. The server is
+   * restored from backup 1, and another writer's device V writes the same
+   * version of the file again, with other text, and more past it. Then the
+   * admin restores backup 2: what V synced at that version is not what the
+   * server holds there now, so V cannot tell what was lost and stops for
+   * the manual Reconnect ("changes"), which keeps its text. */
+  const abandonedTimeline = async () => {
+    if (open) {
+      await restoreFrom(open);
+      open = null;
+    }
+    for (const x of all) x.online = true;
+    await revive();
+    const writers = all.filter((x) => !x.relogin && writes(x.user.standing) && x.engine!.status.state !== "restored");
+    // The owner's devices always qualify.
+    const w = pick(writers);
+    const v = pick(writers.filter((x) => x !== w));
+    for (let i = 0; i < 2; i++) for (const x of all) await x.engine!.syncNow();
+    const known = (x: SimDevice) => x.vault.getMarkdownFiles().filter((f) => !isLocalOnly(x, f.path));
+    const both = known(w).filter((f) => known(v).some((g) => g.path === f.path));
+    const path = both.length ? pick(both).path : `timeline${seed}-${counter++}.md`;
+    if (!both.length) {
+      w.created.add(path);
+      await w.vault.create(path, "");
+      await w.engine!.syncNow();
+      await v.engine!.syncNow();
+    }
+    const first = await takeBackup(-1);
+    for (const x of all) if (x !== w) x.online = false;
+    await append(w, w.vault.getFileByPath(path)!);
+    await w.engine!.syncNow();
+    const second = await takeBackup(-1);
+    w.online = false;
+    for (const x of all) if (x !== w) x.online = true;
+    await restoreFrom(first);
+    const before = ran["reconnect (changes)"];
+    await append(v, v.vault.getFileByPath(path)!);
+    for (let i = 0; i < 2; i++) {
+      const p = `timeline${seed}-${counter++}.md`;
+      v.created.add(p);
+      await append(v, await v.vault.create(p, ""));
+    }
+    await v.engine!.syncNow();
+    trace(`${v.name} wrote over ${path} in the restored timeline`);
+    await restoreFrom(second);
+    trace(`the abandoned timeline: ${ran["reconnect (changes)"] - before} manual reconnects (changes)`);
+    w.online = true;
+    await revive();
   };
 
   /** A writer's device writes and syncs past a backup, alone, and goes
@@ -1023,6 +1154,10 @@ async function runSeed(seed: number) {
       await revive();
       if (round === 20) {
         await offlinePastRetention();
+        await observe();
+      }
+      if (round === 10) {
+        await abandonedTimeline();
         await observe();
       }
       if (round === 30) {
@@ -1266,7 +1401,27 @@ async function runSeed(seed: number) {
       for (const c of changes) {
         for (const k of opened) expect(() => decrypt(k, fromB64u(c.meta), `${vaultId}|${c.fileId}|${c.version}`)).toThrow();
       }
-      for (const x of u.devices) expect(after.get(x)!.state, `seed ${seed}: ${x.name} state`).toBe("removed");
+      // Devices of a user who moved to a vault of their own are checked
+      // below.
+      if (!u.home) for (const x of u.devices) expect(after.get(x)!.state, `seed ${seed}: ${x.name} state`).toBe("removed");
+    }
+    // A user who uploaded their folder as a vault of their own: every one of
+    // their devices syncs it, cleanly, and they hold the same files (apart
+    // from local copies).
+    for (const u of users) {
+      if (!u.home) continue;
+      movedChecked++;
+      let mine: Record<string, string> | null = null;
+      for (const d of u.devices) {
+        expect(d.home, `seed ${seed}: ${d.name} is not on ${u.name}'s own vault`).toBe(u.home);
+        expect(after.get(d)!, `seed ${seed}: ${d.name} state`).toMatchObject({ state: "idle", errors: [] });
+        const st = (await d.state.load(u.home))!;
+        expect(st.pending, `seed ${seed}: ${d.name} queued`).toEqual([]);
+        const localOnly = new Set(st.localOnly ?? []);
+        const files = Object.fromEntries(Object.entries(snaps.get(d)!).filter(([p]) => !localOnly.has(p)));
+        if (mine) expect(files, `seed ${seed}: ${d.name} differs in ${u.name}'s own vault`).toEqual(mine);
+        mine = files;
+      }
     }
 
     // Every user in the vault has a next key now: their chain entry commits
@@ -1388,10 +1543,12 @@ describe("sharing simulation", () => {
     expect(bootstrapChecks).toBeGreaterThan(0);
   });
   it("ran every crash and restore action and every recovery path across the seeds", () => {
-    process.stderr.write(`crash and restore counts: ${JSON.stringify({ ...ran, unfiredKills })}\n`);
-    const manual = ran["reconnect (changes)"] + ran["reconnect (chain)"] + ran["reconnect (keyring)"];
-    const required = Object.entries(ran).filter(([k]) => !k.startsWith("reconnect") && k !== "vault gone" && k !== "deleted too old to check");
+    process.stderr.write(`crash and restore counts: ${JSON.stringify({ ...ran, unfiredKills, movedChecked })}\n`);
+    // A vault gone for a user takes a member who joined after a backup and
+    // a keyring that went back with the server: some runs have none, so it
+    // is counted, not required.
+    const optional = ["deleted too old to check", "vault gone", "upload as new"];
+    const required = Object.entries(ran).filter(([k]) => !optional.includes(k));
     expect(required.filter(([, n]) => n === 0).map(([k]) => k)).toEqual([]);
-    expect(manual, "no device took the manual Reconnect").toBeGreaterThan(0);
   });
 });
