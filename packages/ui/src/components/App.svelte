@@ -65,6 +65,18 @@
     }
   });
 
+  // body.is-focused while the window has focus, as Obsidian (themes style the frame with it).
+  onMount(() => {
+    const set = () => document.body.classList.toggle("is-focused", document.hasFocus());
+    set();
+    window.addEventListener("focus", set);
+    window.addEventListener("blur", set);
+    return () => {
+      window.removeEventListener("focus", set);
+      window.removeEventListener("blur", set);
+    };
+  });
+
   onMount(() => {
     platform.onShare?.((s) => (pendingShare = s));
     platform.onInviteLink?.((url) => void invites.start(url));

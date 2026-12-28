@@ -1,6 +1,6 @@
 /* Note content: editor (CodeMirror) and reading view, using Obsidian's class names. */
 
-.markdown-source-view-wrapper > .markdown-source-view.cm-editor {
+.markdown-source-view-wrapper .cm-sizer > .cm-editor {
   flex: 1;
   outline: none;
   font-family: var(--font-text);
@@ -9,24 +9,29 @@
   color: var(--text-normal);
   background: transparent;
 }
-.markdown-source-view.cm-editor.cm-focused {
+.markdown-source-view .cm-editor.cm-focused {
   outline: none;
 }
-.markdown-source-view.cm-editor .cm-scroller {
+.markdown-source-view .cm-editor .cm-scroller {
   font-family: var(--font-text);
   line-height: var(--line-height-normal);
   padding: 0 0 50vh;
 }
-.markdown-source-view.cm-editor .cm-content {
+.markdown-source-view .cm-editor .cm-content {
   caret-color: var(--caret-color);
   padding: 0;
 }
-.markdown-source-view.cm-editor.is-readable-line-width .cm-content {
-  max-width: var(--file-line-width);
+.markdown-source-view .cm-sizer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
   width: 100%;
   margin: 0 auto;
 }
-.markdown-source-view.cm-editor .cm-line {
+.markdown-source-view.is-readable-line-width .cm-sizer {
+  max-width: var(--file-line-width);
+}
+.markdown-source-view .cm-editor .cm-line {
   padding: 0;
 }
 .markdown-source-view .cm-cursor {
@@ -63,8 +68,8 @@
   width: 0;
   overflow: visible;
 }
-.markdown-source-view-wrapper > .inline-title {
-  max-width: var(--file-line-width);
+.markdown-source-view-wrapper .cm-sizer > .inline-title {
+  max-width: none;
 }
 .inline-title {
   font-size: var(--inline-title-size);
@@ -373,7 +378,7 @@
 .callout {
   --callout-color: var(--color-blue-rgb);
   background: rgba(var(--callout-color), 0.1);
-  border: none;
+  border: var(--callout-border-width) solid rgba(var(--callout-color), var(--callout-border-opacity));
   border-radius: var(--callout-radius);
   padding: var(--callout-padding);
   margin: 1em 0;
@@ -384,7 +389,7 @@
 .callout-title {
   display: flex;
   align-items: flex-start;
-  gap: 4px;
+  gap: 8px;
   color: rgb(var(--callout-color));
   line-height: var(--line-height-tight);
 }
@@ -413,8 +418,12 @@
 .callout-fold.is-collapsed::after {
   content: "\25B8";
 }
+.callout-content {
+  display: flow-root;
+  padding-inline-start: calc(var(--icon-size) + 8px);
+}
 .callout-content > :first-child {
-  margin-top: 0.6em;
+  margin-top: 0.5em;
 }
 .callout-content > :last-child {
   margin-bottom: 0;

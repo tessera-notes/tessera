@@ -183,7 +183,7 @@ select.dropdown:focus {
   right: 0;
   height: 100%;
   display: flex;
-  background: var(--titlebar-background);
+  background: var(--tab-container-background);
   pointer-events: auto;
   -webkit-app-region: no-drag;
 }
@@ -337,7 +337,7 @@ select.dropdown:focus {
 .workspace-tab-header-container {
   height: var(--header-height);
   flex: none;
-  background: var(--background-secondary);
+  background: var(--tab-container-background);
   display: flex;
   align-items: stretch;
   padding: 0 0 0 8px;
@@ -1776,9 +1776,10 @@ button.start-page-quick {
   text-decoration: underline;
   cursor: pointer;
 }
-.metadata-add-button {
+.metadata-container .metadata-add-button {
   display: flex;
   width: fit-content;
+  height: auto;
   gap: 4px;
   background: transparent;
   box-shadow: none;

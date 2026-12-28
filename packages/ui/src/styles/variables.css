@@ -90,6 +90,7 @@ body {
   --header-height: 40px;
   --tab-max-width: 320px;
   --tab-width: 200px;
+  --tab-container-background: var(--background-secondary);
   --dialog-width: 560px;
   --input-height: 30px;
   --dialog-max-width: 80vw;
@@ -114,6 +115,7 @@ body {
   --checkbox-check: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>');
   --callout-padding: 16px;
   --callout-radius: var(--radius-m);
+  --callout-border-width: 1px;
   --callout-title-weight: var(--font-semibold);
   --code-size: var(--font-smaller);
   --code-radius: var(--radius-m);
@@ -182,6 +184,7 @@ body {
   --scrollbar-active-thumb-bg: color-mix(in oklch, white 20%, transparent);
   --modal-border-color: #3f3f3f;
   --background-modifier-cover: rgba(10, 10, 10, 0.4);
+  --callout-border-opacity: 0.05;
   --input-shadow: inset 0 0.5px 1px 0.5px rgba(255, 255, 255, 0.16), 0 2px 3px 0 rgba(0, 0, 0, 0.3), 0 1px 1.5px 0 rgba(0, 0, 0, 0.2), 0 1px 2px 0 rgba(0, 0, 0, 0.4);
   --text-selection: color-mix(in srgb, var(--interactive-accent) 35%, transparent);
 }
@@ -238,6 +241,7 @@ body {
   --scrollbar-active-thumb-bg: color-mix(in oklch, black 20%, transparent);
   --modal-border-color: #dadada;
   --background-modifier-cover: rgba(220, 220, 220, 0.4);
+  --callout-border-opacity: 0.05;
   --input-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 2px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 1.5px 0 rgba(0, 0, 0, 0.03), 0 1px 2px 0 rgba(0, 0, 0, 0.04);
   --text-selection: color-mix(in srgb, var(--interactive-accent) 25%, transparent);
 }

@@ -7,6 +7,8 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   { files: ["scripts/**", "*.js", "apps/desktop/src/main/**"], languageOptions: { globals: globals.node } },
+  // Dev tools run in Node and send functions into the apps' pages.
+  { files: ["tools/**"], languageOptions: { globals: { ...globals.node, ...globals.browser } } },
   {
     rules: {
       "no-irregular-whitespace": "error",

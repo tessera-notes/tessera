@@ -4,6 +4,8 @@
 // be built first (`pnpm compare:obsidian` does both).
 //
 // Usage: node tools/compare-obsidian/compare.mjs [screen ...]
+//   COMPARE_THEME=<name>  use the community theme in out/themes/<name> (theme.css, manifest.json)
+//   COMPARE_MODE=light    compare in light mode
 
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -19,6 +21,8 @@ const OBSIDIAN_ASAR = "/usr/lib/obsidian/app.asar";
 const OBSIDIAN_ELECTRON = "/usr/bin/electron43";
 const OUT = path.join(HERE, "out");
 const SIZE = { width: 1280, height: 800 };
+const THEME = process.env["COMPARE_THEME"] ?? "";
+const MODE = process.env["COMPARE_MODE"] === "light" ? "light" : "dark";
 
 const desktopRequire = createRequire(path.join(DESKTOP, "package.json"));
 const { _electron: electron } = desktopRequire("playwright");
@@ -40,10 +44,16 @@ const PROPS = [
   "borderTopWidth", "borderTopColor", "borderLeftWidth", "borderLeftColor", "borderRadius", "boxShadow", "opacity",
 ];
 
-/** A fresh copy of the sample vault. */
+/** A fresh copy of the sample vault, with the theme and mode asked for. */
 function vaultCopy(name) {
   const dir = path.join(tmp, name);
   fs.cpSync(path.join(HERE, "sample-vault"), dir, { recursive: true });
+  const appearance = { theme: MODE === "light" ? "moonstone" : "obsidian" };
+  if (THEME) {
+    fs.cpSync(path.join(OUT, "themes", THEME), path.join(dir, ".obsidian", "themes", THEME), { recursive: true });
+    appearance.cssTheme = THEME;
+  }
+  fs.writeFileSync(path.join(dir, ".obsidian", "appearance.json"), JSON.stringify(appearance));
   return dir;
 }
 
@@ -105,17 +115,17 @@ async function capture(app, screen) {
   let page = launched.page;
   try {
     await page.setViewportSize(SIZE);
-    await page.emulateMedia({ colorScheme: "dark" });
+    await page.emulateMedia({ colorScheme: MODE });
     await page.waitForTimeout(500);
     const other = screen.setup ? await screen.setup(page, app, a) : null;
     if (other) {
       page = other;
-      await page.emulateMedia({ colorScheme: "dark" });
+      await page.emulateMedia({ colorScheme: MODE });
     }
     await page.waitForTimeout(400);
     // Pointer off every element before the screenshot.
     await page.mouse.move(SIZE.width - 2, SIZE.height / 2);
-    await page.screenshot({ path: path.join(OUT, `${screen.name}-${app}.png`) });
+    await page.screenshot({ path: path.join(OUT, `${prefix}${screen.name}-${app}.png`) });
     const results = {};
     for (const [label, obs, tes, opts] of screen.pairs) {
       results[label] = await measure(page, app === "obsidian" ? obs : tes, opts).catch((e) => ({ error: String(e.message ?? e) }));
@@ -184,7 +194,8 @@ function diff(o, t) {
 
 const fmt = (v) => (typeof v === "number" ? Math.round(v * 10) / 10 : String(v).replace(/\|/g, "\\|"));
 
-const report = ["# Obsidian comparison report", "", `Window ${SIZE.width}x${SIZE.height}, dark. Differences above 1 px and colour differences other than the accent.`, ""];
+const prefix = `${THEME ? `${THEME}-` : ""}${MODE === "light" ? "light-" : ""}`;
+const report = ["# Obsidian comparison report", "", `Window ${SIZE.width}x${SIZE.height}, ${MODE}${THEME ? `, theme ${THEME}` : ""}. Differences above 1 px and colour differences other than the accent.`, ""];
 let total = 0;
 for (const screen of screens) {
   process.stdout.write(`${screen.name}: obsidian`);
@@ -192,7 +203,7 @@ for (const screen of screens) {
   process.stdout.write(", tessera");
   const t = await capture("tessera", screen);
   process.stdout.write("\n");
-  report.push(`## ${screen.name}`, "", `![obsidian](${screen.name}-obsidian.png) ![tessera](${screen.name}-tessera.png)`, "");
+  report.push(`## ${screen.name}`, "", `![obsidian](${prefix}${screen.name}-obsidian.png) ![tessera](${prefix}${screen.name}-tessera.png)`, "");
   let clean = true;
   for (const [label] of screen.pairs) {
     const a = o[label];
@@ -223,7 +234,7 @@ for (const screen of screens) {
   report.push("");
 }
 report.splice(3, 0, `Total differences: ${total}`, "");
-fs.writeFileSync(path.join(OUT, "report.md"), report.join("\n"));
-fs.writeFileSync(path.join(OUT, "summary.txt"), `${total}\n`);
+fs.writeFileSync(path.join(OUT, `${prefix}report.md`), report.join("\n"));
+fs.writeFileSync(path.join(OUT, `${prefix}summary.txt`), `${total}\n`);
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`report: ${path.join(OUT, "report.md")} (${total} differences)`);
+console.log(`report: ${path.join(OUT, `${prefix}report.md`)} (${total} differences)`);

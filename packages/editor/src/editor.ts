@@ -185,6 +185,10 @@ export interface EditorOptions {
   onChange?: (doc: string) => void;
   /** Start read-only (see `setReadOnly`). */
   readOnly?: boolean;
+  /** Put the editor's classes (markdown-source-view, mod-cm6, is-live-preview,
+   * is-readable-line-width, ...) on this ancestor instead of the editor
+   * element, where Obsidian has them, so themes written for it apply. */
+  classHost?: HTMLElement;
 }
 
 /** Read-only: no typing (the content is not editable), and no change from a
@@ -207,12 +211,16 @@ export class MarkdownEditor {
   private readOnlySlot = new Compartment();
   private readOnly: boolean;
   private extraClasses: string[] = [];
+  private readonly classHost: HTMLElement | null;
+  private readonly hostBaseClasses: string;
   private settings: EditorSettings;
   private silent = false;
   private readonly extensions: Extension[];
 
   constructor(opts: EditorOptions) {
     this.settings = { ...DEFAULT_EDITOR_SETTINGS, ...opts.settings };
+    this.classHost = opts.classHost ?? null;
+    this.hostBaseClasses = this.classHost?.className ?? "";
     this.readOnly = opts.readOnly ?? false;
     const onChange = opts.onChange;
     this.extensions = [
@@ -247,6 +255,8 @@ export class MarkdownEditor {
       parent: opts.parent,
       state: EditorState.create({ doc: opts.doc, extensions: this.extensions }),
     });
+    // Obsidian's .cm-contentContainer is the direct parent of .cm-content, as the scroller is here.
+    if (this.classHost) this.view.scrollDOM.classList.add("cm-contentContainer");
     this.applyWrapperClasses();
   }
 
@@ -280,6 +290,10 @@ export class MarkdownEditor {
     const cls = ["markdown-source-view", "mod-cm6", "cm-s-obsidian", ...this.extraClasses];
     if (this.settings.livePreview) cls.push("is-live-preview");
     if (this.settings.readableLineLength) cls.push("is-readable-line-width");
+    if (this.classHost) {
+      this.classHost.className = [this.hostBaseClasses, ...cls].filter(Boolean).join(" ");
+      return [];
+    }
     return EditorView.editorAttributes.of({ class: cls.join(" ") });
   }
 

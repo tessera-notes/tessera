@@ -90,8 +90,11 @@ export class MarkdownView implements View {
 
     const content = c.createDiv("view-content");
     this.accessEl = content.createDiv({ cls: "sync-readonly-notice", attr: { role: "status" } });
+    // Obsidian's structure: the editor classes on this wrapper, and a .cm-sizer
+    // column holding the inline title and the editor, which themes size.
     this.sourceEl = content.createDiv("markdown-source-view-wrapper");
-    this.inlineTitleEl = this.sourceEl.createDiv({
+    const sizer = this.sourceEl.createDiv("cm-sizer");
+    this.inlineTitleEl = sizer.createDiv({
       cls: "inline-title",
       attr: { contenteditable: "true", spellcheck: "false" },
     });
@@ -105,7 +108,8 @@ export class MarkdownView implements View {
 
     const a = app.config.app();
     this.editor = new MarkdownEditor({
-      parent: this.sourceEl,
+      parent: sizer,
+      classHost: this.sourceEl,
       doc: "",
       host: this.makeHost(),
       settings: this.editorSettings(),

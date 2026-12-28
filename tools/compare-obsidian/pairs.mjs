@@ -42,6 +42,7 @@ export const SCREENS = [
       await closeRight(page, app);
     },
     pairs: [
+      ["window buttons box", ".titlebar-button-container.mod-right", ".titlebar-button-container.mod-right"],
       ["window close button", ".titlebar-button.mod-close", ".titlebar-button.mod-close"],
       ["window minimize button", ".titlebar-button.mod-minimize", ".titlebar-button.mod-minimize", { hover: true }],
       ["right sidebar toggle", ".sidebar-toggle-button.mod-right", ".sidebar-toggle-button.mod-right"],
@@ -69,6 +70,8 @@ export const SCREENS = [
       ["h1 line", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1"],
       ["callout", ".mod-root .workspace-leaf.mod-active .callout", ".mod-root .workspace-leaf.mod-active .callout"],
       ["callout title", ".mod-root .workspace-leaf.mod-active .callout-title", ".mod-root .workspace-leaf.mod-active .callout-title"],
+      ["callout content", ".mod-root .workspace-leaf.mod-active .callout-content", ".mod-root .workspace-leaf.mod-active .callout-content"],
+      ["callout title text", ".mod-root .workspace-leaf.mod-active .callout-title-inner", ".mod-root .workspace-leaf.mod-active .callout-title-inner"],
       ["callout icon", ".mod-root .workspace-leaf.mod-active .callout-icon", ".mod-root .workspace-leaf.mod-active .callout-icon"],
       ["task checkbox", ".mod-root .workspace-leaf.mod-active .task-list-item-checkbox", ".mod-root .workspace-leaf.mod-active .task-list-item-checkbox"],
       ["properties", ".mod-root .workspace-leaf.mod-active .metadata-container", ".mod-root .workspace-leaf.mod-active .metadata-container"],
