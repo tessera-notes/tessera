@@ -1,0 +1,181 @@
+// What the comparison tool captures: screens, how to reach each one, and the
+// matching elements to measure in Obsidian and in Tessera. Each pair is
+// [label, Obsidian selector, Tessera selector, options]; options.hover or
+// options.focus measure the element while hovered or focused. A selector of
+// null means that app has no such element (reported as missing).
+
+const openWelcome = async (page) => {
+  await page.click(".nav-file-title:has-text('Welcome')");
+  await page.waitForSelector(".workspace-leaf.mod-active .cm-content");
+  await page.waitForTimeout(500);
+};
+
+/** Close the right sidebar in both apps, so the main area has the same width. */
+const closeRight = async (page, app) => {
+  if (app === "obsidian") await page.evaluate(() => window.app.workspace.rightSplit.collapse());
+  else await page.evaluate(() => document.querySelector(".workspace.is-right-sidedock-open [aria-label='Toggle right sidebar']")?.click());
+  await page.waitForTimeout(300);
+};
+
+const key = (k) => async (page) => {
+  await page.keyboard.press(k);
+  await page.waitForTimeout(500);
+};
+
+export const SCREENS = [
+  {
+    name: "start",
+    noVault: true,
+    pairs: [
+      ["logo", ".splash-brand-logo", ".splash-brand-logo, .start-page-logo"],
+      ["title", ".splash-brand-logo-text", ".splash-brand-logo-text, .start-page h1"],
+      ["version", ".splash-brand-version", ".splash-brand-version, .start-page-version"],
+      ["quick start", "button.mod-cta:has-text('Quick start')", "button.mod-cta:has-text('Quick start')"],
+      ["card", ".open-vault-options .setting-items", ".open-vault-options .setting-items, .start-page-card"],
+      ["card row", ".open-vault-options .setting-item", ".open-vault-options .setting-item, .start-page-row"],
+    ],
+  },
+  {
+    name: "editor",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+    },
+    pairs: [
+      ["window close button", ".titlebar-button.mod-close", ".titlebar-button.mod-close"],
+      ["window minimize button", ".titlebar-button.mod-minimize", ".titlebar-button.mod-minimize", { hover: true }],
+      ["right sidebar toggle", ".sidebar-toggle-button.mod-right", ".sidebar-toggle-button.mod-right"],
+      ["left sidebar toggle", ".sidebar-toggle-button.mod-left", ".sidebar-toggle-button.mod-left"],
+      ["sidebar tab row", ".mod-left-split .workspace-tab-header-container, .mod-primary-split .workspace-tab-header-container", ".mod-left-split .workspace-tab-header-container"],
+      ["sidebar tab", ".mod-primary-split .workspace-tab-header.is-active", ".mod-left-split .workspace-tab-header.is-active"],
+      ["ribbon", ".workspace-ribbon.mod-primary, .workspace-ribbon.mod-left", ".workspace-ribbon.mod-left, .workspace-ribbon.mod-primary"],
+      ["ribbon action", ".side-dock-ribbon-action", ".side-dock-ribbon-action", { hover: true }],
+      ["left sidebar", ".mod-left-split, .mod-primary-split", ".mod-left-split, .mod-primary-split"],
+      ["root tab row", ".mod-root .workspace-tab-header-container", ".mod-root .workspace-tab-header-container"],
+      ["root tab", ".mod-root .workspace-tab-header.is-active", ".mod-root .workspace-tab-header.is-active"],
+      ["root tab title", ".mod-root .workspace-tab-header.is-active .workspace-tab-header-inner-title", ".mod-root .workspace-tab-header.is-active .workspace-tab-header-inner-title"],
+      ["new tab button", ".mod-root .workspace-tab-header-new-tab", ".mod-root .workspace-tab-header-new-tab"],
+      ["view header", ".mod-root .workspace-leaf.mod-active .view-header", ".mod-root .workspace-leaf.mod-active .view-header"],
+      ["view header title", ".mod-root .workspace-leaf.mod-active .view-header-title", ".mod-root .workspace-leaf.mod-active .view-header-title"],
+      ["view actions", ".mod-root .workspace-leaf.mod-active .view-actions", ".mod-root .workspace-leaf.mod-active .view-actions"],
+      ["inline title", ".mod-root .workspace-leaf.mod-active .inline-title", ".mod-root .workspace-leaf.mod-active .inline-title"],
+      ["editor line", ".mod-root .workspace-leaf.mod-active .cm-line", ".mod-root .workspace-leaf.mod-active .cm-line"],
+      ["h1 line", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1"],
+      ["callout", ".mod-root .workspace-leaf.mod-active .callout", ".mod-root .workspace-leaf.mod-active .callout"],
+      ["callout title", ".mod-root .workspace-leaf.mod-active .callout-title", ".mod-root .workspace-leaf.mod-active .callout-title"],
+      ["callout icon", ".mod-root .workspace-leaf.mod-active .callout-icon", ".mod-root .workspace-leaf.mod-active .callout-icon"],
+      ["task checkbox", ".mod-root .workspace-leaf.mod-active .task-list-item-checkbox", ".mod-root .workspace-leaf.mod-active .task-list-item-checkbox"],
+      ["properties", ".mod-root .workspace-leaf.mod-active .metadata-container", ".mod-root .workspace-leaf.mod-active .metadata-container"],
+      ["property tag pill", ".mod-root .workspace-leaf.mod-active .multi-select-pill", ".mod-root .workspace-leaf.mod-active .multi-select-pill"],
+      ["file row", ".nav-file-title.is-active", ".nav-file-title.is-active"],
+      ["folder row", ".nav-folder-title", ".nav-folder-title", { hover: true }],
+      ["status bar", ".status-bar", ".status-bar"],
+      ["status item", ".status-bar-item.plugin-word-count", ".status-bar-item.plugin-word-count"],
+      ["vault switcher", ".workspace-sidedock-vault-profile", ".workspace-sidedock-vault-profile, .vault-profile"],
+    ],
+  },
+  {
+    name: "reading",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await key("Control+e")(page);
+    },
+    pairs: [
+      ["reading view", ".mod-root .workspace-leaf.mod-active .markdown-reading-view .markdown-preview-view", ".mod-root .workspace-leaf.mod-active .markdown-preview-view"],
+      ["reading h1", ".markdown-preview-view h1", ".markdown-preview-view h1"],
+      ["reading p", ".markdown-preview-view p", ".markdown-preview-view p"],
+      ["reading table cell", ".markdown-preview-view td", ".markdown-preview-view td"],
+      ["reading callout", ".markdown-preview-view .callout", ".markdown-preview-view .callout"],
+    ],
+  },
+  {
+    name: "palette",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await key("Control+p")(page);
+    },
+    pairs: [
+      ["prompt", ".prompt", ".prompt"],
+      ["prompt input", ".prompt-input", ".prompt-input"],
+      ["first row", ".prompt .suggestion-item", ".prompt .suggestion-item"],
+      ["hotkey chip", ".prompt .suggestion-hotkey", ".prompt .suggestion-hotkey"],
+      ["dim", ".modal-bg", ".modal-bg"],
+    ],
+  },
+  {
+    name: "switcher",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await key("Control+o")(page);
+      await page.keyboard.type("Ro");
+      await page.waitForTimeout(400);
+    },
+    pairs: [
+      ["prompt", ".prompt", ".prompt"],
+      ["prompt input", ".prompt-input", ".prompt-input"],
+      ["first row", ".prompt .suggestion-item", ".prompt .suggestion-item"],
+      ["instructions", ".prompt-instructions", ".prompt-instructions"],
+    ],
+  },
+  {
+    name: "settings",
+    // Obsidian 1.16 may open settings in a window of their own: setup then
+    // returns that window, which is measured instead.
+    setup: async (page, app, electronApp) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      if (app === "obsidian") {
+        const [win] = await Promise.all([
+          electronApp.waitForEvent("window", { timeout: 4000 }).catch(() => null),
+          page.evaluate(() => window.app.setting.open()),
+        ]);
+        if (win) {
+          await win.waitForTimeout(800);
+          await win.click(".vertical-tab-nav-item:has-text('Editor')").catch(() => {});
+          await win.waitForTimeout(400);
+          return win;
+        }
+      } else await key("Control+,")(page);
+      await page.click(".vertical-tab-nav-item:has-text('Editor')").catch(() => {});
+      await page.waitForTimeout(400);
+    },
+    pairs: [
+      ["modal", ".modal.mod-settings", ".modal.mod-settings, .modal.settings-modal, .modal"],
+      ["nav", ".vertical-tab-header", ".vertical-tab-header"],
+      ["nav item", ".vertical-tab-nav-item.is-active", ".vertical-tab-nav-item.is-active"],
+      ["setting row", ".vertical-tab-content .setting-item", ".vertical-tab-content .setting-item"],
+      ["setting name", ".setting-item-name", ".setting-item-name"],
+      ["toggle", ".checkbox-container", ".checkbox-container"],
+    ],
+  },
+  {
+    name: "file-menu",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await page.click(".nav-file-title:has-text('Welcome')", { button: "right" });
+      await page.waitForTimeout(400);
+    },
+    pairs: [
+      ["menu", ".menu", ".menu"],
+      ["menu item", ".menu-item", ".menu-item", { hover: true }],
+      ["separator", ".menu-separator", ".menu-separator"],
+    ],
+  },
+  {
+    name: "rename-modal",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await page.click(".nav-folder-title:has-text('Projects')", { button: "right" });
+      await page.click(".menu-item:has-text('Rename')");
+      await page.waitForTimeout(400);
+    },
+    pairs: [
+      ["rename input", ".nav-folder-title [contenteditable], .is-being-renamed", ".nav-folder-title input, .is-being-renamed"],
+    ],
+  },
+];

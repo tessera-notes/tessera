@@ -15,7 +15,8 @@
     "format": "prettier --write .",
     "dev:desktop": "pnpm --filter @tessera-notes/desktop dev",
     "build:desktop": "pnpm --filter @tessera-notes/desktop build",
-    "check": "pnpm typecheck && pnpm lint && pnpm test"
+    "check": "pnpm typecheck && pnpm lint && pnpm test",
+    "compare:obsidian": "pnpm --filter @tessera-notes/desktop exec electron-vite build && node tools/compare-obsidian/compare.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
