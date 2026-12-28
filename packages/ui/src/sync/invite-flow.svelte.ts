@@ -279,9 +279,12 @@ export class InviteFlow {
     await this.preview();
   }
 
-  /** After sign-up, once the user saved the recovery words. */
+  /** After sign-up, once the user saved the recovery words: the server is
+   * told, so the reminder does not show (it does when this fails). */
   async confirmRecoverySaved(): Promise<void> {
+    const words = this.recoveryWords;
     this.recoveryWords = null;
+    if (words) await this.account?.recoveryConfirm(words).catch(() => {});
     await this.preview();
   }
 

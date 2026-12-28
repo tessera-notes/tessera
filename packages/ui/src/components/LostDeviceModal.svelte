@@ -34,8 +34,8 @@
     }
   }
 
-  function done() {
-    sync.confirmRecoverySaved();
+  async function done() {
+    await sync.confirmRecoverySaved();
     onclose();
   }
 </script>
@@ -65,7 +65,7 @@
             {#each words as w}<li>{w}</li>{/each}
           </ol>
           <label class="sync-recovery-check"><input type="checkbox" name="recoverySaved" bind:checked={saved} /> I saved my recovery key</label>
-          <button class="mod-cta sync-continue" disabled={!saved} onclick={done}>Continue</button>
+          <button class="mod-cta sync-continue" disabled={!saved || sync.busy} onclick={() => void done()}>{sync.busy ? "Working..." : "Continue"}</button>
         </div>
       {:else}
         <p>This signs out all your other devices, replaces your keys and password, and moves every vault you are in to new keys. Log in again on your other devices with the new password.</p>

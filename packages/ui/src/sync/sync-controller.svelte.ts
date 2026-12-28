@@ -19,6 +19,7 @@ import {
   InviteError,
   KeyChangedError,
   KeyringRollbackError,
+  KeysReplacedError,
   normalizeServerUrl,
   numberedPath,
   readVersion,
@@ -34,6 +35,7 @@ import {
   sodiumReady,
   transferOwnership,
   TrustError,
+  uploadAsNewVault,
   VaultGoneError,
   verifyListedVaults,
   QUOTA_EXCEEDED_MESSAGE,
@@ -42,9 +44,11 @@ import {
   type AdminStats,
   type AdminUser,
   type AdminUserPatch,
+  type BackupStatus,
   type ConflictCopy,
   type DeletedEntry,
   type DeviceInfo,
+  type HousekeepingPreview,
   type InviteRole,
   type KeyNotice,
   type Keyring,
@@ -66,7 +70,7 @@ import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "../app.svelte";
 import { IdbSyncState, loadConnection, markKeyNoticeSeen, saveConnection, type Connection } from "./idb-sync-state";
 import { ACCESS_NOTICE } from "./access-notice";
-import { cleanUpText } from "./admin-text";
+import { BACKUP_WARNING_UNKNOWN, BACKUP_WARNINGS, cleanUpText, DELETE_EMAIL_MISMATCH, MAX_RETENTION_DAYS, RETENTION_RESET_TEXT, retentionPreviewText } from "./admin-text";
 import { followConfigWrites } from "./config-writes";
 import { bufferOf, overwriteKeeping, textOf, type Kept } from "./keep-current";
 import { keyNoticeKey, keyringSeen, loadKeyring, pinConfirmedKeys, pinNotices, type KeyringSaveResult } from "./keyring-tools";
@@ -94,6 +98,9 @@ export interface MemberRow {
   /** From the keys in the verified membership chain; null while pending. */
   safetyCode: string | null;
   self: boolean;
+  /** The server says an admin deleted this member's account: it stays in
+   * the chain until the owner removes it. */
+  deleted: boolean;
 }
 
 export interface InviteRow {
@@ -161,6 +168,11 @@ export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
 
 export const KEYS_REPLACED_ELSEWHERE = "This device's keys were replaced on another device. Log in with your new password.";
 
+/** "Make new recovery words" in a window whose keys another window of this
+ * device replaced: it now uses the saved ones. */
+export const KEYS_TAKEN_FROM_WINDOW =
+  "This account's keys were replaced in another window, and this window uses the new ones now. Make new recovery words again if you still want them.";
+
 export const KEYS_UNSAVED = "Your new keys are in use, but this device could not store them. Try again, or log out and log in with your new password.";
 
 export const SIGNUP_CODE_NEEDED = "This server only takes new accounts with a sign-up code or a vault invite. Enter the sign-up code its admin gave you.";
@@ -169,9 +181,52 @@ export const SIGNUP_CODE_REFUSED = "This sign-up code was not accepted. It may h
 
 export const WRONG_WORDS = "These recovery words do not match this account.";
 
+/** Shown in Sync settings while the server says the account's recovery
+ * words were not confirmed as saved. */
+export const RECOVERY_REMINDER =
+  "Make sure your recovery words are saved somewhere safe. Without them and your password, the server copy of your notes cannot be recovered.";
+
+/** Said before making new recovery words. */
+export const OLD_WORDS_STOP = "Your old recovery words will stop working.";
+
+/** Typed words the server says are not the account's current ones. */
+export const RECOVERY_CHANGED =
+  "These are not your current recovery words. Check what you typed, or make new recovery words if they were replaced on another device.";
+
+/** New words just made here ("I saved them") that the server says are not
+ * the account's any more. */
+export const NEW_WORDS_NOT_TAKEN =
+  "The server did not take these new words: new recovery words were made on another device since, so they were forgotten. Type in your current recovery words, or make new ones.";
+
+/** New words made on this device whose answer was lost. */
+export const UNVERIFIED_WORDS =
+  "New recovery words were made on this device, but the server may not have taken them. Keep your old recovery words until these are confirmed. To use these, write them down and type them in to check that the server has them, or make new recovery words.";
+
+/** Unverified words the server says are not the account's. */
+export const UNVERIFIED_NOT_TAKEN =
+  "These new words are not your current recovery words, so they were forgotten. Your old recovery words still work, unless new ones were made on another device since.";
+
+/** The log-in form, when a log-in failed and the server was restored from a
+ * backup since this folder last synced. */
+export const RESTORE_HINT = "This server was restored from a backup. If you changed your password since, try your earlier password.";
+
+/** A member whose account an admin deleted. */
+export const DELETED_MEMBER = "This member's account was deleted from the server";
+
+/** A retention period the admin section can change. */
+export type RetentionField = "retentionDays" | "deletedRetentionDays";
+
+/** What deleting an account removes, as the admin's app can tell it. */
+export interface DeleteView {
+  /** `name` is null when the admin is not a member and cannot read it. */
+  ownedVaults: { id: string; name: string | null; members: number }[];
+  memberships: number;
+  devices: number;
+}
+
 /** Asked before reconnecting a vault after a server restore. */
 export const RECONNECT_WARNING =
-  "Only reconnect if you restored this server from a backup yourself. If you did not, the server may be replaying old data, and reconnecting would accept it. A restore also brings back members removed since the backup; remove them again after reconnecting.";
+  "Only reconnect if you know this server was restored from a backup (its admin will have said so). If not, the server may be replaying old data, and reconnecting would accept it. After reconnecting, check the vault's members: a restore brings back members removed since the backup, and owners must remove them again.";
 
 export const VAULT_GONE = new VaultGoneError().message;
 
@@ -246,6 +301,12 @@ export function describeError(e: unknown): string {
         return QUOTA_EXCEEDED_MESSAGE;
       case "bad_reset_token":
         return "The reset took too long. Start again.";
+      case "recovery_changed":
+        return RECOVERY_CHANGED;
+      case "not_found":
+        return "The sync server no longer has what this was about. It may have been deleted.";
+      case "internal":
+        return "The sync server ran into a problem. Try again later.";
     }
     return `The sync server answered with an error (${e.code}).`;
   }
@@ -266,6 +327,24 @@ export class SyncController {
   rejected = $state.raw<RejectedChange[]>([]);
   /** Shown once after sign-up until the user confirms they saved them. */
   recoveryWords = $state.raw<string[] | null>(null);
+  /** New recovery words made on this device whose answer was lost: the
+   * server may not have taken them, so they are never shown as the
+   * account's words; confirming them (typed in) tells whether they work. */
+  unverifiedRecoveryWords = $state.raw<string[] | null>(null);
+  /** The server says the account's recovery words were not confirmed as
+   * saved: Sync settings shows the reminder. */
+  recoveryUnconfirmed = $state(false);
+  /** New recovery words made with "Make new recovery words", shown until
+   * the user says they saved them. */
+  newRecoveryWords = $state.raw<string[] | null>(null);
+  /** Why the last recovery words action failed. */
+  recoveryError = $state<string | null>(null);
+  /** A log-in failed and the server was restored since this folder last
+   * synced: the log-in form says the earlier password may work. */
+  restoreHint = $state(false);
+  /** The server's backups, for admins (the panel's banner and the admin
+   * section). */
+  backup = $state.raw<BackupStatus | null>(null);
   serverUrl = $state("");
   busy = $state(false);
   error = $state<string | null>(null);
@@ -317,6 +396,9 @@ export class SyncController {
   private reconnectCause: RestoreCause | undefined;
   /** The account whose admin flag is known or being asked. */
   private adminCheck: { account: SyncAccount | null; done: Promise<void> } | null = null;
+  /** Bumped when this window learns the recovery words' state first hand,
+   * so that an older `/me` answer does not undo it. */
+  private recoveryKnown = 0;
 
   private engine = $state.raw<SyncEngine | null>(null);
   private offEngine: (() => void)[] = [];
@@ -415,6 +497,17 @@ export class SyncController {
       this.serverUrl = this.connection?.serverUrl ?? saved ?? "";
       if (saved && this.secrets) {
         const restored = await SyncAccount.restore(new SyncApi(saved), this.secrets);
+        // A key replacement or new recovery words whose answer was lost:
+        // taken by the server, they are this account's now, and the words
+        // show until confirmed.
+        const pending = restored ? await restored.resolvePending(this.secrets).catch(() => "unknown" as const) : "none";
+        if (restored && pending === "adopted") {
+          // Kept pending until confirmed: a failed save takes them again
+          // on the next start.
+          await restored.save(this.secrets).catch(() => {});
+          this.recoveryWords = restored.pendingRecoveryWords;
+        }
+        this.unverifiedRecoveryWords = restored?.unverifiedRecoveryWords ?? null;
         this.account = restored && (await this.withServerKeys(restored));
         if (restored && !this.account) this.error = KEYS_REPLACED_ELSEWHERE;
         this.noteAccount();
@@ -647,12 +740,168 @@ export class SyncController {
     });
   }
 
-  confirmRecoverySaved(): void {
-    this.recoveryWords = null;
+  /** The user saved the words shown (`recoveryWords`): tell the server, so
+   * the reminder does not show, and stop keeping them on this device. When
+   * the server cannot be told, the reminder says so later. */
+  async confirmRecoverySaved(): Promise<void> {
+    const words = this.recoveryWords;
+    const account = this.account;
+    if (!account) {
+      this.recoveryWords = null;
+      return;
+    }
+    if (words) {
+      // The words stay on screen until the server answered, so the reminder
+      // does not flash up meanwhile.
+      this.busy = true;
+      try {
+        await account.recoveryConfirm(words, this.secrets);
+        if (this.account === account) this.recoveryConfirmed(true);
+      } catch {
+        // The reminder stays, as the server says.
+      } finally {
+        this.busy = false;
+      }
+    }
+    if (this.recoveryWords === words) this.recoveryWords = null;
+    // Saved: no longer kept on this device to show again.
+    if (account.pendingRecoveryWords && this.secrets) await account.forgetPendingRecovery(this.secrets).catch(() => {});
+    if (this.account === account) this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+  }
+
+  /** What this window learnt first hand about the recovery words. */
+  private recoveryConfirmed(confirmed: boolean) {
+    this.recoveryKnown++;
+    this.recoveryUnconfirmed = !confirmed;
+  }
+
+  /** "I have them saved": the user typed the recovery words (or the
+   * unverified ones) in, and the server checks they are the account's
+   * current ones. False, with `recoveryError` saying why, when not. */
+  async confirmRecoveryWords(text: string): Promise<boolean> {
+    const account = this.account;
+    if (!account) return false;
+    this.recoveryError = null;
+    const list = recoveryWordsOf(text);
+    if (list.length !== 24) {
+      this.recoveryError = "Enter all 24 recovery words.";
+      return false;
+    }
+    try {
+      recoveryKeyFromWords(list);
+    } catch {
+      this.recoveryError = WRONG_WORDS;
+      return false;
+    }
+    const unverified = account.unverifiedRecoveryWords?.join(" ") === list.join(" ");
+    this.busy = true;
+    try {
+      await account.recoveryConfirm(list, this.secrets);
+      if (this.account !== account) return false;
+      this.recoveryConfirmed(true);
+      return true;
+    } catch (e) {
+      if (this.account !== account) return false;
+      const changed = e instanceof SyncApiError && e.code === "recovery_changed";
+      this.recoveryError = changed && unverified ? UNVERIFIED_NOT_TAKEN : describeError(e);
+      return false;
+    } finally {
+      this.busy = false;
+      // Confirmed or refused, words kept pending equal to these are gone.
+      if (this.account === account) this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+    }
+  }
+
+  /** "Make new recovery words": replaces every recovery copy, so the old
+   * words stop working (`OLD_WORDS_STOP`), and shows the new ones in
+   * `newRecoveryWords` until `confirmNewRecoveryWords`. */
+  async makeNewRecoveryWords(password: string): Promise<boolean> {
+    const account = this.account;
+    if (!account) return false;
+    this.recoveryError = null;
+    this.busy = true;
+    const held = b64u(account.keys.signPublic);
+    let stale = false;
+    try {
+      const words = await account.recoveryReplace(password, this.secrets);
+      if (this.account !== account) return false;
+      this.newRecoveryWords = words;
+      this.recoveryConfirmed(false);
+      return true;
+    } catch (e) {
+      if (this.account !== account) return false;
+      stale = e instanceof KeysReplacedError;
+      this.recoveryError =
+        e instanceof SyncApiError && e.code === "bad_credentials" ? "Wrong password." : stale ? KEYS_REPLACED_ELSEWHERE : describeError(e);
+      return false;
+    } finally {
+      this.busy = false;
+      if (this.account === account) {
+        this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+        // A key replacement made here whose answer was lost turned out
+        // taken: its keys are this account's now (stored already), so the
+        // vaults move to them and sync goes on with them.
+        if (b64u(account.keys.signPublic) !== held) await this.keysTaken(account);
+      }
+      // The server holds other keys: another window of this device may
+      // have stored them.
+      if (stale && this.account === account && (await this.followSaved(true)) && this.account) this.recoveryError = KEYS_TAKEN_FROM_WINDOW;
+    }
+  }
+
+  /** The account took the keys of a key replacement made here (see
+   * `makeNewRecoveryWords`): as after `lostDevice`, store them, move the
+   * vaults and sync again. */
+  private async keysTaken(account: SyncAccount): Promise<void> {
+    const restart = this.engine !== null;
+    await this.stopEngine();
+    this.keyring = null;
+    this.foreignKeys = null;
+    this.noteAccount();
+    try {
+      await this.storeNewKeys(account, restart);
+    } catch (e) {
+      if (this.account === account) this.error = describeError(e);
+    }
+  }
+
+  /** "I saved them", for the words just made: the server is told they are
+   * saved. On a failure they stay shown, with `recoveryError`, unless the
+   * server says they are not the account's words any more (new ones made
+   * elsewhere since): then they are forgotten, and the reminder offers its
+   * start options again (`NEW_WORDS_NOT_TAKEN`). */
+  async confirmNewRecoveryWords(): Promise<boolean> {
+    const account = this.account;
+    const words = this.newRecoveryWords;
+    if (!account || !words) return false;
+    this.recoveryError = null;
+    this.busy = true;
+    try {
+      await account.recoveryConfirm(words, this.secrets);
+      if (this.account !== account) return false;
+      this.newRecoveryWords = null;
+      this.recoveryConfirmed(true);
+      return true;
+    } catch (e) {
+      if (this.account !== account) return false;
+      if (e instanceof SyncApiError && e.code === "recovery_changed") {
+        this.newRecoveryWords = null;
+        this.recoveryConfirmed(false);
+        this.recoveryError = NEW_WORDS_NOT_TAKEN;
+      } else {
+        this.recoveryError = describeError(e);
+      }
+      return false;
+    } finally {
+      this.busy = false;
+      if (this.account === account) this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+    }
   }
 
   async logIn(server: string, email: string, password: string): Promise<void> {
-    await this.run(async () => {
+    this.restoreHint = false;
+    const restored = this.account?.serverRestored === true;
+    const done = await this.run(async () => {
       await this.stopEngine();
       this.account = await SyncAccount.logIn(this.api(server), email, password, this.device);
       this.accountState = "active";
@@ -666,7 +915,26 @@ export class SyncController {
         await this.startEngine(this.connection.vaultId);
       }
       this.pinOwnVaults();
+      return true;
     });
+    if (!done) this.restoreHint = restored || (await this.restoredSinceSynced(server));
+  }
+
+  /** Whether the server was restored from a backup since this folder last
+   * synced with it: its generation, which needs no session, differs from
+   * the one the folder's sync state holds. False when that cannot be told. */
+  private async restoredSinceSynced(server: string): Promise<boolean> {
+    const c = this.connection;
+    try {
+      const url = normalizeServerUrl(server);
+      if (!c || c.serverUrl !== url) return false;
+      const st = await this.stateStore.load(c.vaultId);
+      if (!st?.generation) return false;
+      const { generation } = await new SyncApi(url).health();
+      return generation !== undefined && generation !== "" && generation !== st.generation;
+    } catch {
+      return false;
+    }
   }
 
   /** "Forgot password?": set a new password with the 24 recovery words,
@@ -878,7 +1146,7 @@ export class SyncController {
         // the replacement their chains name a previous key, which anchors
         // only through a pin.
         await verifyListedVaults(account.api, account, await this.loadKeyring());
-        const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account));
+        const { recoveryWords } = await account.replaceKeys(current, next, keyringSeen(account), this.secrets);
         this.recoveryWords = recoveryWords;
         this.noteAccount();
       } catch (e) {
@@ -965,6 +1233,9 @@ export class SyncController {
       this.account = null;
       this.keyring = null;
       this.recoveryWords = null;
+      this.unverifiedRecoveryWords = null;
+      this.newRecoveryWords = null;
+      this.recoveryError = null;
       this.foreignKeys = null;
       this.keysUnsaved = false;
       this.vaultGone = false;
@@ -1261,16 +1532,18 @@ export class SyncController {
       // Emails are only a help: the list stands without them.
     }
     for (const m of listed) if (typeof m.email === "string") this.emails.set(m.userId, m.email);
+    const deleted = new Set(listed.filter((m) => m.deleted === true).map((m) => m.userId));
     const members: MemberRow[] = [...keys.members].map(([userId, m]) => ({
       userId,
       email: this.emails.get(userId) ?? null,
       role: m.role,
       safetyCode: safetyCode(m.boxPublic, m.signPublic),
       self: userId === account.userId,
+      deleted: deleted.has(userId),
     }));
     for (const m of listed) {
       if (m.status !== "pending" || keys.members.has(m.userId)) continue;
-      members.push({ userId: m.userId, email: m.email ?? null, role: "pending", safetyCode: null, self: m.userId === account.userId });
+      members.push({ userId: m.userId, email: m.email ?? null, role: "pending", safetyCode: null, self: m.userId === account.userId, deleted: m.deleted === true });
     }
     const rank = { owner: 0, editor: 1, reader: 2, pending: 3 };
     members.sort((a, b) => rank[a.role] - rank[b.role] || (a.email ?? "").localeCompare(b.email ?? ""));
@@ -1571,8 +1844,9 @@ export class SyncController {
       this.keyring = null;
       const keyring = await this.loadKeyring();
       const options = c.options ?? DEFAULT_SYNC_OPTIONS;
-      await this.stateStore.forget(c.vaultId);
-      await connectNewVault({
+      // The files kept on this device only stay so in the new vault.
+      await uploadAsNewVault({
+        fromVaultId: c.vaultId,
         vault: this.app.vault,
         api: account.api,
         account,
@@ -1582,8 +1856,9 @@ export class SyncController {
         deviceName: this.device.name,
         options,
         name: c.vaultName,
-        beforeStart: (engine, vaultId) => {
+        beforeStart: async (engine, vaultId) => {
           this.vaultGone = false;
+          await this.stateStore.forget(c.vaultId);
           return this.adopt(engine, { serverUrl: account.api.baseUrl, vaultId, vaultName: c.vaultName, options });
         },
       });
@@ -1599,16 +1874,23 @@ export class SyncController {
     if (this.adminCheck && this.adminCheck.account === account) return this.adminCheck.done;
     this.isAdmin = false;
     this.admin = null;
+    this.backup = null;
     this.adminError = null;
     this.newSignupCode = null;
     this.cleanUpResult = null;
+    this.recoveryUnconfirmed = false;
+    const known = ++this.recoveryKnown;
     // Never throws: a failure only leaves the section hidden.
     const done = account
       ? Promise.resolve()
           .then(() => account.api.me())
           .then(
           (me) => {
-            if (this.account === account) this.isAdmin = me.isAdmin;
+            if (this.account !== account) return;
+            this.isAdmin = me.isAdmin;
+            // Absent from servers before milestone 3b: no reminder.
+            if (this.recoveryKnown === known) this.recoveryUnconfirmed = me.recoveryConfirmed === false;
+            if (me.isAdmin) void this.refreshBackup();
           },
           () => {
             // Asked again at the next chance.
@@ -1635,7 +1917,10 @@ export class SyncController {
     try {
       const api = account.api;
       const [users, settings, codes, stats] = await Promise.all([api.adminUsers(), api.adminSettings(), api.adminSignupCodes(), api.adminStats()]);
-      if (this.account === account) this.admin = { users, settings, codes, stats };
+      if (this.account === account) {
+        this.admin = { users, settings, codes, stats };
+        this.backup = stats.backup ?? null;
+      }
     } catch (e) {
       this.adminFailed(account, e);
     }
@@ -1647,6 +1932,7 @@ export class SyncController {
       // No longer an admin: the section goes away.
       this.isAdmin = false;
       this.admin = null;
+      this.backup = null;
       this.newSignupCode = null;
       return;
     }
@@ -1656,19 +1942,155 @@ export class SyncController {
   /** Run an admin call, then load the section again, also after a refusal.
    * A sign-up code shown before is dropped. */
   private async adminAction(fn: (api: SyncApi) => Promise<void>): Promise<void> {
+    await this.adminCall(fn);
+  }
+
+  /** `adminAction`, telling whether the call went through. */
+  private async adminCall(fn: (api: SyncApi) => Promise<void>): Promise<boolean> {
     const account = this.account;
-    if (!account || !this.isAdmin) return;
+    if (!account || !this.isAdmin) return false;
     this.busy = true;
     this.adminError = null;
     this.newSignupCode = null;
+    let ok = false;
     try {
       await fn(account.api);
+      ok = true;
     } catch (e) {
       this.adminFailed(account, e);
     } finally {
       this.busy = false;
     }
     await this.fetchAdmin();
+    return ok;
+  }
+
+  /** Read the backups' status afresh, for the panel's banner (admins only;
+   * a failure keeps what was known). */
+  async refreshBackup(): Promise<void> {
+    const account = this.account;
+    if (!account || !this.isAdmin) {
+      this.backup = null;
+      return;
+    }
+    try {
+      const stats = await account.api.adminStats();
+      if (this.account === account) this.backup = stats.backup ?? null;
+    } catch (e) {
+      if (e instanceof SyncApiError && e.code === "forbidden") this.adminFailed(account, e);
+    }
+  }
+
+  /** The backup warning to show admins, worded as the server's guide does
+   * (a general one for a warning this app does not know); null when all is
+   * well (or not an admin). */
+  get backupWarning(): string | null {
+    const w = this.isAdmin ? this.backup?.warning : null;
+    if (!w) return null;
+    return Object.hasOwn(BACKUP_WARNINGS, w) ? BACKUP_WARNINGS[w] : BACKUP_WARNING_UNKNOWN;
+  }
+
+  /** Check a retention period typed in: a whole number of days the server
+   * takes, and deleted notes kept at least as long as old versions. */
+  private checkRetention(field: RetentionField, days: number | null) {
+    if (days === null) return;
+    if (!(Number.isInteger(days) && days >= 1 && days <= MAX_RETENTION_DAYS)) throw new Error(`Enter a whole number of days, from 1 to ${MAX_RETENTION_DAYS}.`);
+    const versions = this.admin?.settings.retentionDays.value;
+    if (field === "deletedRetentionDays" && versions !== undefined && days < versions) {
+      throw new Error("Deleted notes cannot be kept for less time than old versions.");
+    }
+  }
+
+  /** What to ask before setting a retention period (null hands it back to
+   * the server's configuration): null when it does not lower it, so nothing
+   * is asked; else the question, with what the next clean-up would remove
+   * as the server counts it. A value handed back cannot be previewed (the
+   * server's configured value is not known here), so it asks in general
+   * terms. Undefined when it cannot be set or previewed (`adminError`). */
+  async retentionQuestion(field: RetentionField, days: number | null): Promise<string | null | undefined> {
+    const account = this.account;
+    const settings = this.admin?.settings;
+    if (!account || !this.isAdmin || !settings) return undefined;
+    this.adminError = null;
+    const current = settings[field];
+    try {
+      this.checkRetention(field, days);
+      if (days === null) return current.source === "admin" ? RETENTION_RESET_TEXT : null;
+      if (days >= current.value) return null;
+      const preview: HousekeepingPreview = await account.api.adminHousekeepingPreview({ [field]: days });
+      return retentionPreviewText(preview);
+    } catch (e) {
+      this.adminFailed(account, e);
+      return undefined;
+    }
+  }
+
+  /** Set a retention period in days; null hands it back to the server's
+   * configuration. Ask with `retentionQuestion` first. */
+  setRetention(field: RetentionField, days: number | null): Promise<void> {
+    return this.adminAction(async (api) => {
+      this.checkRetention(field, days);
+      await api.adminUpdateSettings({ [field]: days });
+    });
+  }
+
+  /** What deleting the account removes; the names of its vaults that this
+   * admin is a member of. Null when it cannot be read (`adminError`). */
+  async deletePreview(id: string): Promise<DeleteView | null> {
+    const account = this.account;
+    if (!account || !this.isAdmin) return null;
+    this.adminError = null;
+    try {
+      const p = await account.api.deletePreview(id);
+      const readable = p.ownedVaults.length > 0 ? await this.readableVaults(account) : new Map<string, VaultKeys>();
+      const ownedVaults = p.ownedVaults.map((v) => {
+        let name: string | null = null;
+        const keys = readable.get(v.id);
+        try {
+          if (keys) name = decryptVaultName(keys, v.encName);
+        } catch {
+          // Not readable: named as such.
+        }
+        return { id: v.id, name, members: v.members };
+      });
+      return { ownedVaults, memberships: p.memberships, devices: p.devices };
+    } catch (e) {
+      this.adminFailed(account, e);
+      return null;
+    }
+  }
+
+  /** The verified keys of the vaults this account is in, by vault id; empty
+   * when they cannot be read. */
+  private async readableVaults(account: SyncAccount): Promise<Map<string, VaultKeys>> {
+    const out = new Map<string, VaultKeys>();
+    try {
+      const keyring = await this.loadKeyring();
+      for (const { summary, keys } of await verifyListedVaults(account.api, account, keyring)) if (keys) out.set(summary.id, keys);
+    } catch {
+      // Names stay unknown.
+    }
+    return out;
+  }
+
+  /** Delete an account, once its email was typed to confirm: its vaults,
+   * devices, sessions and places in other vaults go. True when done. */
+  deleteAccount(id: string, typedEmail: string): Promise<boolean> {
+    return this.adminCall(async (api) => {
+      const user = this.admin?.users.find((u) => u.id === id);
+      const typed = typedEmail.trim().toLowerCase();
+      if (!typed || (user && typed !== user.email.toLowerCase())) throw new Error(DELETE_EMAIL_MISMATCH);
+      try {
+        await api.deleteUser(id, typed);
+      } catch (e) {
+        if (e instanceof SyncApiError) {
+          if (e.code === "self") throw new Error("You cannot delete your own account.", { cause: e });
+          if (e.code === "not_found") throw new Error("This account no longer exists on the server.", { cause: e });
+          if (e.code === "bad_request") throw new Error(DELETE_EMAIL_MISMATCH, { cause: e });
+        }
+        throw e;
+      }
+    });
   }
 
   /** Who can sign up; null hands it back to the server's configuration. */

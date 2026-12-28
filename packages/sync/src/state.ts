@@ -2,6 +2,9 @@
 
 export interface SyncedFile {
   path: string;
+  /** 0 after a restore lost the file on the server (see
+   * `SyncEngine.recoverAfterRestore`): what this device holds of it is
+   * uploaded again, under the same file id. */
   version: number;
   /** b64u SHA-256 of the synced plaintext; "" for folders and deletions. */
   sha256: string;
@@ -61,6 +64,10 @@ export interface VaultSyncState {
   /** The server generation this state synced with: another one means the
    * server was restored from a backup since. Absent until first seen. */
   generation?: string;
+  /** The highest seq the server gave one of this device's commits, when
+   * past the cursor: a restore to a head below it lost that commit, even
+   * before a pull moved the cursor there. */
+  committedSeq?: number;
 }
 
 export interface SyncState {

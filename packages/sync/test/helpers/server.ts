@@ -3,7 +3,7 @@
 // a temporary data directory.
 
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -38,13 +38,18 @@ export interface TestServer {
   port: number;
   dataDir: string;
   stop(): Promise<void>;
-  /** Start the same server again (same port and data) after stop(). */
-  restart(): Promise<void>;
-  /** Copy the database with `tessera-server backup` while the server runs;
-   * returns the copy's path. */
+  /** Start the same server again (same port and data) after stop().
+   * `kill`: end the running process with SIGKILL, as a crash would,
+   * instead of letting it shut down. */
+  restart(opts?: { kill?: boolean }): Promise<void>;
+  /** Copy the database with `tessera-server backup` while the server runs,
+   * and then the blobs folder, as the backup command asks; returns the
+   * database copy's path. */
   backup(): Promise<string>;
   /** Stop the server, put `file` back with `tessera-server restore` (which
-   * signs every session out), and start it again. */
+   * signs every session out) and the blobs folder copied with it on top of
+   * the current one, as restoring both from a backup does, and start it
+   * again. */
   restore(file: string): Promise<void>;
 }
 
@@ -97,17 +102,22 @@ export async function startServer(
     }
   };
 
-  const stopChild = () =>
+  const stopChild = (signal: NodeJS.Signals = "SIGTERM") =>
     new Promise<void>((ok) => {
       const c = child;
       child = null;
       if (!c || c.exitCode !== null) return ok();
       c.once("exit", () => ok());
-      c.kill("SIGTERM");
+      c.kill(signal);
     });
 
   await launch();
-  process.once("exit", () => rmSync(dataDir, { recursive: true, force: true }));
+  const backups: string[] = [];
+  process.once("exit", () => {
+    rmSync(dataDir, { recursive: true, force: true });
+    for (const dir of backups) rmSync(dir, { recursive: true, force: true });
+  });
+  const blobsDir = join(dataDir, "blobs");
   return {
     url,
     port,
@@ -118,13 +128,16 @@ export async function startServer(
     async stop() {
       await stopChild();
     },
-    async restart() {
-      await stopChild();
+    async restart(opts = {}) {
+      await stopChild(opts.kill ? "SIGKILL" : "SIGTERM");
       await launch();
     },
     async backup() {
-      const file = join(mkdtempSync(join(tmpdir(), "tessera-backup-")), "tessera.db");
+      const dir = mkdtempSync(join(tmpdir(), "tessera-backup-"));
+      backups.push(dir);
+      const file = join(dir, "tessera.db");
       execFileSync(bin, ["backup", file], { env, stdio: "pipe" });
+      if (existsSync(blobsDir)) cpSync(blobsDir, join(dir, "blobs"), { recursive: true });
       return file;
     },
     async restore(file: string) {
@@ -135,6 +148,8 @@ export async function startServer(
       rmSync(before, { force: true });
       rmSync(`${before}-wal`, { force: true });
       execFileSync(bin, ["restore", file], { env, stdio: "pipe" });
+      const blobs = join(dirname(file), "blobs");
+      if (existsSync(blobs)) cpSync(blobs, blobsDir, { recursive: true });
       await launch();
     },
   };

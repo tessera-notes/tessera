@@ -2,10 +2,11 @@
   import type { DeviceInfo } from "@tessera-notes/sync";
   import { untrack } from "svelte";
   import type { TesseraApp } from "../app.svelte";
-  import { KEYS_UNSAVED, RECONNECT_WARNING, VAULT_GONE, type RemoteVault } from "../sync/sync-controller.svelte";
+  import { KEYS_UNSAVED, RECONNECT_WARNING, RESTORE_HINT, VAULT_GONE, type RemoteVault } from "../sync/sync-controller.svelte";
   import { SERVER_RESTORED_MESSAGE } from "@tessera-notes/sync";
   import ForgotPassword from "./ForgotPassword.svelte";
   import LostDeviceModal from "./LostDeviceModal.svelte";
+  import RecoveryReminder from "./RecoveryReminder.svelte";
   import SyncAdmin from "./SyncAdmin.svelte";
   import SyncChoices from "./SyncChoices.svelte";
   import SyncMembers from "./SyncMembers.svelte";
@@ -96,6 +97,7 @@
     <div class="sync-error sync-keys-unsaved" role="alert">{KEYS_UNSAVED}
       <button disabled={sync.busy} onclick={() => void sync.saveNewKeys()}>Try again</button></div>
   {:else if sync.error && !forgot}<div class="sync-error" role="alert">{sync.error}</div>{/if}
+  {#if sync.restoreHint && !signedIn && !forgot}<p class="sync-note sync-restore-hint">{RESTORE_HINT}</p>{/if}
 
   <form class="setting-item sync-join" onsubmit={join}>
     <div class="setting-item-info"><div class="setting-item-name">Join a shared vault</div>
@@ -149,7 +151,7 @@
         {#each sync.recoveryWords as w}<li>{w}</li>{/each}
       </ol>
       <label class="sync-recovery-check"><input type="checkbox" name="recoverySaved" bind:checked={saved} /> I saved my recovery key</label>
-      <button class="mod-cta sync-continue" disabled={!saved} onclick={() => sync.confirmRecoverySaved()}>Continue</button>
+      <button class="mod-cta sync-continue" disabled={!saved || sync.busy} onclick={() => void sync.confirmRecoverySaved()}>{sync.busy ? "Working..." : "Continue"}</button>
     </div>
   {:else}
     <div class="setting-item">
@@ -157,6 +159,8 @@
         <div class="setting-item-description">{sync.serverUrl}</div></div>
       <div class="setting-item-control"><button onclick={() => void sync.logOut()}>Log out</button></div>
     </div>
+
+    <RecoveryReminder {app} />
 
     {#if sync.nextKeyMissing}
       <form class="setting-item sync-protect" onsubmit={protect}>

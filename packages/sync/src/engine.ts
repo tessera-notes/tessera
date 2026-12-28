@@ -41,7 +41,7 @@ import { CHANGE_DOMAIN, type ChangeRecord, type FileMeta } from "./records";
 import { MAX_REJECTED, type RejectedChange, type SyncedFile, type SyncState, type VaultSyncState } from "./state";
 import { canWrite, createRemoteVault, ForeignKeysError, loadVaultKeys, TrustError, type VaultKeys } from "./vault-keys";
 import { requestKeyChange, selfRekey } from "./keychange";
-import { openContent, verifyRecord } from "./verify";
+import { openContent, openMeta, verifyRecord } from "./verify";
 
 export type { SyncOptions } from "./paths";
 export {
@@ -69,6 +69,11 @@ export interface SyncStatus {
    * is reconnected (`reconnectVault`). */
   state: "idle" | "syncing" | "offline" | "error" | "signed-out" | "removed" | "restored";
   restoredBy?: RestoreCause;
+  /** The server reported a restore from a backup since this device last
+   * synced (also when this device lost nothing, or put back what it had
+   * lost), or showed one (`restored`). The log-in page then says that an
+   * earlier password may work. */
+  serverRestored?: boolean;
   /** This account's role in the vault, from the verified keys; null before
    * they are first loaded. */
   role: VaultKeys["role"] | null;
@@ -196,8 +201,9 @@ function isNetwork(e: unknown): boolean {
 }
 
 /** How `e` shows the server went back to a backup, or null when it does
- * not. A chain fork is not that: it takes an owner key to sign, so it keeps
- * its alarm. */
+ * not. A chain fork is not that by itself: it takes an owner key to sign,
+ * so it keeps its alarm unless a restore of the server explains it (see
+ * `cycle`). */
 function restoreCause(e: unknown): RestoreCause | null {
   if (e instanceof ServerRestoredError) return e.reason;
   if (e instanceof KeyringRollbackError) return "keyring";
@@ -205,10 +211,28 @@ function restoreCause(e: unknown): RestoreCause | null {
   return null;
 }
 
+/** A file a restore lost on the server (version 0, see
+ * `recoverAfterRestore`): what this device synced of it is no base. Another
+ * device may put back an older version under the same id, so a remote
+ * change counts as changed on both sides (merged from nothing, or a
+ * conflict copy, unless it is the same content), and a remote deletion
+ * leaves the file to be uploaded again. */
+const untrusted = (e: SyncedFile) => e.version === 0;
+
+/** A restore of the server showed in the middle of a cycle: the cycle ends,
+ * and the next one recovers from it (or stops) before anything else. */
+class RestoredMidCycleError extends Error {
+  constructor() {
+    super("The server was restored from a backup during this sync");
+    this.name = "RestoredMidCycleError";
+  }
+}
+
 /** Errors that end the cycle instead of failing one file or change. */
 function isFatal(e: unknown): boolean {
   return (
     e instanceof SyncApiError ||
+    e instanceof RestoredMidCycleError ||
     e instanceof RemovedError ||
     e instanceof ChainRollbackError ||
     e instanceof ForeignKeysError ||
@@ -221,6 +245,7 @@ function isFatal(e: unknown): boolean {
 function stopsCycle(e: unknown): boolean {
   return (
     isNetwork(e) ||
+    e instanceof RestoredMidCycleError ||
     (e instanceof SyncApiError && e.status === 401) ||
     e instanceof RemovedError ||
     e instanceof ChainRollbackError ||
@@ -308,6 +333,9 @@ export class SyncEngine {
   private removed = false;
   /** The server went back to a backup: stopped until reconnected. */
   private restored = false;
+  /** The last cycle ended on a restore that showed during it: one more
+   * cycle recovers from it; another such end in a row stops as restored. */
+  private restoredMidCycle = false;
   /** Paths whose commit this cycle was refused for a blob the server no
    * longer has: uploaded again once, under a new blob id. (A new file gets
    * a new file id each round, so the path names it.) */
@@ -677,14 +705,30 @@ export class SyncEngine {
     }
     this.running = true;
     let ok = false;
+    let again = false;
     this.copyNames = {};
     this.ownerEvent = false;
     this.reuploaded.clear();
     this.setStatus({ state: "syncing" });
     try {
-      // Before anything else: nothing is written to a server that went back.
-      await this.checkNotRestored();
-      await this.refreshKeys();
+      // Before anything else: nothing is written to a server that went back,
+      // unless what it lost is put back first (and the keys did not go back).
+      const { restore, listed, res } = await this.checkNotRestored();
+      try {
+        await this.refreshKeys();
+      } catch (e) {
+        // A restore listed since this state's generation explains a chain
+        // that forks from the one seen: an owner device did a membership
+        // change again on the restored server (spec 5.3). The manual
+        // Reconnect decides, with its warning. Without a listed restore a
+        // fork keeps its alarm.
+        if (listed && e instanceof ChainForkError) throw new ServerRestoredError("chain");
+        throw e;
+      }
+      // Only once the keys passed: a fork a restore explains still shows as
+      // one after a restart.
+      if (!restore && res) await this.adoptGeneration(res);
+      if (restore) await this.recoverAfterRestore(restore);
       await this.followKeyChange();
       await this.ownerDuties();
       if (this.maxFileBytes === null) {
@@ -730,15 +774,20 @@ export class SyncEngine {
       ];
       this.setStatus({ state: this.status.errors.length ? "error" : "idle", lastSync: this.now() });
       ok = true;
+      this.restoredMidCycle = false;
     } catch (e) {
-      const restoredBy = restoreCause(e);
-      if (restoredBy) {
+      const midCycle = e instanceof RestoredMidCycleError;
+      const restoredBy = midCycle && this.restoredMidCycle ? "changes" : restoreCause(e);
+      if (midCycle && !this.restoredMidCycle) {
+        this.restoredMidCycle = again = true;
+      } else if (restoredBy) {
         // The server went back to a backup: stop, touching no file and
         // uploading nothing, until the user reconnects the vault. No alarm:
         // a hostile server could only stop syncing this way, which it can
         // always do.
         this.restored = true;
         this.halt();
+        this.noteServerRestored();
         this.setStatus({ state: "restored", restoredBy, errors: [{ path: "", message: SERVER_RESTORED_MESSAGE }] });
       } else if (e instanceof RemovedError) {
         // Removed from the vault (or the invite was withdrawn): stop for
@@ -773,7 +822,7 @@ export class SyncEngine {
       await this.store.save(this.st);
       // Only after a successful cycle: a failing one (offline) retries on
       // the poll timer, never in a tight loop.
-      if (ok && (this.noticeSeq > this.st.cursor || this.ownerEvent) && !this.stopped) void this.enqueue(false);
+      if ((again || (ok && (this.noticeSeq > this.st.cursor || this.ownerEvent))) && !this.stopped) void this.enqueue(false);
     }
   }
 
@@ -975,49 +1024,248 @@ export class SyncEngine {
 
   // ----- pulling -----
 
-  /** Throw `ServerRestoredError` when the server lost changes this device
-   * has seen (see `checkGeneration`). A vault the server does not know
-   * (404) is the vault of a removed member, unless the keyring went back
-   * too: a vault created after the backup the server was restored from,
-   * which the keyring pinned. So with a keyring, that read-only check
-   * comes first (`KeyringRollbackError`). */
-  private async checkNotRestored(): Promise<void> {
-    if (this.st.cursor === 0) return;
+  /** The highest seq this device knows the server had: its change cursor,
+   * or one of its own commits past it (made before a pull moved the cursor
+   * there). */
+  private knownSeq(): number {
+    return Math.max(this.st.cursor, this.st.committedSeq ?? 0);
+  }
+
+  /** What a changes answer says about restores of the server since this
+   * state last synced (`ServerRestoredError` when this device cannot tell
+   * what was lost; see `restorePoint`), and the restore to recover from, if
+   * any. A vault the server does not know (404) is the vault of a removed
+   * member, unless the keyring went back too: a vault created after the
+   * backup the server was restored from, which the keyring pinned. So with a
+   * keyring, that read-only check comes first (`KeyringRollbackError`).
+   * `listed`: the answer lists a restore since this state's generation.
+   * `res`: the answer, whose generation the cycle takes once the keys are
+   * loaded, when there is nothing to recover. */
+  private async checkNotRestored(): Promise<{
+    restore: { from: number; generation: string } | null;
+    listed: boolean;
+    res: ChangesResponse | null;
+  }> {
+    if (this.knownSeq() === 0) return { restore: null, listed: false, res: null };
     let res;
     try {
-      res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1));
+      res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 1, this.st.generation));
     } catch (e) {
       if (e instanceof RemovedError && this.useKeyring) await Keyring.load(this.api, this.account, this.keyringSeen);
       throw e;
     }
-    await this.checkGeneration(res);
+    const listed =
+      res.generation !== undefined &&
+      this.st.generation !== undefined &&
+      res.generation !== this.st.generation &&
+      (res.restores?.length ?? 0) > 0;
+    const from = this.restorePoint(res);
+    return { restore: from === null ? null : { from, generation: res.generation! }, listed, res };
   }
 
-  /** Throw `ServerRestoredError` when the server's head for the vault is
-   * below this device's change cursor, or when the server's generation is
-   * not the one this state synced with and the cursor is past the vault's
-   * head at the restore: other devices may have pushed the head past the
-   * cursor since, reusing the seqs this device saw. The head never goes
-   * down otherwise (pruning keeps it), and the cursor only takes seqs the
-   * server sent, so a device that is new, never synced past the backup, or
-   * syncs a vault made after the restore (no restore record) is never taken
-   * for one that did: it takes the new generation silently, as does a state
-   * that never saw one. */
-  private async checkGeneration(res: ChangesResponse): Promise<void> {
-    if (res.headSeq < this.st.cursor) throw new ServerRestoredError("changes");
+  /** Take the server's generation as the one this state syncs with. */
+  private async adoptGeneration(res: ChangesResponse): Promise<void> {
     if (res.generation === undefined || res.generation === this.st.generation) return;
-    if (this.st.generation !== undefined && res.restoredHead !== undefined && this.st.cursor > res.restoredHead) {
-      throw new ServerRestoredError("changes");
-    }
     this.st.generation = res.generation;
+    await this.store.save(this.st);
+  }
+
+  /** The seq to recover from when the server lost changes this device has
+   * seen, null when it lost none. Among the restores since the generation
+   * this state synced with (`res.restores`), those that went back to a head
+   * below what this device saw (`knownSeq`) lost something, and the
+   * smallest such head is where this device's view and the server's last
+   * agree. Other devices may since have pushed the head past the cursor
+   * with new changes under the same seqs, so the head alone cannot show
+   * it. A device that is new, never synced past a backup, or syncs a vault
+   * made after the restore (no head at it) is never taken for one that
+   * did: it takes the new generation silently, as does a state that never
+   * saw one. Throws `ServerRestoredError`, for the manual Reconnect, when
+   * the server's head is below the cursor and no restore since this
+   * state's generation explains it, or when the server lists no restores
+   * (one from before milestone 3b) but its latest restore went back past
+   * this device. */
+  private restorePoint(res: ChangesResponse): number | null {
+    const seen = this.knownSeq();
+    const behind = res.headSeq < seen;
+    if (res.generation === undefined || res.generation === this.st.generation || this.st.generation === undefined) {
+      if (behind) throw new ServerRestoredError("changes");
+      return null;
+    }
+    this.noteServerRestored();
+    if (!res.restores) {
+      if (behind || (res.restoredHead !== undefined && seen > res.restoredHead)) throw new ServerRestoredError("changes");
+      return null;
+    }
+    const heads = res.restores.flatMap((r) => (r.restoredHead !== undefined && r.restoredHead < seen ? [r.restoredHead] : []));
+    if (heads.length === 0) {
+      if (behind) throw new ServerRestoredError("changes");
+      return null;
+    }
+    return Math.min(...heads);
+  }
+
+  /** The server reported a restore: shown in the status and on the account
+   * (for the log-in page). */
+  private noteServerRestored() {
+    this.account.serverRestored = true;
+    if (!this.status.serverRestored) this.setStatus({ serverRestored: true });
+  }
+
+  /** Put back what a restore of the server lost (spec "notes never get
+   * lost", 5.2), from `from`, the head where this device's view and the
+   * restored server's last agree. Only while the vault's members and keys
+   * did not go back: the keys are loaded afresh from the restored server
+   * and must reach this device's chain-head floor (`checkHead` refuses
+   * them otherwise, `ChainRollbackError`: the manual Reconnect). Any doubt
+   * (no floor kept, keys that cannot be loaded again here, a change that
+   * does not verify or whose key is not here) also stops with the manual
+   * Reconnect, as before, having changed nothing.
+   *
+   * The file index is set back to what the restored server holds at
+   * `from`, file by file, matching by file id and content hash (a version
+   * number the restored server reissued for other content is never taken
+   * for this device's), and the cursor goes back to `from`. The rest of
+   * the cycle then does the work with its usual steps, which never
+   * overwrite a local file: the pull applies what other devices committed
+   * since the restore, merging with what this device holds (three-way text
+   * merge, or a conflict copy), and the push uploads what this device
+   * holds on disk now and the server lacks:
+   * - a file the server lacks (made after the backup) is kept with version
+   *   0, so it goes up again under its file id, or its deletion does when
+   *   it is no longer here; one deleted here, or not on this device, is
+   *   dropped from the index;
+   * - a file whose version at `from` is not the one this device synced
+   *   (older, or other content) is set to that version, with its content
+   *   as the merge base, so this device's content is committed on top of
+   *   it, and a deletion made here after the backup is committed again;
+   * - a file the server holds a newer version of than this device saw is
+   *   left as it is.
+   * Nothing here writes to the disk or the server. The new index, cursor
+   * and generation are saved together. */
+  private async recoverAfterRestore(restore: { from: number; generation: string }): Promise<void> {
+    const { from, generation } = restore;
+    if (!this.st.chainHead) throw new ServerRestoredError("changes");
+    if (!this.keysFresh) {
+      if (!this.canReload()) throw new ServerRestoredError("changes");
+      await this.reloadKeys();
+    }
+    // The newest change of each file up to `from`.
+    const atFrom = new Map<string, RemoteChange>();
+    for (let since = 0; since < from; ) {
+      const res = await asMember(() => this.api.changes(this.vaultId, since, 500));
+      if (res.generation !== generation) throw new RestoredMidCycleError();
+      for (const ch of res.changes) if (ch.seq <= from) atFrom.set(ch.fileId, ch);
+      const last = res.changes.at(-1)?.seq;
+      if (last === undefined || last >= from || last >= res.headSeq) break;
+      since = last;
+    }
+    const keys = this.k;
+    const files: Record<string, SyncedFile> = {};
+    const moved: [string, string][] = [];
+    for (const [id, e] of Object.entries(this.st.files)) {
+      const ch = atFrom.get(id);
+      if (!ch) {
+        // Made after the backup: what this device holds goes up again. What
+        // it last synced is no merge base any more: another device may put
+        // back an older version under the same id (see `untrusted`).
+        if (e.deleted || e.absent) continue;
+        const entry: SyncedFile = { ...e, version: 0 };
+        delete entry.base;
+        files[id] = entry;
+        continue;
+      }
+      // Newer than what this device has: only a change it never applied (not
+      // reached yet, failed, or rejected) can be that. One it applied would
+      // mean the server's history is not the one this device saw.
+      if (ch.version > e.version) {
+        const unapplied =
+          ch.seq > this.st.cursor || (this.st.failed ?? []).includes(ch.seq) || this.rejected.some((r) => r.seq === ch.seq);
+        if (!unapplied) throw new ServerRestoredError("changes");
+        files[id] = e;
+        continue;
+      }
+      const key = keys.epochs.get(ch.epoch);
+      if (!key) throw new ServerRestoredError("changes");
+      let meta: FileMeta;
+      try {
+        meta = openMeta(this.vaultId, key, ch);
+      } catch {
+        throw new ServerRestoredError("changes");
+      }
+      const deleted = !!e.deleted;
+      const same =
+        ch.version === e.version &&
+        ch.deleted === deleted &&
+        meta.kind === e.kind &&
+        meta.path === e.path &&
+        (ch.deleted || meta.kind === "folder" || meta.sha256 === e.sha256);
+      if (same) {
+        files[id] = e;
+        continue;
+      }
+      // The version this device synced, with other content (or kind, path,
+      // or deletion): not the history this device saw. Committing over it
+      // could lose it, so the manual Reconnect decides.
+      if (ch.version === e.version || meta.kind !== e.kind) throw new ServerRestoredError("changes");
+      // The restored server's version, checked as any change, with its
+      // content as the merge base for text.
+      let verified;
+      try {
+        verified = await this.verifyChange(ch);
+      } catch (err) {
+        if (err instanceof KeyNotHeldError) throw new ServerRestoredError("changes");
+        throw err;
+      }
+      if (!verified) throw new ServerRestoredError("changes");
+      const text = verified.content && isMergeable(meta.path) ? asText(verified.content) : null;
+      const back: SyncedFile = {
+        path: meta.path,
+        version: ch.version,
+        sha256: ch.deleted ? "" : (meta.sha256 ?? ""),
+        kind: meta.kind,
+        mtime: meta.mtime,
+        ...(ch.deleted ? { deleted: true } : {}),
+        ...(text !== null ? { base: text } : {}),
+      };
+      if (e.absent) {
+        // Not written here: it follows the server. A copy this device still
+        // has starts from the restored version once it syncs here again.
+        files[id] = {
+          ...back,
+          absent: true,
+          ...(e.here && { here: { path: e.here.path, version: back.version, sha256: back.sha256, ...(text !== null && { base: text }) } }),
+          ...(e.outOfScope && { outOfScope: true }),
+        };
+        continue;
+      }
+      files[id] = { ...back, ...(e.outOfScope && { outOfScope: true }) };
+      // Where it is on this device, which the upload then records.
+      moved.push([id, this.localPathOf(id)]);
+    }
+    this.st.files = files;
+    this.st.pending = this.st.pending.filter((p) => files[p.fileId]);
+    for (const [id, lp] of moved) {
+      if (this.pendingPathOf(id) === undefined) this.setPendingPath(id, lp);
+    }
+    this.st.cursor = Math.min(this.st.cursor, from);
+    // Seqs past `from` now name other changes.
+    this.st.failed = (this.st.failed ?? []).filter((seq) => seq <= from);
+    const rejected = this.rejected.filter((r) => r.seq <= from);
+    this.rejected.splice(0, this.rejected.length, ...rejected);
+    this.st.rejected = [...rejected];
+    delete this.st.committedSeq;
+    this.st.generation = generation;
     await this.store.save(this.st);
   }
 
   private async pull(): Promise<void> {
     const notices = this.notices;
     for (;;) {
-      const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500));
-      await this.checkGeneration(res);
+      const res = await asMember(() => this.api.changes(this.vaultId, this.st.cursor, 500, this.st.generation));
+      // A restore since the cycle began: the next cycle recovers from it.
+      if (this.restorePoint(res) !== null) throw new RestoredMidCycleError();
+      await this.adoptGeneration(res);
       // A notice of a seq beyond the head the server reports, received
       // before this pull, names nothing to fetch: it is dropped, so it does
       // not start cycle after cycle. One received since may be newer.
@@ -1027,6 +1275,7 @@ export class SyncEngine {
         await this.applySafely(ch, staleFolders);
         this.st.cursor = ch.seq;
       }
+      if ((this.st.committedSeq ?? 0) <= this.st.cursor) delete this.st.committedSeq;
       await this.removeEmptyFolders(staleFolders);
       await this.store.save(this.st);
       if (res.changes.length === 0 || this.st.cursor >= res.headSeq) return;
@@ -1170,7 +1419,7 @@ export class SyncEngine {
       const lp = this.localPathOf(ch.fileId);
       const here = await this.readLocal(lp);
       if (here && here.kind === "file") {
-        const ownText = here.sha !== synced.sha256 && (ch.deleted || here.sha !== meta.sha256);
+        const ownText = (untrusted(synced) || here.sha !== synced.sha256) && (ch.deleted || here.sha !== meta.sha256);
         if (ownText) await this.keepLocalOnly(lp);
         // Moved here, with text the server has (synced, or the incoming one).
         else if (lp !== synced.path) await this.deleteLocal(lp);
@@ -1187,7 +1436,7 @@ export class SyncEngine {
       if (owner !== undefined && owner !== ch.fileId) continue;
       const here = await this.readLocal(p);
       if (!here || here.kind !== "file") continue;
-      if (synced && here.sha === synced.sha256) continue;
+      if (synced && !untrusted(synced) && here.sha === synced.sha256) continue;
       if (!ch.deleted && here.sha === meta.sha256) continue;
       await this.keepLocalOnly(p);
     }
@@ -1320,7 +1569,8 @@ export class SyncEngine {
     const local = await this.readLocal(lp);
     // A reader's own text was already kept aside: what is left is synced.
     const changedHere =
-      this.k.role !== "reader" && (lp !== prev.path || (local && local.kind === "file" && local.sha !== prev.sha256));
+      this.k.role !== "reader" &&
+      (lp !== prev.path || (local && local.kind === "file" && (untrusted(prev) || local.sha !== prev.sha256)));
     if (local && changedHere) {
       // Local edit wins over a remote delete: keep the file, upload it again.
       this.st.files[ch.fileId] = { ...prev, version: ch.version, deleted: true };
@@ -1414,7 +1664,7 @@ export class SyncEngine {
       await this.moveLocal(lp, out);
       this.log("rename", out);
     }
-    const changedHere = prev.deleted || local.sha !== prev.sha256;
+    const changedHere = prev.deleted || untrusted(prev) || local.sha !== prev.sha256;
     if (!changedHere) {
       if (local.sha !== remoteSha) {
         await this.writeLocal(out, content, remoteText);
@@ -1679,7 +1929,8 @@ export class SyncEngine {
       }
       if (l && l.kind === e.kind && !claimed.has(lp)) {
         claimed.add(lp);
-        if (lp !== e.path || (l.kind === "file" && l.sha !== e.sha256)) {
+        // Version 0: a restore lost it on the server, which gets it again.
+        if (lp !== e.path || e.version === 0 || (l.kind === "file" && l.sha !== e.sha256)) {
           ops.push({ fileId: id, path: lp, kind: l.kind, deleted: false, baseVersion: e.version, local: l });
         }
       } else {
@@ -1793,6 +2044,7 @@ export class SyncEngine {
           this.fileErrors.delete(op.path);
           this.refused.delete(op.path);
           this.st.files[op.fileId] = { ...entry, version: r.version! };
+          if (r.seq !== undefined && r.seq > Math.max(this.st.cursor, this.st.committedSeq ?? 0)) this.st.committedSeq = r.seq;
           if (this.pendingPathOf(op.fileId) === op.path || op.deleted) this.clearPending(op.fileId);
           this.lastEdit.delete(op.path);
           this.log(op.deleted ? "delete" : "upload", op.path);
@@ -1935,18 +2187,44 @@ interface ConnectBase {
   beforeStart?: (engine: SyncEngine, vaultId: string) => void | Promise<void>;
 }
 
-/** Create a remote vault from this folder and upload everything. */
-export async function connectNewVault(opts: ConnectBase & { name: string }): Promise<{ engine: SyncEngine; vaultId: string }> {
+/** Create a remote vault from this folder and upload everything. `keep`:
+ * the local copies that never upload, and the hash cache, from an earlier
+ * state of this folder (see `uploadAsNewVault`). */
+export async function connectNewVault(
+  opts: ConnectBase & { name: string; keep?: Pick<VaultSyncState, "localOnly" | "hashes"> },
+): Promise<{ engine: SyncEngine; vaultId: string }> {
   const { vaultId, keys } = await createRemoteVault(opts.api, opts.account, opts.name);
   if (opts.keyring) {
     opts.keyring.pinOwnVault(vaultId, opts.account);
     await opts.keyring.save();
   }
-  await opts.state.save({ vaultId, serverUrl: opts.api.baseUrl, cursor: 0, files: {}, pending: [] });
+  const keep = opts.keep;
+  await opts.state.save({
+    vaultId,
+    serverUrl: opts.api.baseUrl,
+    cursor: 0,
+    files: {},
+    pending: [],
+    ...(keep?.localOnly?.length && { localOnly: [...keep.localOnly] }),
+    ...(keep?.hashes && { hashes: keep.hashes }),
+  });
   const engine = new SyncEngine({ ...opts, keys });
   await opts.beforeStart?.(engine, vaultId);
   await engine.start();
   return { engine, vaultId };
+}
+
+/** "Upload as new": create this folder's vault again on the server (one
+ * that reconnecting found gone), as a new vault named `name`. The files
+ * the old vault's state (`fromVaultId`) kept on this device only stay so:
+ * the local copies of a reader's edits are never uploaded. Every other
+ * file here is uploaded; none is changed. The old state is left for the
+ * caller to forget. */
+export async function uploadAsNewVault(
+  opts: ConnectBase & { name: string; fromVaultId: string },
+): Promise<{ engine: SyncEngine; vaultId: string }> {
+  const old = await opts.state.load(opts.fromVaultId);
+  return connectNewVault({ ...opts, keep: { ...(old?.localOnly && { localOnly: old.localOnly }), ...(old?.hashes && { hashes: old.hashes }) } });
 }
 
 /** Download a remote vault into this folder. Files already here are merged

@@ -403,7 +403,20 @@ describe("SyncApi admin, sign-up codes and quotas", () => {
     expect(await admin.api.adminSettings()).toEqual({
       signupMode: { value: "open", source: "env" },
       defaultQuotaMB: { value: 0, source: "env" },
+      retentionDays: { value: 30, source: "env" },
+      deletedRetentionDays: { value: 90, source: "env" },
     });
+    // Retention: the clean-up preview, then the change.
+    expect(await admin.api.adminHousekeepingPreview({ retentionDays: 7, deletedRetentionDays: 14 })).toEqual({ versions: 0, deletedFiles: 0, bytes: 0 });
+    expect(await admin.api.adminHousekeepingPreview()).toEqual({ versions: 0, deletedFiles: 0, bytes: 0 });
+    await expect(admin.api.adminHousekeepingPreview({ retentionDays: 0 })).rejects.toMatchObject({ status: 400 });
+    const lowered = await admin.api.adminUpdateSettings({ retentionDays: 7, deletedRetentionDays: 14 });
+    expect([lowered.retentionDays, lowered.deletedRetentionDays]).toEqual([
+      { value: 7, source: "admin" },
+      { value: 14, source: "admin" },
+    ]);
+    const back = await admin.api.adminUpdateSettings({ retentionDays: null, deletedRetentionDays: null });
+    expect([back.retentionDays.source, back.deletedRetentionDays.source]).toEqual(["env", "env"]);
     expect((await admin.api.adminUpdateSettings({ signupMode: "invite" })).signupMode).toEqual({ value: "invite", source: "admin" });
     await expect(SyncAccount.signUp(new SyncApi(own.url), "kim@example.com", "kim password")).rejects.toMatchObject({
       status: 403,
@@ -432,6 +445,22 @@ describe("SyncApi admin, sign-up codes and quotas", () => {
     const stats = await admin.api.adminStats();
     expect(stats).toMatchObject({ users: 3, vaults: 0, storedBytes: 0, blobs: 0 });
     expect(stats.lastHousekeeping).toEqual(report);
+    // No backup ever reported.
+    expect(stats.backup).toEqual({ lastBackup: null, lastDrill: null, warning: "none" });
+
+    // Deleting an account: the preview, then the deletion, confirmed with
+    // the account's email. Its sign-up code stays used.
+    await createRemoteVault(kim.api, kim, "Kim's notes");
+    const preview = await admin.api.deletePreview(kim.userId);
+    expect(preview).toMatchObject({ memberships: 0, devices: 1 });
+    expect(preview.ownedVaults).toHaveLength(1);
+    expect(preview.ownedVaults[0]).toMatchObject({ members: 0 });
+    await expect(admin.api.deleteUser(kim.userId, "someone@example.com")).rejects.toMatchObject({ status: 400 });
+    await expect(admin.api.deleteUser(admin.userId, "root@example.com")).rejects.toMatchObject({ status: 409, code: "self" });
+    await admin.api.deleteUser(kim.userId, "Kim@example.com");
+    await expect(admin.api.deletePreview(kim.userId)).rejects.toMatchObject({ status: 404 });
+    expect((await admin.api.adminUsers()).map((u) => u.email)).not.toContain("kim@example.com");
+    expect((await admin.api.adminSignupCodes()).find((c) => c.id === code.id)).toMatchObject({ usedByDeleted: true });
   });
 
   it("an early quota refusal of a large upload is a quota_exceeded error, not a network error", async () => {

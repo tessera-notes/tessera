@@ -321,6 +321,25 @@ async function wrapAccount(keys: UserKeys, password: string, previous: UserKeys[
   };
 }
 
+/** New recovery words for `keys`, with a recovery copy of each key the
+ * account has: the private keys always, the next key and the previous keys
+ * when it has them (`POST /auth/recovery/replace`). */
+export function newRecoveryCopies(
+  keys: UserKeys,
+  next: NextKey | undefined,
+  previous: UserKeys[],
+): { recoveryWords: string[]; encPrivateRecovery: string; recoveryAuth: string; encNextKeyRecovery?: string; encPreviousKeysRecovery?: string } {
+  const recoveryKey = randomBytes(32);
+  const wrap = recoveryWrapKey(recoveryKey);
+  return {
+    recoveryWords: recoveryWordsFromKey(recoveryKey),
+    encPrivateRecovery: b64u(encrypt(wrap, packPrivate(keys), PRIVATE_KEYS_AD)),
+    recoveryAuth: b64u(recoveryAuthKey(recoveryKey)),
+    ...(next && { encNextKeyRecovery: b64u(wrapNextKey(next.signPrivate, wrap)) }),
+    ...(previous.length > 0 && { encPreviousKeysRecovery: b64u(wrapPreviousKeys(previous, wrap)) }),
+  };
+}
+
 /** Generate everything a new account needs (design 6.1). */
 export async function newAccount(
   password: string,
