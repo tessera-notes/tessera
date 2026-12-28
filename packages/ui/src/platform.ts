@@ -18,6 +18,19 @@ export interface Platform {
   pickVaultFolder(opts?: { suggestedName?: string }): Promise<string | null>;
   /** Create a folder for a new vault inside a parent chosen by the user. */
   createVaultFolder?(name: string): Promise<string | null>;
+  /** App version shown on the start page ("0.0.1"). */
+  readonly appVersion?: string;
+  /** The user's Documents folder, where Quick start puts new vaults. */
+  documentsPath?(): Promise<string>;
+  /** Whether anything (file or folder) exists at an absolute path. */
+  pathExists?(path: string): Promise<boolean>;
+  /** Create the folder `<parent>/<name>` for a new vault and return its path.
+   * Throws `VaultExistsError` if anything is already there. */
+  createVault?(parent: string, name: string): Promise<string>;
+  /** Ask the user for the folder a new vault goes inside. */
+  pickParentFolder?(): Promise<string | null>;
+  /** Names of the folders directly inside `parent` (Android open list). */
+  listFolders?(parent: string): Promise<string[]>;
   createAdapter(vaultPath: string): DataAdapter;
   /** URL the renderer can load for a vault file (images, PDFs, media). */
   resourceUrl(vaultPath: string, filePath: string): string;
