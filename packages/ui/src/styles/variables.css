@@ -90,6 +90,8 @@ body {
   --header-height: 40px;
   --tab-max-width: 320px;
   --tab-width: 200px;
+  --layer-status-bar: 15;
+  --status-bar-border-color: var(--divider-color);
   --frame-right-space: 134px;
   --tab-outline-color: var(--background-modifier-border);
   --sidebar-width: 300px;

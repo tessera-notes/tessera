@@ -28,6 +28,21 @@
   const mobile = app.platform.isMobile;
   if (mobile) ws.leftOpen = false;
 
+  /** Backlinks to and properties of the active note, for the status bar (as Obsidian's). */
+  const noteCounts = $derived.by(() => {
+    void ws.version;
+    void app.treeVersion;
+    void tick;
+    const file = ws.activeFile;
+    if (!file || !ws.activeMarkdownView) return null;
+    const links = app.metadataCache.resolvedLinks;
+    let backlinks = 0;
+    for (const src in links) if (src !== file.path && links[src]?.[file.path]) backlinks++;
+    const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+    const properties = fm ? Object.keys(fm).filter((k) => k !== "position").length : 0;
+    return { backlinks, properties };
+  });
+
   const counts = $derived.by(() => {
     void ws.version;
     void tick;
@@ -74,6 +89,22 @@
     void ws.version;
     return ws.activeMarkdownView;
   });
+
+  /** The editor mode menu, as Obsidian's status bar offers it. */
+  function editorModeMenu(e: MouseEvent | KeyboardEvent) {
+    const v = mdView;
+    if (!v) return;
+    const at = e instanceof MouseEvent ? e : new MouseEvent("click", { clientX: (e.currentTarget as HTMLElement).getBoundingClientRect().left, clientY: (e.currentTarget as HTMLElement).getBoundingClientRect().top });
+    const setEditing = (livePreview: boolean) => {
+      if (v.mode === "preview") v.toggleMode();
+      void app.setAppSetting({ livePreview });
+    };
+    app.showMenu(at, [
+      { title: "Live Preview", icon: "pencil", action: () => setEditing(true) },
+      { title: "Source mode", icon: "code", action: () => setEditing(false) },
+      { title: "Reading", icon: "book-open", action: () => v.mode !== "preview" && v.toggleMode() },
+    ]);
+  }
 </script>
 
 
@@ -172,11 +203,24 @@
   </div>
   {#if !mobile}
     <div class="status-bar">
-      <SyncStatus {app} />
+      {#if noteCounts}
+        <div class="status-bar-item plugin-backlink mod-clickable" role="button" tabindex="0"
+          onclick={() => { ws.rightOpen = true; ws.rightTab = "backlinks"; }} onkeydown={(e) => e.key === "Enter" && ((ws.rightOpen = true), (ws.rightTab = "backlinks"))}>
+          {noteCounts.backlinks} {noteCounts.backlinks === 1 ? "backlink" : "backlinks"}
+        </div>
+        {#if noteCounts.properties}
+          <div class="status-bar-item plugin-properties mod-clickable" role="button" tabindex="0"
+            onclick={() => { ws.rightOpen = true; ws.rightTab = "properties"; }} onkeydown={(e) => e.key === "Enter" && ((ws.rightOpen = true), (ws.rightTab = "properties"))}>
+            {noteCounts.properties} {noteCounts.properties === 1 ? "property" : "properties"}
+          </div>
+        {/if}
+      {/if}
       {#if mdView}
-        <div class="status-bar-item mod-clickable" role="button" tabindex="0" aria-label="Toggle Live Preview"
-          onclick={() => void app.setAppSetting({ livePreview: !app.config.app().livePreview })}
-          onkeydown={() => {}}>{mdView.mode === "preview" ? "Reading" : mdView.isLivePreview ? "Live Preview" : "Source mode"}</div>
+        {@const mode = mdView.mode === "preview" ? "Reading" : mdView.isLivePreview ? "Live Preview" : "Source mode"}
+        <div class="status-bar-item plugin-editor-status mod-clickable" role="button" tabindex="0" aria-label={mode}
+          onclick={editorModeMenu} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && editorModeMenu(e)}>
+          <span class="status-bar-item-icon"><Icon name={mdView.mode === "preview" ? "book-open" : mdView.isLivePreview ? "pencil" : "code"} size={16} /></span>
+        </div>
       {/if}
       {#if counts}
         <div class="status-bar-item plugin-word-count">
@@ -184,6 +228,7 @@
           <span class="status-bar-item-segment">{counts.chars} {counts.chars === 1 ? "character" : "characters"}</span>
         </div>
       {/if}
+      <SyncStatus {app} />
     </div>
   {/if}
 </div>

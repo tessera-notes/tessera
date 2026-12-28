@@ -466,21 +466,41 @@ select.dropdown:focus {
 }
 
 /* Status bar */
+/* A small box floating at the bottom right, as Obsidian's. */
 .status-bar {
-  height: 26px;
-  flex: none;
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  z-index: var(--layer-status-bar);
   display: flex;
-  justify-content: flex-end;
   align-items: center;
-  gap: 16px;
-  padding: 0 12px;
+  gap: 4px;
+  padding: 4px 8px 4px 4px;
   background: var(--status-bar-background);
   color: var(--status-bar-text-color);
   font-size: var(--status-bar-font-size);
-  border-top: 1px solid var(--divider-color);
+  line-height: var(--line-height-tight);
+  border: 1px solid var(--status-bar-border-color);
+  border-width: 1px 0 0 1px;
+  border-radius: var(--radius-m) 0 0 0;
 }
-.status-bar-item-segment + .status-bar-item-segment {
-  margin-left: 12px;
+.status-bar-item {
+  display: flex;
+  align-items: center;
+  padding: 3px 4px;
+  line-height: 12px;
+  border-radius: var(--radius-s);
+}
+.status-bar-item.mod-clickable:hover {
+  background: var(--background-modifier-hover);
+}
+.status-bar-item-segment:not(:last-child) {
+  margin-right: 8px;
+}
+.status-bar-item.plugin-editor-status,
+.status-bar-item.sync-status[data-state="off"] {
+  padding: 0 4px;
+  height: 18px;
 }
 .status-bar-item.mod-clickable {
   cursor: pointer;
