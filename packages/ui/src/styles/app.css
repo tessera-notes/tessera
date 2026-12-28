@@ -786,30 +786,44 @@ select.dropdown:focus {
   overflow: hidden;
 }
 .vertical-tab-header {
-  width: 220px;
+  width: 225px;
   flex: none;
-  background: var(--background-secondary);
-  padding: 32px 12px;
+  box-sizing: border-box;
+  background: var(--background-primary);
+  border-right: 1px solid var(--background-modifier-border);
+  padding: 24px 12px;
   overflow: auto;
 }
+.vertical-tab-header-group + .vertical-tab-header-group {
+  margin-top: 24px;
+}
 .vertical-tab-header-group-title {
-  color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
   font-weight: var(--font-semibold);
-  text-transform: uppercase;
-  padding: 0 8px 6px;
+  padding: 4px 8px;
 }
 .vertical-tab-nav-item {
-  padding: 6px 8px;
-  border-radius: var(--radius-s);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-bottom: 1px;
+  border-radius: var(--radius-m);
+  font-size: var(--font-ui-small);
+  line-height: var(--line-height-tight);
   cursor: pointer;
-  color: var(--text-muted);
+  color: var(--text-normal);
+}
+.vertical-tab-nav-item-icon {
+  display: flex;
+  color: var(--icon-color);
 }
 .vertical-tab-nav-item:hover {
   background: var(--background-modifier-hover);
 }
 .vertical-tab-nav-item.is-active {
-  background: var(--background-modifier-active-hover);
+  background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
 .vertical-tab-content-container {
@@ -827,15 +841,54 @@ select.dropdown:focus {
 .setting-item:first-child {
   border-top: none;
 }
+/* In settings, rows sit in rounded cards between headings, as in Obsidian 1.16. */
+.vertical-tab-content > .setting-item:not(.setting-item-heading) {
+  position: relative;
+  background: var(--background-secondary);
+  padding: 20px;
+  border-top: none;
+}
+.vertical-tab-content > .setting-item:not(.setting-item-heading) + .setting-item:not(.setting-item-heading)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.vertical-tab-content > .setting-item:not(.setting-item-heading):first-child,
+.vertical-tab-content > .setting-item-heading + .setting-item:not(.setting-item-heading) {
+  border-top-left-radius: var(--radius-l);
+  border-top-right-radius: var(--radius-l);
+}
+.vertical-tab-content > .setting-item:not(.setting-item-heading):last-child,
+.vertical-tab-content > .setting-item:not(.setting-item-heading):has(+ .setting-item-heading),
+.vertical-tab-content > .setting-item:not(.setting-item-heading):has(+ :not(.setting-item)) {
+  border-bottom-left-radius: var(--radius-l);
+  border-bottom-right-radius: var(--radius-l);
+}
+.vertical-tab-content > .setting-item-heading {
+  padding: 36px 20px 12px;
+  border-top: none;
+}
+.vertical-tab-content > .setting-item-heading:first-child {
+  padding-top: 0;
+}
+.setting-item-heading .setting-item-name {
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+}
 .setting-item-info {
   flex: 1;
 }
 .setting-item-name {
   font-size: var(--font-ui-medium);
+  line-height: var(--line-height-tight);
   color: var(--text-normal);
 }
 .setting-item-description {
-  font-size: var(--font-ui-smaller);
+  font-size: var(--font-ui-small);
+  line-height: var(--line-height-tight);
   color: var(--text-muted);
   padding-top: 4px;
 }
@@ -844,14 +897,15 @@ select.dropdown:focus {
   align-items: center;
   gap: 8px;
 }
+/* Toggles measured from Obsidian's: 32 by 20. */
 .checkbox-container {
-  width: 40px;
-  height: 22px;
-  border-radius: 22px;
+  width: 32px;
+  height: 20px;
+  border-radius: 24px;
   background: var(--background-modifier-border-hover);
   position: relative;
   cursor: pointer;
-  transition: background 120ms;
+  transition: background 0.15s ease-in-out;
   flex: none;
 }
 .checkbox-container::after {
@@ -859,17 +913,18 @@ select.dropdown:focus {
   position: absolute;
   top: 3px;
   left: 3px;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: #fff;
-  transition: transform 120ms;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.15s ease-in-out;
 }
 .checkbox-container.is-enabled {
   background: var(--interactive-accent);
 }
 .checkbox-container.is-enabled::after {
-  transform: translateX(18px);
+  transform: translateX(12px);
 }
 .checkbox-container input {
   display: none;
