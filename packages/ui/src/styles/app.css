@@ -979,9 +979,9 @@ select.dropdown:focus {
   display: flex;
 }
 .start-page-content {
-  margin: auto;
-  width: min(500px, 100%);
-  padding: 40px 16px;
+  margin: 0 auto;
+  width: min(468px, calc(100% - 32px));
+  padding: 56px 0 40px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -989,17 +989,23 @@ select.dropdown:focus {
 .start-page-brand {
   text-align: center;
   margin-bottom: 32px;
+  color: var(--text-normal);
 }
 .start-page-logo {
+  width: 128px;
+  margin: 0 auto;
   color: var(--interactive-accent);
   display: flex;
   justify-content: center;
 }
 .start-page h1 {
-  margin: 16px 0 8px;
-  font-size: 28px;
+  margin: 20px 0 0;
+  font-size: 24px;
   font-weight: var(--font-semibold);
-  line-height: 1.2;
+  line-height: 25px;
+}
+.start-page-version {
+  margin-top: 8px;
 }
 .start-page-version {
   color: var(--text-muted);
@@ -1011,23 +1017,30 @@ select.dropdown:focus {
   overflow-wrap: anywhere;
 }
 button.start-page-quick {
-  width: 196px;
   justify-content: center;
-  margin-bottom: 12px;
+  padding: 8px 60px;
+  font-size: var(--font-ui-medium);
+  margin-bottom: 10px;
 }
 .start-page-card {
   width: 100%;
-  background: var(--background-secondary);
-  border-radius: 8px;
-  padding: 4px 18px;
+  background: var(--background-primary-alt);
+  border-radius: var(--radius-l);
+  padding: 0;
 }
 .start-page-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 16px 0;
+  padding: 20px;
 }
-.start-page-row + .start-page-row {
+.start-page-row + .start-page-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
   border-top: 1px solid var(--background-modifier-border);
 }
 .start-page-row-info {
@@ -1035,12 +1048,11 @@ button.start-page-quick {
   min-width: 0;
 }
 .start-page-row-name {
-  font-size: 14px;
+  font-size: var(--font-ui-medium);
   color: var(--text-normal);
 }
 .start-page-row-desc {
   color: var(--text-muted);
-  margin-top: 2px;
 }
 .start-page-row button {
   min-width: 88px;
@@ -1055,7 +1067,7 @@ button.start-page-quick {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 0 4px;
+  padding: 16px 20px 4px;
 }
 .start-page-create .start-page-row:first-of-type {
   border-top: none;
@@ -1066,7 +1078,7 @@ button.start-page-quick {
 .start-page-create-actions {
   display: flex;
   justify-content: flex-end;
-  padding: 4px 0 16px;
+  padding: 4px 20px 20px;
 }
 .recent-vaults-list-item {
   display: grid;
@@ -2329,7 +2341,7 @@ button.start-page-quick {
   gap: 10px;
 }
 .start-page-folders .start-page-row {
-  padding: 12px 0;
+  padding: 12px 20px;
 }
 .is-mobile .start-page {
   flex-direction: column;
