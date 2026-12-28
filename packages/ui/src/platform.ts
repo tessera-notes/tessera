@@ -31,6 +31,10 @@ export interface Platform {
   pickParentFolder?(): Promise<string | null>;
   /** Names of the folders directly inside `parent` (Android open list). */
   listFolders?(parent: string): Promise<string[]>;
+  /** Permission to use shared storage, where the system asks for it (Android
+   * "All files access"). `request` shows the system screen and resolves with
+   * the answer once the user is back. */
+  storageAccess?: { granted(): Promise<boolean>; request(): Promise<boolean> };
   createAdapter(vaultPath: string): DataAdapter;
   /** URL the renderer can load for a vault file (images, PDFs, media). */
   resourceUrl(vaultPath: string, filePath: string): string;

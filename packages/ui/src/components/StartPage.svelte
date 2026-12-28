@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Platform, RecentVault } from "../platform";
-  import { quickStart } from "../start-page";
+  import { hasStorageAccess, quickStart, STORAGE_ACCESS_MESSAGE } from "../start-page";
   import CreateVaultForm from "./CreateVaultForm.svelte";
   import Icon from "./Icon.svelte";
 
@@ -18,11 +18,30 @@
 
   let recent = $state<RecentVault[]>([]);
   let creating = $state(false);
+  /** Android: folders in Documents to open, shown in place of the card. */
+  let folders = $state<{ parent: string; names: string[] } | null>(null);
+  /** Whether the app may use shared storage; null until known. */
+  let access = $state<boolean | null>(null);
   let busy = $state(false);
   let localError = $state<string | null>(null);
   let menuFor = $state<{ vault: RecentVault; x: number; y: number } | null>(null);
   const shownError = $derived(localError ?? error);
   const canCreate = $derived(!!platform.createVault && !!platform.documentsPath);
+
+  $effect(() => {
+    void hasStorageAccess(platform).then((ok) => (access = ok));
+  });
+
+  /** Stops an action, showing the permission message, when storage access is denied. */
+  async function allowed(): Promise<boolean> {
+    access = await hasStorageAccess(platform);
+    return access;
+  }
+
+  const askAccess = () =>
+    run(async () => {
+      access = (await platform.storageAccess?.request()) ?? true;
+    });
 
   $effect(() => {
     void platform.loadRecentVaults().then((r) => (recent = r.sort((a, b) => b.lastOpened - a.lastOpened)));
@@ -41,10 +60,24 @@
     }
   }
 
-  const quick = () => run(async () => onOpen(await quickStart(platform), { created: true }));
+  const quick = () =>
+    run(async () => {
+      if (await allowed()) onOpen(await quickStart(platform), { created: true });
+    });
+
+  const startCreate = () =>
+    run(async () => {
+      if (await allowed()) creating = true;
+    });
 
   const openFolder = () =>
     run(async () => {
+      if (!(await allowed())) return;
+      if (platform.listFolders && platform.documentsPath) {
+        const parent = await platform.documentsPath();
+        folders = { parent, names: await platform.listFolders(parent) };
+        return;
+      }
       const p = await platform.pickVaultFolder();
       if (p) onOpen(p);
     });
@@ -105,9 +138,35 @@
         {#if platform.appVersion}<div class="start-page-version">Version {platform.appVersion}</div>{/if}
       </div>
 
-      {#if shownError}<div class="start-page-error" role="alert">{shownError}</div>{/if}
+      {#if access === false}
+        <div class="start-page-access" role="alert">
+          <div>{STORAGE_ACCESS_MESSAGE}</div>
+          <button class="mod-cta" disabled={busy} onclick={() => void askAccess()}>Allow access</button>
+        </div>
+      {/if}
+      {#if shownError && shownError !== STORAGE_ACCESS_MESSAGE}<div class="start-page-error" role="alert">{shownError}</div>{/if}
 
-      {#if creating}
+      {#if folders}
+        {@const list = folders}
+        <div class="start-page-card start-page-folders">
+          <div class="start-page-create-header">
+            <button type="button" class="clickable-icon" aria-label="Back" onclick={() => (folders = null)}><Icon name="arrow-left" size={18} /></button>
+            <div class="start-page-row-name">Open folder as vault</div>
+          </div>
+          {#if list.names.length === 0}
+            <div class="start-page-row"><div class="start-page-row-desc">There are no folders in {list.parent} yet. Use Quick start or Create new vault.</div></div>
+          {:else}
+            {#each list.names as name (name)}
+              <div class="start-page-row start-page-folder" role="button" tabindex="0"
+                onclick={() => onOpen(`${list.parent}/${name}`)}
+                onkeydown={(e) => e.key === "Enter" && onOpen(`${list.parent}/${name}`)}>
+                <Icon name="folder" size={16} />
+                <div class="start-page-row-info"><div class="start-page-row-name">{name}</div></div>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      {:else if creating}
         <CreateVaultForm
           {platform}
           onBack={() => (creating = false)}
@@ -124,7 +183,7 @@
                 <div class="start-page-row-name">Create new vault</div>
                 <div class="start-page-row-desc">Create a new Tessera vault under a folder.</div>
               </div>
-              <button class="mod-cta" disabled={busy} onclick={() => { localError = null; creating = true; }}>Create</button>
+              <button class="mod-cta" disabled={busy} onclick={() => void startCreate()}>Create</button>
             </div>
           {/if}
           <div class="start-page-row">

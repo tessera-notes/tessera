@@ -3,21 +3,16 @@
 import { App as CapApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
-import { launchLinkPair, type RecentVault, startTessera } from "@tessera-notes/ui";
+import { launchLinkPair, type RecentVault, startTessera, validateVaultName, VaultExistsError } from "@tessera-notes/ui";
 import { CapacitorAdapter } from "./capacitor-adapter";
 import { TesseraStorage } from "./native";
 
 const RECENT = "vaults.json";
 
-async function ensureAccess(): Promise<boolean> {
-  if ((await TesseraStorage.hasAllFilesAccess()).granted) return true;
-  const ok = window.confirm(
-    "Tessera keeps your notes as files in your phone's storage, so other apps (like sync tools) can reach them. " +
-      'Android will now ask you to allow "All files access" for Tessera.',
-  );
-  if (!ok) return false;
+/** Show the system screen for "All files access" and resolve with the answer
+ * once the user comes back to the app. */
+async function requestAccess(): Promise<boolean> {
   await TesseraStorage.requestAllFilesAccess();
-  // The user comes back from the settings screen; check again when the app resumes.
   return new Promise((resolve) => {
     const sub = CapApp.addListener("resume", async () => {
       void (await sub).remove();
@@ -25,6 +20,17 @@ async function ensureAccess(): Promise<boolean> {
     });
   });
 }
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Filesystem.stat({ path: `file://${path}` });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const documentsPath = async () => (await TesseraStorage.documentsPath()).path;
 
 /** A folder name in `parent` after `name` that does not exist yet ("Notes",
  * then "Notes 2", ...): the suggestion for a new, empty folder. */
@@ -53,17 +59,45 @@ startTessera(document.getElementById("app")!, {
   },
   deviceName: "Android phone",
   os: "android",
+  appVersion: __TESSERA_VERSION__,
+  // Only invites and synced vaults ask with a name: a new folder named after
+  // the vault, made in Documents once the user agrees. The start page lists
+  // folders itself (listFolders).
   async pickVaultFolder(opts) {
-    if (!(await ensureAccess())) return null;
-    const docs = (await TesseraStorage.documentsPath()).path;
-    const name = window.prompt(
-      `Vault folder inside ${docs}.\nType the name of an existing folder to open it, or a new name to create a vault.`,
-      opts?.suggestedName ? await newFolderName(docs, opts.suggestedName) : "Tessera",
-    );
-    if (!name || !name.trim() || /[\\/:]/.test(name)) return null;
-    const path = `${docs}/${name.trim()}`;
-    await Filesystem.mkdir({ path: `file://${path}`, recursive: true }).catch(() => {});
+    if (!opts?.suggestedName) return null;
+    if (!(await TesseraStorage.hasAllFilesAccess()).granted && !(await requestAccess())) {
+      window.alert("Tessera needs All files access to keep vaults in Documents.");
+      return null;
+    }
+    const docs = await documentsPath();
+    const name = await newFolderName(docs, opts.suggestedName);
+    if (!window.confirm(`Create the folder "${name}" in ${docs} for this vault?`)) return null;
+    const path = `${docs}/${name}`;
+    await Filesystem.mkdir({ path: `file://${path}` });
     return path;
+  },
+  documentsPath,
+  pathExists: exists,
+  async createVault(parent, name) {
+    const docs = await documentsPath();
+    if (parent !== docs) throw new Error("New vaults go in Documents on this device.");
+    const problem = validateVaultName(name, "android");
+    if (problem) throw new Error(problem);
+    const path = `${docs}/${name.trim()}`;
+    if (await exists(path)) throw new VaultExistsError(path);
+    await Filesystem.mkdir({ path: `file://${path}` });
+    return path;
+  },
+  async listFolders(parent) {
+    const { files } = await Filesystem.readdir({ path: `file://${parent}` });
+    return files
+      .filter((f) => f.type === "directory" && !f.name.startsWith("."))
+      .map((f) => f.name)
+      .sort((a, b) => a.localeCompare(b));
+  },
+  storageAccess: {
+    granted: async () => (await TesseraStorage.hasAllFilesAccess()).granted,
+    request: requestAccess,
   },
   createAdapter: (vaultPath) => new CapacitorAdapter(vaultPath),
   resourceUrl: (vaultPath, filePath) =>
