@@ -96,6 +96,26 @@ export const MIN_PASSWORD_LENGTH = 8;
 
 const WRONG_WORDS = "These recovery words do not match this account.";
 
+/** Recovery words whose keys are not the account's current ones (made for
+ * keys replaced since): a reset with them would put those keys back. */
+export const STALE_WORDS =
+  "These recovery words are for keys this account no longer uses, so they cannot reset its password. Use the recovery words you got when the keys were last replaced, or newer ones.";
+
+/** `recoveryReplace` while a key replacement made on this device waits for
+ * the server's answer. */
+export const KEYS_UNSETTLED =
+  "A key replacement made on this device is not settled yet, because the server did not answer. Try again once it can be reached.";
+
+/** `recoveryReplace` from a session whose keys the server no longer holds
+ * (replaced on another device, or in another window of this one): words
+ * made for them would open nothing the account uses. */
+export class KeysReplacedError extends Error {
+  constructor() {
+    super("This device's keys were replaced on another device. Log in with your new password.");
+    this.name = "KeysReplacedError";
+  }
+}
+
 /** Every enc* blob the server stores is at most this many bytes, decoded. */
 const MAX_BLOB = 4096;
 
@@ -272,6 +292,11 @@ export class SyncAccount {
     const started = await start();
     const wrap = recoveryWrapKey(recoveryKey);
     const keys = unlockWithRecovery(fromB64u(started.encPrivateRecovery), recoveryKey);
+    // Words made for keys replaced since would put those keys back, and the
+    // current ones would be gone from the server. Servers before 3b do not
+    // name the public keys.
+    const other = (theirs: string | undefined, ours: Uint8Array) => theirs !== undefined && theirs !== b64u(ours);
+    if (other(started.signPublic, keys.signPublic) || other(started.boxPublic, keys.boxPublic)) throw new Error(STALE_WORDS);
     const previous = started.encPreviousKeysRecovery ? unwrapPreviousKeys(fromB64u(started.encPreviousKeysRecovery), wrap) : [];
     // The words open the next key only through its recovery copy. Without
     // one, any next key the account has is out of reach, and a fresh one,
@@ -619,12 +644,40 @@ export class SyncAccount {
    * (they count as not saved until `recoveryConfirm`). With `secrets` they
    * are kept as pending first, so a lost answer never loses them: after
    * one they are `unverifiedRecoveryWords`. A refusal leaves everything as
-   * it was. */
+   * it was.
+   *
+   * The words are only made for the keys the server holds, since the
+   * server cannot check what they open. A key replacement kept on this
+   * device whose answer was lost is settled first (`resolvePending`): one
+   * the server took becomes this account's keys, stored with it before
+   * the new words replace the kept ones; one still without an answer
+   * refuses (`KEYS_UNSETTLED`), and stays. Keys the server no longer holds
+   * (replaced on another device, or in another window) refuse with
+   * `KeysReplacedError`. */
   async recoveryReplace(password: string, secrets?: SecretStore): Promise<string[]> {
+    if (secrets) {
+      const held = b64u(this.keys.signPublic);
+      let kept = await this.readPending(secrets);
+      if (kept?.kind === "keys" && !kept.adopted) {
+        await this.resolvePending(secrets);
+        kept = await this.readPending(secrets);
+        if (kept?.kind === "keys" && !kept.adopted) throw new Error(KEYS_UNSETTLED);
+      }
+      // Kept keys are this account's: stored with it before the record that
+      // holds them is replaced.
+      if (b64u(this.keys.signPublic) !== held || (kept?.kind === "keys" && kept.keys?.signPublic === b64u(this.keys.signPublic))) {
+        await this.save(secrets);
+      }
+    }
+    const me = await this.api.me();
     const { masterKey, authKey } = await this.derive(password);
     const stored = await this.api.secrets(authKey);
     const next = stored.encNextKey ? unwrapNextKey(fromB64u(stored.encNextKey), masterKey) : undefined;
     const previous = stored.encPreviousKeys ? unwrapPreviousKeys(fromB64u(stored.encPreviousKeys), masterKey) : [];
+    // A session from before next keys has no hash of its own: the stored
+    // next key, which only the password opens, stands in.
+    const committed = this.nextSignHash ?? (next ? hashNextKey(next.signPublic) : "");
+    if (me.signPublic !== b64u(this.keys.signPublic) || me.nextSignHash !== committed) throw new KeysReplacedError();
     const copies = newRecoveryCopies(this.keys, next, previous);
     const pending: PendingRecovery = {
       serverUrl: this.api.baseUrl,

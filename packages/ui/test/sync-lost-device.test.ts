@@ -58,10 +58,13 @@ import {
   SyncApi,
   ACCOUNT_SECRET,
   PENDING_RECOVERY_SECRET,
+  KEYS_UNSETTLED,
+  recoveryAuthKey,
+  recoveryKeyFromWords,
   type SecretStore,
 } from "@tessera-notes/sync";
 import type { TesseraApp } from "../src/app.svelte";
-import { KEYS_REPLACED_ELSEWHERE, KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
+import { KEYS_REPLACED_ELSEWHERE, KEYS_TAKEN_FROM_WINDOW, KEYS_UNSAVED, SyncController } from "../src/sync/sync-controller.svelte";
 import { startServer, type TestServer } from "../../sync/test/helpers/server";
 import { acceptKeyChanges, requestKeyChange } from "../../sync/src/keychange";
 import * as idb from "../src/sync/idb-sync-state";
@@ -388,6 +391,79 @@ describe("SyncController with a server", () => {
       expect(b.sync.status.pending).toBe(0);
     }, { timeout: 10_000, interval: 300 });
     expect(b.sync.uiState).toBe("idle");
+  });
+
+  test("new recovery words in a window with stale keys are refused, and the window takes the saved keys", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("first", "first password long");
+    // A second window on the same device, which keeps the old keys in memory.
+    const b = await appFor("second", a.secrets);
+    await a.sync.lostDevice("first password long", "second password long");
+    expect(a.sync.error).toBeNull();
+    const aWords = a.sync.recoveryWords!;
+    const replaced = b64u(a.sync.account!.keys.signPublic);
+    const works = (words: string[]) =>
+      new SyncApi(server.url)
+        .recoverStart(a.email, recoveryAuthKey(recoveryKeyFromWords(words)))
+        .then(() => true)
+        .catch(() => false);
+
+    expect(await b.sync.makeNewRecoveryWords("second password long")).toBe(false);
+    expect(b.sync.recoveryError).toBe(KEYS_TAKEN_FROM_WINDOW);
+    expect(b.sync.newRecoveryWords).toBeNull();
+    expect(b64u(b.sync.account!.keys.signPublic)).toBe(replaced);
+    expect(await works(aWords)).toBe(true);
+
+    // Again, now for the keys the server holds.
+    expect(await b.sync.makeNewRecoveryWords("second password long")).toBe(true);
+    const words = b.sync.newRecoveryWords!;
+    expect(await works(aWords)).toBe(false);
+    const reset = await SyncAccount.recover(new SyncApi(server.url), a.email, words, "third password long", device);
+    expect(b64u(reset.keys.signPublic)).toBe(replaced);
+  });
+
+  test("new recovery words after a key replacement whose answer was lost wait for it, then take its keys", { timeout: 60_000 }, async () => {
+    const a = await ownerApp("owner", "first password long");
+    const before = b64u(a.sync.account!.keys.signPublic);
+    // The server takes the replacement, its answer never arrives, and
+    // neither does the answer to the check that follows.
+    const real = globalThis.fetch;
+    let meDown = true;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/me") && meDown) throw new TypeError("fetch failed");
+      const res = await real(input, init);
+      if (url.endsWith("/auth/keys")) throw new TypeError("fetch failed");
+      return res;
+    });
+    try {
+      await a.sync.lostDevice("first password long", "second password long");
+      expect(a.sync.error).not.toBeNull();
+      expect(b64u(a.sync.account!.keys.signPublic)).toBe(before);
+      expect(await a.sync.makeNewRecoveryWords("second password long")).toBe(false);
+      expect(a.sync.recoveryError).toBe(KEYS_UNSETTLED);
+      expect(a.sync.newRecoveryWords).toBeNull();
+      meDown = false;
+      expect(await a.sync.makeNewRecoveryWords("second password long")).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    // The replacement's keys are this account's now, stored, and the vault
+    // moved to them: sync goes on.
+    const me = await a.sync.account!.api.me();
+    expect(b64u(a.sync.account!.keys.signPublic)).not.toBe(before);
+    expect(me.signPublic).toBe(b64u(a.sync.account!.keys.signPublic));
+    expect(b64u((await SyncAccount.restore(new SyncApi(server.url), a.secrets))!.keys.signPublic)).toBe(me.signPublic);
+    await vi.waitFor(
+      async () => {
+        await a.sync.syncNow();
+        expect(a.sync.uiState).toBe("idle");
+      },
+      { timeout: 20_000, interval: 300 },
+    );
+    expect(a.sync.foreignKeys).toBeNull();
+    expect(a.sync.vaultKeys?.awaitingRekey).toBeFalsy();
+    const reset = await SyncAccount.recover(new SyncApi(server.url), a.email, a.sync.newRecoveryWords!, "third password long", device);
+    expect(b64u(reset.keys.signPublic)).toBe(me.signPublic);
   });
 
   test("a window whose saved session is gone asks to log in instead of raising the alarm", { timeout: 60_000 }, async () => {

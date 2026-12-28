@@ -19,6 +19,7 @@ import {
   InviteError,
   KeyChangedError,
   KeyringRollbackError,
+  KeysReplacedError,
   normalizeServerUrl,
   numberedPath,
   readVersion,
@@ -166,6 +167,11 @@ export interface DeletedRow extends DeletedEntry {
 export const KEYS_NOT_LOADED = "Sync has not loaded this vault yet";
 
 export const KEYS_REPLACED_ELSEWHERE = "This device's keys were replaced on another device. Log in with your new password.";
+
+/** "Make new recovery words" in a window whose keys another window of this
+ * device replaced: it now uses the saved ones. */
+export const KEYS_TAKEN_FROM_WINDOW =
+  "This account's keys were replaced in another window, and this window uses the new ones now. Make new recovery words again if you still want them.";
 
 export const KEYS_UNSAVED = "Your new keys are in use, but this device could not store them. Try again, or log out and log in with your new password.";
 
@@ -809,6 +815,8 @@ export class SyncController {
     if (!account) return false;
     this.recoveryError = null;
     this.busy = true;
+    const held = b64u(account.keys.signPublic);
+    let stale = false;
     try {
       const words = await account.recoveryReplace(password, this.secrets);
       if (this.account !== account) return false;
@@ -817,16 +825,46 @@ export class SyncController {
       return true;
     } catch (e) {
       if (this.account !== account) return false;
-      this.recoveryError = e instanceof SyncApiError && e.code === "bad_credentials" ? "Wrong password." : describeError(e);
+      stale = e instanceof KeysReplacedError;
+      this.recoveryError =
+        e instanceof SyncApiError && e.code === "bad_credentials" ? "Wrong password." : stale ? KEYS_REPLACED_ELSEWHERE : describeError(e);
       return false;
     } finally {
       this.busy = false;
-      if (this.account === account) this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+      if (this.account === account) {
+        this.unverifiedRecoveryWords = account.unverifiedRecoveryWords;
+        // A key replacement made here whose answer was lost turned out
+        // taken: its keys are this account's now (stored already), so the
+        // vaults move to them and sync goes on with them.
+        if (b64u(account.keys.signPublic) !== held) await this.keysTaken(account);
+      }
+      // The server holds other keys: another window of this device may
+      // have stored them.
+      if (stale && this.account === account && (await this.followSaved(true)) && this.account) this.recoveryError = KEYS_TAKEN_FROM_WINDOW;
+    }
+  }
+
+  /** The account took the keys of a key replacement made here (see
+   * `makeNewRecoveryWords`): as after `lostDevice`, store them, move the
+   * vaults and sync again. */
+  private async keysTaken(account: SyncAccount): Promise<void> {
+    const restart = this.engine !== null;
+    await this.stopEngine();
+    this.keyring = null;
+    this.foreignKeys = null;
+    this.noteAccount();
+    try {
+      await this.storeNewKeys(account, restart);
+    } catch (e) {
+      if (this.account === account) this.error = describeError(e);
     }
   }
 
   /** "I saved them", for the words just made: the server is told they are
-   * saved. On a failure they stay shown, with `recoveryError`. */
+   * saved. On a failure they stay shown, with `recoveryError`, unless the
+   * server says they are not the account's words any more (new ones made
+   * elsewhere since): then they are forgotten, and the reminder offers its
+   * start options again (`NEW_WORDS_NOT_TAKEN`). */
   async confirmNewRecoveryWords(): Promise<boolean> {
     const account = this.account;
     const words = this.newRecoveryWords;

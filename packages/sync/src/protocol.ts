@@ -97,6 +97,10 @@ export interface RecoverStartResponse {
   resetToken: string;
   /** The account's password KDF, which the new password uses too. */
   kdf: KdfParams;
+  /** The account's current public keys (absent from servers before
+   * milestone 3b). */
+  boxPublic?: string;
+  signPublic?: string;
   encPrivateRecovery: string;
   encNextKeyRecovery: string;
   encPreviousKeysRecovery: string;
