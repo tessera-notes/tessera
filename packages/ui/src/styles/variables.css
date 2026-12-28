@@ -92,7 +92,7 @@ body {
   --tab-width: 200px;
   --search-result-background: var(--background-primary);
   --search-icon: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>');
-  --clear-icon: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="black"/><path d="m15 9-6 6M9 9l6 6" stroke="white" stroke-width="2.5" stroke-linecap="round"/></svg>');
+  --clear-icon: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="m"><rect width="24" height="24" fill="white"/><path d="m15 9-6 6M9 9l6 6" stroke="black" stroke-width="2.5" stroke-linecap="round"/></mask></defs><circle cx="12" cy="12" r="10" fill="black" mask="url(%23m)"/></svg>');
   --icon-color: var(--text-muted);
   --nav-item-size: var(--font-ui-small);
   --nav-collapse-icon-color: var(--text-faint);
@@ -178,6 +178,7 @@ body {
   --scrollbar-thumb-bg: color-mix(in oklch, white 10%, transparent);
   --scrollbar-active-thumb-bg: color-mix(in oklch, white 20%, transparent);
   --modal-border-color: #3f3f3f;
+  --background-modifier-cover: rgba(10, 10, 10, 0.4);
   --text-selection: color-mix(in srgb, var(--interactive-accent) 35%, transparent);
 }
 
@@ -232,6 +233,7 @@ body {
   --scrollbar-thumb-bg: color-mix(in oklch, black 10%, transparent);
   --scrollbar-active-thumb-bg: color-mix(in oklch, black 20%, transparent);
   --modal-border-color: #dadada;
+  --background-modifier-cover: rgba(220, 220, 220, 0.4);
   --text-selection: color-mix(in srgb, var(--interactive-accent) 25%, transparent);
 }
 

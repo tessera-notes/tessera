@@ -705,7 +705,8 @@ select.dropdown:focus {
 .modal-bg {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--background-modifier-cover);
+  opacity: 0.85;
 }
 .modal {
   position: relative;
@@ -1087,9 +1088,10 @@ button.start-page-quick {
 
 /* ---------- prompts (command palette, quick switcher) ---------- */
 
+/* Measured from Obsidian's command palette and quick switcher. */
 .modal-container:has(> .prompt) {
   align-items: flex-start;
-  padding-top: 12vh;
+  padding-top: 15vh;
 }
 .prompt {
   position: relative;
@@ -1104,28 +1106,46 @@ button.start-page-quick {
   overflow: hidden;
 }
 .prompt-input-container {
-  padding: 8px;
-  border-bottom: 1px solid var(--background-modifier-border);
+  position: relative;
+  display: flex;
 }
-.prompt-input {
+.prompt .prompt-input {
+  flex: 1;
   width: 100%;
+  box-sizing: border-box;
+  height: 49px;
   font: inherit;
   font-size: var(--font-ui-medium);
+  line-height: normal;
   color: var(--text-normal);
   background: transparent;
   border: none;
+  border-radius: 0;
   outline: none;
-  padding: 8px 10px;
+  box-shadow: none;
+  padding: 24px 48px 24px 24px;
+}
+.prompt .prompt-input:focus {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+.prompt-input-container .search-input-clear-button {
+  right: 16px;
+  top: 0;
+  bottom: 0;
+  margin: auto 0;
 }
 .prompt-results {
   overflow-y: auto;
-  padding: 6px;
+  padding: 12px;
 }
 .suggestion-item {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 6px 12px;
+  margin-bottom: 1px;
   border-radius: var(--radius-s);
   cursor: pointer;
 }
@@ -1149,8 +1169,7 @@ button.start-page-quick {
   white-space: nowrap;
 }
 .suggestion-highlight {
-  color: var(--text-accent);
-  font-weight: var(--font-semibold);
+  font-weight: var(--font-bold);
 }
 .suggestion-aux {
   display: flex;
@@ -1161,23 +1180,33 @@ button.start-page-quick {
 .suggestion-flair {
   font-family: inherit;
   font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
+  line-height: var(--line-height-tight);
+  color: var(--text-normal);
   background: var(--background-modifier-hover);
-  border-radius: var(--radius-s);
+  border-radius: var(--radius-xl);
   padding: 2px 6px;
 }
+.suggestion-flair {
+  color: var(--text-muted);
+}
 .suggestion-empty {
-  padding: 12px;
+  padding: 6px 12px;
   color: var(--text-muted);
 }
 .prompt-instructions {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
-  padding: 8px 14px;
-  border-top: 1px solid var(--background-modifier-border);
+  gap: 12px;
+  padding: 8px;
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
+  line-height: var(--line-height-tight);
+  justify-content: center;
+}
+.prompt-instruction {
+  display: flex;
+  align-items: center;
+  height: calc(var(--font-ui-smaller) * var(--line-height-tight));
 }
 .prompt-instruction-command {
   font-weight: var(--font-semibold);

@@ -23,7 +23,7 @@
   {getItems}
   onClose={() => (app.prompt = null)}
   onChoose={(c: Command) => c && app.commands.execute(c.id)}
-  instructions={[["\u2191\u2193", "to navigate"], ["\u21b5", "to use"], ["esc", "to dismiss"]]}
+  instructions={[]}
   emptyText="No commands found."
 >
   {#snippet item(c: Command, q: string)}

@@ -43,7 +43,8 @@
         .slice(0, 100)
         .map(({ e }) => ({ kind: "file", ...e }));
       const exact = files.some((f) => f.basename.toLowerCase() === q.trim().toLowerCase());
-      if (!exact) list.push({ kind: "create", name: q.trim() });
+      // As Obsidian: Shift+Enter creates; the create row only shows when nothing matches.
+      if (!exact && list.length === 0) list.push({ kind: "create", name: q.trim() });
     }
     return list.map((it, i) => ({ key: it.kind === "file" ? `${it.file.path}|${it.alias ?? ""}` : `create-${i}`, value: it }));
   }
@@ -65,7 +66,7 @@
   {getItems}
   onClose={() => (app.prompt = null)}
   onChoose={choose}
-  instructions={[["\u2191\u2193", "to navigate"], ["\u21b5", "to open"], ["ctrl \u21b5", "to open in new tab"], ["shift \u21b5", "to create"], ["esc", "to dismiss"]]}
+  instructions={[["ctrl \u21b5", "to open in new tab"], ["shift \u21b5", "to create"]]}
 >
   {#snippet item(it: Item, q: string)}
     {#if it.kind === "file"}
