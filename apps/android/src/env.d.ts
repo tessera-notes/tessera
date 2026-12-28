@@ -5,3 +5,6 @@ declare module "*.svelte" {
   export default component;
 }
 declare module "*.css";
+
+/** The app version from package.json, set by Vite. */
+declare const __TESSERA_VERSION__: string;

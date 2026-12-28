@@ -4,8 +4,11 @@
   import type { Platform } from "../platform";
   import { askWhereToSave } from "../share";
   import { InviteFlow } from "../sync/invite-flow.svelte";
+  import { RemoteVaultFlow } from "../sync/remote-vault-flow.svelte";
+  import { writeWelcomeNote } from "../vault-create";
   import InviteAccept from "./InviteAccept.svelte";
-  import VaultPicker from "./VaultPicker.svelte";
+  import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
+  import StartPage from "./StartPage.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
   let { platform }: { platform: Platform } = $props();
@@ -17,10 +20,12 @@
   let systemIsDark = $state(systemDark?.matches ?? true);
   systemDark?.addEventListener("change", (e) => (systemIsDark = e.matches));
 
-  async function open(path: string): Promise<TesseraApp | null> {
+  async function open(path: string, opts: { created?: boolean } = {}): Promise<TesseraApp | null> {
     loading = path;
     error = null;
     try {
+      // A new vault gets its welcome note before it opens, so the index sees it.
+      if (opts.created) await writeWelcomeNote(platform.createAdapter(path));
       const next = await TesseraApp.open(platform, path);
       next.onInvite = (link) => void invites.start(link);
       app?.close();
@@ -28,6 +33,8 @@
       const recent = (await platform.loadRecentVaults()).filter((r) => r.path !== path);
       recent.unshift({ path, name: next.name, lastOpened: Date.now() });
       await platform.saveRecentVaults(recent.slice(0, 20));
+      const welcome = opts.created ? next.vault.getFileByPath("Welcome.md") : null;
+      if (welcome) await next.workspace.openFile(welcome);
       return next;
     } catch (e) {
       error = `Could not open "${path}": ${(e as Error).message}`;
@@ -39,6 +46,8 @@
 
   // Invite links: pasted in Sync settings or opened with the app.
   const invites = new InviteFlow(untrack(() => platform), { current: () => app, open });
+  // "Open vault from Tessera Sync" on the start page.
+  const remote = new RemoteVaultFlow(untrack(() => platform), { current: () => app, open });
 
   function switchVault() {
     app?.close();
@@ -104,6 +113,7 @@
 {:else if loading}
   <div class="vault-loading">Opening {loading}...</div>
 {:else}
-  <VaultPicker {platform} onOpen={(p) => void open(p)} {error} />
+  <StartPage {platform} onOpen={(p, o) => void open(p, o)} onSync={() => remote.start()} {error} />
 {/if}
 <InviteAccept flow={invites} />
+<RemoteVaultSetup flow={remote} />

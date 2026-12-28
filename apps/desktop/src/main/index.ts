@@ -4,6 +4,9 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, 
 import { mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { access } from "node:fs/promises";
+import { VaultExistsError } from "@tessera-notes/ui/vault-create";
+import { createVaultDir } from "./vault-folders";
 
 // Vault files (images, PDFs, media) are served to the renderer through this scheme,
 // because pages loaded from the dev server may not read file:// URLs.
@@ -16,6 +19,7 @@ protocol.registerSchemesAsPrivileged([
 
 // Tests (and two instances on one machine) can keep app data apart.
 if (process.env["TESSERA_USER_DATA"]) app.setPath("userData", process.env["TESSERA_USER_DATA"]);
+if (process.env["TESSERA_DOCUMENTS"]) app.setPath("documents", process.env["TESSERA_DOCUMENTS"]);
 
 const isDev = !app.isPackaged && !!process.env["ELECTRON_RENDERER_URL"];
 
@@ -181,6 +185,36 @@ function setupIpc() {
     if (suggested && picked !== suggested) await rmdir(suggested).catch(() => {});
     return picked;
   });
+  // Errors lose their class over IPC, so "already exists" comes back as a value.
+  ipcMain.handle("vault:create", async (_e, parent: unknown, name: unknown) => {
+    if (typeof parent !== "string" || typeof name !== "string") throw new Error("Bad vault:create arguments");
+    try {
+      return { path: await createVaultDir(parent, name, process.platform === "win32" ? "windows" : process.platform) };
+    } catch (e) {
+      if (e instanceof VaultExistsError) return { exists: e.path };
+      // Sent as a value: a thrown error reaches the renderer wrapped in Electron's prefix.
+      const code = (e as NodeJS.ErrnoException).code;
+      return { error: code ? `Could not create the folder (${code}).` : (e as Error).message };
+    }
+  });
+  ipcMain.handle("vault:pick-parent", async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const res = await dialog.showOpenDialog(win!, {
+      title: "Choose where to create the vault",
+      defaultPath: app.getPath("documents"),
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return res.canceled ? null : (res.filePaths[0] ?? null);
+  });
+  ipcMain.handle("app:documents", () => app.getPath("documents"));
+  ipcMain.handle("fs:exists", async (_e, p: unknown) => {
+    if (typeof p !== "string") return false;
+    return access(p).then(
+      () => true,
+      () => false,
+    );
+  });
+  ipcMain.handle("app:version", () => app.getVersion());
   ipcMain.handle("shell:trash", async (_e, fullPath: string) => {
     try {
       await shell.trashItem(fullPath);
