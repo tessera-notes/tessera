@@ -228,7 +228,41 @@ export const SCREENS = [
     pairs: [
       ["menu", ".menu", ".menu"],
       ["menu item", ".menu-item", ".menu-item", { hover: true }],
+      ["menu item icon", ".menu-item-icon", ".menu-item-icon"],
+      ["menu item title", ".menu-item-title", ".menu-item-title"],
       ["separator", ".menu-separator", ".menu-separator"],
+    ],
+  },
+  {
+    name: "tab-menu",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await page.click(".mod-root .workspace-tab-header.is-active", { button: "right" });
+      await page.waitForTimeout(400);
+    },
+    pairs: [
+      ["menu", ".menu", ".menu"],
+      ["menu item", ".menu-item", ".menu-item"],
+    ],
+  },
+  {
+    name: "delete-modal",
+    setup: async (page, app) => {
+      await openWelcome(page);
+      await closeRight(page, app);
+      await page.click(".nav-file-title:has-text('Welcome')", { button: "right" });
+      await page.click(".menu-item:has-text('Delete')");
+      await page.waitForTimeout(500);
+    },
+    pairs: [
+      ["modal", ".modal", ".modal"],
+      ["modal title", ".modal-title", ".modal-title"],
+      ["modal content", ".modal-content", ".modal-content"],
+      ["button row", ".modal-button-container", ".modal-button-container"],
+      ["warning button", ".modal-button-container button.mod-warning", ".modal-button-container button.mod-warning"],
+      ["cancel button", ".modal-button-container button:not(.mod-warning):not(.mod-cta)", ".modal-button-container button:not(.mod-warning):not(.mod-cta)", { hover: true }],
+      ["close x", ".modal-close-button", ".modal-close-button"],
     ],
   },
   {
@@ -241,7 +275,7 @@ export const SCREENS = [
       await page.waitForTimeout(400);
     },
     pairs: [
-      ["rename input", ".nav-folder-title [contenteditable], .is-being-renamed", ".nav-folder-title input, .is-being-renamed"],
+      ["rename input", ".nav-folder-title [contenteditable], .is-being-renamed", ".tree-item-self:has(.nav-rename-input)"],
     ],
   },
 ];
