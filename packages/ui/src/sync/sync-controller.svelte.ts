@@ -221,7 +221,7 @@ export interface DeleteView {
 
 /** Asked before reconnecting a vault after a server restore. */
 export const RECONNECT_WARNING =
-  "Only reconnect if you restored this server from a backup yourself. If you did not, the server may be replaying old data, and reconnecting would accept it. A restore also brings back members removed since the backup; remove them again after reconnecting.";
+  "Only reconnect if you know this server was restored from a backup (its admin will have said so). If not, the server may be replaying old data, and reconnecting would accept it. After reconnecting, check the vault's members: a restore brings back members removed since the backup, and owners must remove them again.";
 
 export const VAULT_GONE = new VaultGoneError().message;
 

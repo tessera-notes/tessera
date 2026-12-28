@@ -46,8 +46,10 @@ afterAll(async () => {
 });
 
 describe("a server restored from a backup", () => {
-  test("the reconnect warning says removed members come back", () => {
-    expect(RECONNECT_WARNING).toContain("A restore also brings back members removed since the backup; remove them again after reconnecting.");
+  test("the reconnect warning asks for word of a restore and says removed members come back", () => {
+    expect(RECONNECT_WARNING).toBe(
+      "Only reconnect if you know this server was restored from a backup (its admin will have said so). If not, the server may be replaying old data, and reconnecting would accept it. After reconnecting, check the vault's members: a restore brings back members removed since the backup, and owners must remove them again.",
+    );
   });
 
   test("a failed log-in after a restore hints at the earlier password", { timeout: 120_000 }, async () => {
