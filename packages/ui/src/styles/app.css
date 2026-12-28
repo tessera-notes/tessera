@@ -46,6 +46,8 @@ body {
 
 button {
   font: inherit;
+  font-size: var(--font-ui-small);
+  line-height: normal;
   color: var(--text-normal);
   background: var(--interactive-normal);
   border: none;
@@ -107,7 +109,12 @@ select.dropdown:focus {
 }
 .clickable-icon:hover {
   background: var(--background-modifier-hover);
-  color: var(--text-normal);
+}
+.clickable-icon .svg-icon {
+  opacity: var(--icon-opacity);
+}
+.clickable-icon:hover .svg-icon {
+  opacity: var(--icon-opacity-hover);
 }
 
 .svg-icon {
@@ -382,33 +389,48 @@ select.dropdown:focus {
   flex-direction: column;
 }
 .view-header {
-  height: var(--header-height);
+  height: calc(var(--header-height) - 2px);
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  color: var(--text-muted);
+  color: var(--text-normal);
+  background: var(--background-primary);
+}
+.view-actions {
+  align-self: stretch;
+}
+.view-header-left,
+.view-header-nav-buttons,
+.view-actions {
+  display: flex;
+  align-items: center;
+}
+.view-header-nav-buttons .clickable-icon.is-disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.view-header-nav-buttons .clickable-icon.is-disabled:hover {
+  background: transparent;
 }
 .view-header-title-container {
   flex: 1;
   min-width: 0;
   display: flex;
-  justify-content: center;
+  gap: 4px;
+  justify-content: flex-start;
+  font-size: var(--font-ui-small);
 }
 .view-header-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text-normal);
+  outline: none;
 }
-.view-actions .view-action {
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-muted);
-  padding: 4px 8px;
-}
-.view-actions .view-action:hover {
-  background: var(--background-modifier-hover);
+.view-header-title:focus {
+  text-overflow: clip;
 }
 .view-content {
   flex: 1;

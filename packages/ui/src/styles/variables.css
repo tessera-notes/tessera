@@ -58,6 +58,8 @@ body {
   --file-line-width: 700px;
   --icon-size: 16px;
   --icon-stroke: 2px;
+  --icon-opacity: 0.85;
+  --icon-opacity-hover: 1;
 
   /* Headings */
   --h1-size: 1.618em;

@@ -1,3 +1,4 @@
+import { createElement, icons } from "lucide";
 // Obsidian's DOM helpers (createEl, createDiv, empty...). Community plugins rely on them, so
 // Tessera installs them from day one and uses them in its own views.
 
@@ -103,4 +104,17 @@ export function installDomHelpers() {
     if (value === null || value === false) this.removeAttribute(name);
     else this.setAttribute(name, value === true ? "" : String(value));
   };
+}
+
+/** Put the lucide icon `name` in `el`, replacing what was there (as Obsidian's setIcon). */
+export function setIcon(el: HTMLElement, name: string, size = 16): void {
+  el.replaceChildren();
+  const pascal = name.replace(/(^|-)([a-z0-9])/g, (_m, _d, c: string) => c.toUpperCase());
+  const def = (icons as Record<string, unknown>)[pascal];
+  if (!def) return;
+  const svg = createElement(def as Parameters<typeof createElement>[0]);
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.classList.add("svg-icon", `lucide-${name}`);
+  el.append(svg);
 }
