@@ -3,6 +3,7 @@ import { SyncAccount } from "../src/account";
 import { SyncApi, SyncApiError } from "../src/api";
 import { b64u, canonicalJson, encrypt, hashNextKey, newAccount, newNextKey, randomBytes, randomId, sha256, sign } from "../src/crypto";
 import {
+  ChainForkError,
   connectExistingVault,
   connectNewVault,
   reconnectVault,
@@ -3299,5 +3300,84 @@ describe("SyncEngine recovers after a server restore", () => {
     await engine.syncNow();
     expect(engine.status.state).toBe("restored");
     expect(writesIn(log)).toEqual([]);
+  });
+
+  it("a membership change done again after a restore offers Reconnect to a device away through it", async () => {
+    const laptop = await newDevice("Laptop", { "r.md": "one\n" });
+    const phone = await newDevice("Phone");
+    const vaultId = await createRemote(laptop);
+    const member = await newAccountUser(own, "member");
+    await addMember(laptop.account, vaultId, (await loadVaultKeys(laptop.account.api, laptop.account, vaultId)).epochs, member, "editor");
+    await joinRemote(phone, vaultId);
+    await syncAll(laptop, phone);
+    await stopAll(phone);
+    const file = await own.backup();
+    // After the backup the laptop writes and makes the member a reader
+    // (chain version 3), and syncs both; then it goes away.
+    await edit(laptop, "r.md", "one\nafter the backup\n");
+    await laptop.engine!.syncNow();
+    await appendRecord(laptop.account, vaultId, "role", memberOf(member), "reader");
+    await stopAll(laptop);
+    await restart(laptop, vaultId);
+    expect((await laptop.state.load(vaultId))!.chainHead!.membershipVersion).toBe(3);
+    await stopAll(laptop);
+    await own.restore(file);
+
+    // The phone's owner does the change again, as the guide says, in its own
+    // way: it removes the member, another record at version 3.
+    await relogin(phone);
+    const phoneEngine = await restart(phone, vaultId);
+    const removed = await appendRecord(phone.account, vaultId, "remove", memberOf(member), "editor");
+    await rotate(phone.account, vaultId, 2, removed, [memberOf(phone.account)]);
+    await phoneEngine.syncNow();
+
+    // The laptop wrote while away, and comes back: the restore explains the
+    // fork, so it stops as restored with Reconnect, changing nothing.
+    await edit(laptop, "r.md", "one\nafter the backup\nwhile away\n");
+    await relogin(laptop);
+    const files = await snapshot(laptop.adapter);
+    const engine = await restart(laptop, vaultId);
+    expect(engine.status).toMatchObject({ state: "restored", restoredBy: "chain", serverRestored: true, errors: [{ path: "", message: RESTORED }] });
+    expect(await snapshot(laptop.adapter)).toEqual(files);
+
+    // Reconnecting syncs what it wrote.
+    let handed: SyncEngine | null = null;
+    await reconnectVault({
+      vault: laptop.vault, api: laptop.account.api, account: laptop.account, state: laptop.state, deviceName: laptop.name,
+      options: ALL_ON, vaultId, ...fast, cause: "chain", beforeStart: (e) => void (handed = e),
+    });
+    laptop.engine = handed!;
+    await syncAll(laptop, phone);
+    expect(laptop.engine.status).toMatchObject({ state: "idle", errors: [] });
+    expect(await text(phone, "r.md")).toBe("one\nafter the backup\nwhile away\n");
+  });
+
+  it("a chain fork no restore explains keeps its alarm", async () => {
+    const laptop = await newDevice("Laptop", { "f.md": "one\n" });
+    const vaultId = await createRemote(laptop);
+    const member = await newAccountUser(own, "member");
+    await addMember(laptop.account, vaultId, (await loadVaultKeys(laptop.account.api, laptop.account, vaultId)).epochs, member, "editor");
+    await edit(laptop, "f.md", "one\ntwo\n");
+    await stopAll(laptop);
+    await restart(laptop, vaultId);
+    expect((await laptop.state.load(vaultId))!.chainHead!.membershipVersion).toBe(2);
+    await stopAll(laptop);
+
+    // The server serves another record at version 2, signed with the
+    // owner's key (as one holding a lost device's keys could).
+    const other = await newAccountUser(own, "other");
+    const genesis = (await laptop.account.api.keys(vaultId)).membership.find((m) => m.version === 1)!;
+    const fork = nextRecord(genesis.record, "add", memberOf(other), "reader", laptop.account.keys);
+    const api = tamperedApi(laptop.account, { keys: (k) => void (k.membership = [genesis, fork]) });
+    const errors: unknown[] = [];
+    laptop.engine = new SyncEngine({
+      vault: laptop.vault, api, account: laptop.account, state: laptop.state, deviceName: laptop.name, options: ALL_ON, vaultId, ...fast,
+    });
+    laptop.engine.on("error", (e) => errors.push(e));
+    await laptop.engine.start();
+    await laptop.engine.syncNow();
+    expect(laptop.engine.status.state).toBe("error");
+    expect(laptop.engine.status.serverRestored).toBeFalsy();
+    expect(errors.some((e) => e instanceof ChainForkError)).toBe(true);
   });
 });

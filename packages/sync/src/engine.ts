@@ -201,8 +201,9 @@ function isNetwork(e: unknown): boolean {
 }
 
 /** How `e` shows the server went back to a backup, or null when it does
- * not. A chain fork is not that: it takes an owner key to sign, so it keeps
- * its alarm. */
+ * not. A chain fork is not that by itself: it takes an owner key to sign,
+ * so it keeps its alarm unless a restore of the server explains it (see
+ * `cycle`). */
 function restoreCause(e: unknown): RestoreCause | null {
   if (e instanceof ServerRestoredError) return e.reason;
   if (e instanceof KeyringRollbackError) return "keyring";
@@ -713,7 +714,17 @@ export class SyncEngine {
       // Before anything else: nothing is written to a server that went back,
       // unless what it lost is put back first (and the keys did not go back).
       const restore = await this.checkNotRestored();
-      await this.refreshKeys();
+      try {
+        await this.refreshKeys();
+      } catch (e) {
+        // A restore since this state synced, back below what this device
+        // saw, explains a chain that forks from the one seen: an owner
+        // device did a membership change again on the restored server
+        // (spec 5.3). The manual Reconnect decides, with its warning.
+        // Without such a restore a fork keeps its alarm.
+        if (restore && e instanceof ChainForkError) throw new ServerRestoredError("chain");
+        throw e;
+      }
       if (restore) await this.recoverAfterRestore(restore);
       await this.followKeyChange();
       await this.ownerDuties();
