@@ -84,4 +84,6 @@ export interface Platform {
   /** Android's back button. The callback returns false when the app has
    * nothing to close or go back to, and the shell then leaves the app. */
   onBackButton?(cb: () => boolean): void;
+  /** Android: light system bar icons on a dark theme, dark icons on a light one. */
+  setSystemBarsDark?(dark: boolean): void;
 }

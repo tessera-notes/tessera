@@ -112,6 +112,7 @@
     const b = document.body;
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
+    platform.setSystemBarsDark?.(dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
     b.classList.toggle("is-phone", phoneLayout(platform.isMobile));
     const hidden = platform.frameStyle === "hidden" && !!platform.windowControls && !platform.isMobile;

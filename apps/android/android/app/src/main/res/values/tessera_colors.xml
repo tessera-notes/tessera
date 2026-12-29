@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Behind the system bars when the WebView cannot draw under them
+         (WebView older than 140): the light note background. -->
+    <color name="tessera_window_background">#FFFFFF</color>
+</resources>

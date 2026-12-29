@@ -342,7 +342,7 @@ export const PHONE_SCREENS = [
     name: "new-tab",
     setup: async (page, app) => {
       await phoneOpen("Welcome")(page, app);
-      if (app === "obsidian") await page.evaluate(() => window.app.workspace.getLeaf("tab"));
+      if (app === "obsidian") await page.evaluate(() => void window.app.workspace.getLeaf("tab"));
       else await page.click(".mobile-navbar [aria-label='New tab']");
       await page.waitForTimeout(800);
     },

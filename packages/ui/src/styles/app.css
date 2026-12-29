@@ -2093,6 +2093,12 @@ button.start-page-quick {
   padding-top: var(--tessera-inset-top);
   padding-bottom: var(--tessera-inset-bottom);
 }
+/* The strips under the clear system bars show the note background, as in Obsidian. */
+html:has(> body.is-mobile),
+body.is-mobile,
+.is-mobile .app-container {
+  background-color: var(--background-primary);
+}
 
 /* ----- sync ----- */
 .sync-settings input[type="url"],
@@ -2516,6 +2522,27 @@ body.is-phone {
 body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"]:focus) .mobile-navbar {
   display: none;
 }
+.is-phone .mobile-main > .workspace-tabs {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.is-phone .mobile-main > .workspace-tabs > .workspace-tab-container {
+  flex: 1;
+  min-height: 0;
+}
+.is-phone .empty-state {
+  height: 100%;
+  box-sizing: border-box;
+  padding-bottom: 46px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.is-phone .empty-state-container {
+  margin: 0;
+}
 .is-phone .empty-state-action-list {
   display: flex;
   flex-direction: column;
@@ -2530,7 +2557,7 @@ body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"
   box-sizing: border-box;
   padding: 12px 16px;
   border: 1px solid var(--background-modifier-border);
-  border-radius: 45px;
+  border-radius: 30px;
   color: var(--text-normal);
   font-size: var(--font-ui-small);
 }
@@ -2766,13 +2793,20 @@ body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
   flex: 1;
   min-width: 0;
 }
+.workspace-drawer-header-name {
+  display: flex;
+  min-width: 0;
+}
 .workspace-drawer-header-switcher {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
+  min-width: 0;
   cursor: pointer;
 }
 .workspace-drawer-header-name-text {
+  min-width: 0;
   font-size: 19.2px;
   font-weight: var(--font-semibold);
   overflow: hidden;
@@ -2781,6 +2815,7 @@ body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
 }
 .workspace-drawer-header-name-chevron {
   display: flex;
+  flex: none;
   color: var(--text-muted);
 }
 .workspace-drawer-header-info {

@@ -1,7 +1,7 @@
 // Android entry: the Tessera UI on top of Capacitor.
 
 import { App as CapApp } from "@capacitor/app";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, SystemBars, SystemBarsStyle } from "@capacitor/core";
 import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
 import { launchLinkPair, type RecentVault, startTessera, validateVaultName, VaultExistsError } from "@tessera-notes/ui";
 import { CapacitorAdapter } from "./capacitor-adapter";
@@ -145,6 +145,9 @@ startTessera(document.getElementById("app")!, {
     const links = launchLinkPair(cb);
     void CapApp.addListener("appUrlOpen", (e) => links.open(e.url));
     void CapApp.getLaunchUrl().then((r) => links.launch(r?.url));
+  },
+  setSystemBarsDark: (dark) => {
+    void SystemBars.setStyle({ style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light }).catch(() => {});
   },
   onBackButton: (cb) => {
     void CapApp.addListener("backButton", () => {

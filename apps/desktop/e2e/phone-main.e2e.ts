@@ -27,7 +27,8 @@ async function openNote(name: string) {
 }
 
 beforeEach(async () => {
-  vault = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-phone-vault-"));
+  // A long vault name, to check it is cut rather than pushed off screen.
+  vault = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-phone-vault-with-a-rather-long-folder-name-"));
   userData = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-phone-ud-"));
   for (const n of ["Alpha", "Bravo"]) await fsp.writeFile(path.join(vault, `${n}.md`), `# ${n}\n`);
   app = await electron.launch({ args: [APP_DIR], executablePath: ELECTRON, env: { ...process.env, TESSERA_OPEN_VAULT: vault, TESSERA_USER_DATA: userData, TESSERA_EMULATE_MOBILE: "1" } });
@@ -152,5 +153,34 @@ describe("phone main screen", () => {
     const name = await win.locator(`${box} .setting-item:has-text('Server address') .setting-item-info`).boundingBox();
     const field = await win.locator(`${box} .setting-item:has-text('Server address') input`).boundingBox();
     expect(field!.y).toBeGreaterThan(name!.y + name!.height - 1);
+  });
+
+  test("landscape phone: the phone layout stays, and the bar, header and drawer fit on screen", async () => {
+    await win.setViewportSize({ width: 915, height: 412 });
+    await openNote("Alpha");
+    expect(await win.evaluate(() => document.body.classList.contains("is-phone"))).toBe(true);
+    const bar = (await win.locator(".mobile-navbar").boundingBox())!;
+    expect(bar.y + bar.height).toBeLessThanOrEqual(412);
+    expect(bar.x).toBeGreaterThanOrEqual(0);
+    expect(bar.x + bar.width).toBeLessThanOrEqual(915);
+    await win.click(".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left");
+    await win.waitForSelector(".workspace-drawer.mod-left .workspace-drawer-header");
+    const foot = (await win.locator(".workspace-drawer.mod-left .workspace-drawer-header").boundingBox())!;
+    expect(foot.y + foot.height).toBeLessThanOrEqual(412);
+  });
+
+  test("long note titles and vault names are cut with an ellipsis, not pushed off screen", async () => {
+    const long = "A note with a very long title that goes on and on well past the phone width";
+    await fsp.writeFile(path.join(vault, `${long}.md`), "text\n");
+    await openNote("Alpha");
+    await win.click(".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left");
+    await win.waitForSelector(".workspace-drawer.mod-left .workspace-drawer-header-name-text");
+    const name = (await win.locator(".workspace-drawer.mod-left .workspace-drawer-header-name-text").boundingBox())!;
+    const settings = (await win.locator(".workspace-drawer.mod-left .workspace-drawer-header-icon[aria-label='Settings']").boundingBox())!;
+    expect(name.x + name.width).toBeLessThanOrEqual(settings.x);
+    const row = win.locator(`.workspace-drawer.mod-left .nav-file-title:has-text('${long.slice(0, 20)}')`);
+    const drawer = (await win.locator(".workspace-drawer.mod-left").boundingBox())!;
+    const r = (await row.boundingBox())!;
+    expect(r.x + r.width).toBeLessThanOrEqual(drawer.x + drawer.width);
   });
 });

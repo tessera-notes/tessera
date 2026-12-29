@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The dark note background (Obsidian's phone dark theme is black). -->
+    <color name="tessera_window_background">#000000</color>
+</resources>
