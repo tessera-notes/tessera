@@ -12,7 +12,8 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc -p tsconfig.json",
     "dist": "electron-vite build && electron-builder --linux AppImage deb",
-    "test:e2e": "electron-vite build && vitest run -c vitest.e2e.config.ts"
+    "test:e2e": "electron-vite build && vitest run -c vitest.e2e.config.ts",
+    "dist:win": "electron-vite build && electron-builder --win nsis --x64"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
@@ -70,6 +71,19 @@
     },
     "appImage": {
       "artifactName": "Tessera-${version}-${arch}.${ext}"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png",
+      "executableName": "Tessera"
+    },
+    "nsis": {
+      "artifactName": "Tessera-Setup-${version}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
     }
   }
 }
