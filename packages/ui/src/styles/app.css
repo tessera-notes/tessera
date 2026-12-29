@@ -2356,13 +2356,16 @@ button.start-page-quick {
   flex-direction: column;
   overflow-y: auto;
 }
+/* On phones the start screen sits in the middle of the screen. */
 .is-mobile .start-page-main {
-  flex: none;
+  flex: 1 0 auto;
   overflow: visible;
 }
 .is-mobile .start-page-content {
   width: 100%;
-  padding: 32px 16px 16px;
+  margin: auto;
+  padding: 32px 16px;
+  box-sizing: border-box;
 }
 .is-mobile .start-page-recent {
   order: 2;
