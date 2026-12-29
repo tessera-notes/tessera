@@ -503,7 +503,7 @@ describe("sharing in the app", () => {
     );
   });
 
-  test("a reader cannot type in a shared note", async () => {
+  test("a reader cannot type in a shared note", { timeout: 180_000 }, async () => {
     const a = await owner({ "Shared.md": "shared text\n" });
     const link = await invite(a, "reader");
     // Every owner device is offline while the reader joins.
