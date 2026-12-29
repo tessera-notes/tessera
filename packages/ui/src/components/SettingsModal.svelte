@@ -1,6 +1,7 @@
 <script lang="ts">
   import { phoneLayout } from "../screen.svelte";
   import { nativeUi, setNativeUi } from "../native-ui.svelte";
+  import { checkNow, setAutoUpdate, updates } from "../update-checker.svelte";
   import type { TesseraApp } from "../app.svelte";
   import Icon from "./Icon.svelte";
   import SyncSettings from "./SyncSettings.svelte";
@@ -326,6 +327,24 @@
           {:else}
             <div class="setting-item setting-item-heading"><div class="setting-item-name">Tessera</div></div>
             <p>A local-first Markdown knowledge base. Your notes are plain files in <code>{app.vaultPath}</code>.</p>
+            {#if app.platform.appVersion}
+              <div class="setting-item">
+                <div class="setting-item-info">
+                  <div class="setting-item-name">Version {app.platform.appVersion}</div>
+                  <div class="setting-item-description">{updates.status || "Updates come from Tessera's releases on GitHub."}</div>
+                </div>
+                <div class="setting-item-control"><button onclick={() => void checkNow(app, true)}>Check now</button></div>
+              </div>
+              <div class="setting-item mod-toggle">
+                <div class="setting-item-info"><div class="setting-item-name">Check for updates automatically</div><div class="setting-item-description">Once a day, ask GitHub for the latest version. Nothing about you is sent; GitHub sees your IP address.</div></div>
+                <div class="setting-item-control">
+                  <div class="checkbox-container" class:is-enabled={updates.auto} role="switch" aria-checked={updates.auto} aria-label="Check for updates automatically" tabindex="0"
+                    onclick={() => setAutoUpdate(!updates.auto)} onkeydown={(e) => e.key === "Enter" && setAutoUpdate(!updates.auto)}>
+                    <input type="checkbox" tabindex="-1" checked={updates.auto} />
+                  </div>
+                </div>
+              </div>
+            {/if}
           {/if}
         </div>
       </div>
