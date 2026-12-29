@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { nativeUi } from "../native-ui.svelte";
   import { onMount, untrack } from "svelte";
   import { TesseraApp } from "../app.svelte";
   import type { Platform } from "../platform";
@@ -115,6 +116,7 @@
     platform.setSystemBarsDark?.(dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
     b.classList.toggle("is-phone", phoneLayout(platform.isMobile));
+    b.classList.toggle("mod-native-ui", phoneLayout(platform.isMobile) && nativeUi.on);
     const hidden = platform.frameStyle === "hidden" && !!platform.windowControls && !platform.isMobile;
     b.classList.toggle("is-frameless", hidden);
     b.classList.toggle("is-hidden-frameless", hidden);

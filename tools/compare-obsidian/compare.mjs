@@ -21,7 +21,8 @@ const OBSIDIAN_ASAR = "/usr/lib/obsidian/app.asar";
 const OBSIDIAN_ELECTRON = "/usr/bin/electron43";
 const OUT = path.join(HERE, "out");
 // COMPARE_DEVICE=phone: Obsidian's phone mode (app.emulateMobile) against
-// Tessera's (TESSERA_EMULATE_MOBILE=1), at the emulator's size in CSS pixels.
+// Tessera's floating style (TESSERA_EMULATE_MOBILE=floating: Obsidian's desktop
+// phone mode has no native interface), at the emulator's size in CSS pixels.
 const PHONE = process.env["COMPARE_DEVICE"] === "phone";
 const SIZE = PHONE ? { width: 412, height: 915 } : { width: 1280, height: 800 };
 const THEME = process.env["COMPARE_THEME"] ?? "";
@@ -77,7 +78,7 @@ async function launch(app, screen) {
     return { a, page };
   }
   const env = { ...process.env, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "tud-")), TESSERA_DOCUMENTS: fs.mkdtempSync(path.join(tmp, "tdocs-")) };
-  if (PHONE) env.TESSERA_EMULATE_MOBILE = "1";
+  if (PHONE) env.TESSERA_EMULATE_MOBILE = "floating";
   if (screen.noVault) delete env.TESSERA_OPEN_VAULT;
   else env.TESSERA_OPEN_VAULT = vaultCopy(`tes-${screen.name}`);
   const a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env });

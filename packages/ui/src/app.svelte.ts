@@ -280,6 +280,14 @@ export class TesseraApp {
   showMenu(e: MouseEvent, items: (MenuItem | "separator")[]) {
     e.preventDefault();
     e.stopPropagation();
+    // Native interface on phones: an Android popup, anchored 8 px above the
+    // top of the button that opened it.
+    const button = (e.target as Element | null)?.closest?.("button, .clickable-icon");
+    if (document.body.classList.contains("mod-native-ui") && button) {
+      const r = button.getBoundingClientRect();
+      this.menu = { x: r.right, y: Math.max(0, r.top - 8), items };
+      return;
+    }
     this.menu = { x: e.clientX, y: e.clientY, items };
   }
 

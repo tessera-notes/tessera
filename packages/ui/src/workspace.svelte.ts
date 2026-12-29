@@ -19,10 +19,29 @@ export interface View {
 export class EmptyView implements View {
   readonly type = "empty";
   readonly containerEl: HTMLElement;
-  constructor(onNewNote: () => void, opts: { phone?: boolean; onGoToFile?: () => void } = {}) {
+  constructor(
+    onNewNote: () => void,
+    opts: { phone?: boolean; onGoToFile?: () => void; onToggleLeft?: () => void; onToggleRight?: () => void } = {},
+  ) {
     this.containerEl = document.createElement("div");
     this.containerEl.className = "workspace-leaf-content";
     this.containerEl.dataset["type"] = "empty";
+    if (opts.phone) {
+      // Obsidian's phone header for an empty tab: the sidebar button and "New tab"
+      // (the right sidebar button shows with the native interface only).
+      const header = this.containerEl.createDiv("view-header mod-empty");
+      const button = (parent: HTMLElement, side: "left" | "right", run?: () => void) => {
+        const b = parent.createEl("button", {
+          cls: `view-action clickable-icon mod-raised sidebar-toggle-button mod-${side}`,
+          attr: { "aria-label": `Toggle ${side} sidebar`, type: "button" },
+        });
+        setIcon(b, `panel-${side}`);
+        if (run) b.addEventListener("click", run);
+      };
+      button(header.createDiv("view-header-left"), "left", opts.onToggleLeft);
+      header.createDiv("view-header-title-container").createDiv({ cls: "view-header-title", text: "New tab" });
+      button(header, "right", opts.onToggleRight);
+    }
     const content = this.containerEl.createDiv("view-content");
     const wrap = content.createDiv("empty-state");
     const actions = wrap.createDiv("empty-state-action-list");
@@ -167,6 +186,8 @@ export class Workspace {
     return new EmptyView(() => void this.app.createNewNote(), {
       phone: phoneLayout(this.app.platform.isMobile),
       onGoToFile: () => (this.app.prompt = "switcher"),
+      onToggleLeft: () => (this.leftOpen = !this.leftOpen),
+      onToggleRight: () => (this.rightOpen = !this.rightOpen),
     });
   }
 

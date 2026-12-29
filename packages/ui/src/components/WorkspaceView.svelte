@@ -20,6 +20,7 @@
   import MobileToolbar from "./MobileToolbar.svelte";
   import MobileNavbar from "./MobileNavbar.svelte";
   import DrawerTabBar from "./DrawerTabBar.svelte";
+  import { nativeUi } from "../native-ui.svelte";
   import { TFile, TFolder } from "@tessera-notes/core";
   import { edgeSwipe, inSideScroller } from "../gestures";
   import MobileTabSwitcher from "./MobileTabSwitcher.svelte";
@@ -34,6 +35,8 @@
   const mobile = app.platform.isMobile;
   /** Obsidian's phone layout (tablets keep the older mobile layout). */
   const phone = $derived(phoneLayout(mobile));
+  /** Obsidian's Android "Native interface" (on by default). */
+  const native = $derived(phone && nativeUi.on);
 
   const LEFT_TABS = $derived([
     { id: "files", label: "Files", icon: "folder-closed" },
@@ -227,12 +230,27 @@
               </div>
             </div>
           </div>
+          {#if native}
+            <!-- Native interface: the vault name at the top, as Obsidian's Android drawer. -->
+            <div class="workspace-drawer-vault-header">
+              <div class="workspace-drawer-vault-name" role="button" tabindex="0" aria-label="Open another vault"
+                onclick={onSwitchVault} onkeydown={(e) => e.key === "Enter" && onSwitchVault()}>
+                <span class="workspace-drawer-vault-name-text">{app.name}</span>
+                <span class="workspace-drawer-vault-name-chevron"><Icon name="chevrons-up-down" size={20} /></span>
+              </div>
+              <SyncStatus {app} />
+            </div>
+          {/if}
           {#if phone}
             <DrawerTabBar {app} tabs={LEFT_TABS} active={ws.leftTab} onSelect={(id) => (ws.leftTab = id as typeof ws.leftTab)}
+              onSettings={native ? () => (app.settingsOpen = true) : undefined}
               more={[
+                ...(native ? [{ title: "Command palette", icon: "terminal", action: () => { ws.leftOpen = false; app.prompt = "palette"; } }] : []),
                 { title: "New note", icon: "square-pen", action: () => { ws.leftOpen = false; void app.createNewNote(); } },
                 { title: "Reveal current file", icon: "crosshair", action: () => app.commands.execute("file-explorer:reveal-active-file") },
               ]} />
+          {/if}
+          {#if phone && !native}
             <!-- The vault name, its counts and settings at the foot of the drawer, as in Obsidian. -->
             <div class="workspace-drawer-header">
               <div class="workspace-drawer-header-left">
@@ -281,7 +299,7 @@
             {/if}
             <TabGroupView {app} group={ws.activeGroup} mobile />
             <MobileToolbar {app} />
-            {#if phone}<MobileNavbar {app} {onSwitchVault} />{/if}
+            {#if phone}<MobileNavbar {app} {onSwitchVault} {native} />{/if}
           </div>
         {:else}
           <SplitView {app} node={ws.root} />

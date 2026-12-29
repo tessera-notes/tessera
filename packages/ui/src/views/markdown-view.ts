@@ -99,6 +99,13 @@ export class MarkdownView implements View {
     const more = actions.createEl("button", { cls: "clickable-icon view-action", attr: { "aria-label": "More options", type: "button" } });
     setIcon(more, "more-vertical");
     more.addEventListener("click", (e) => this.showMoreOptions(e));
+    // Phones with the native interface only, as Obsidian's Android header.
+    const rightToggle = header.createEl("button", {
+      cls: "view-action clickable-icon sidebar-toggle-button mod-right",
+      attr: { "aria-label": "Toggle right sidebar", type: "button" },
+    });
+    setIcon(rightToggle, "panel-right");
+    rightToggle.addEventListener("click", () => (app.workspace.rightOpen = !app.workspace.rightOpen));
 
     const content = c.createDiv("view-content");
     this.accessEl = content.createDiv({ cls: "sync-readonly-notice", attr: { role: "status" } });

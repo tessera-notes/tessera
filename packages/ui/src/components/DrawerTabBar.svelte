@@ -11,12 +11,15 @@
     active,
     onSelect,
     more = [],
+    onSettings,
   }: {
     app: TesseraApp;
     tabs: { id: string; label: string; icon: string }[];
     active: string;
     onSelect: (id: string) => void;
     more?: MenuItem[];
+    /** Native interface: the round Settings button at the right of the bar. */
+    onSettings?: () => void;
   } = $props();
   const current = $derived(tabs.find((t) => t.id === active) ?? tabs[0]);
 
@@ -37,5 +40,8 @@
   </div>
   {#if more.length}
     <button class="clickable-icon workspace-drawer-tab-menu" aria-label="More options" onclick={(e) => app.showMenu(e, more)}><Icon name="ellipsis" /></button>
+  {/if}
+  {#if onSettings}
+    <button class="clickable-icon workspace-drawer-tab-settings" aria-label="Settings" onclick={onSettings}><Icon name="settings" /></button>
   {/if}
 </div>

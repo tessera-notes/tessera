@@ -64,7 +64,7 @@ await a.close();
 
 const tvault = path.join(tmp, "tvault");
 fs.cpSync(path.join(HERE, "sample-vault"), tvault, { recursive: true });
-a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env: { ...process.env, TESSERA_OPEN_VAULT: tvault, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "ud-")), ...(PHONE ? { TESSERA_EMULATE_MOBILE: "1" } : {}) } });
+a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env: { ...process.env, TESSERA_OPEN_VAULT: tvault, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "ud-")), ...(PHONE ? { TESSERA_EMULATE_MOBILE: "floating" } : {}) } });
 page = await a.firstWindow();
 if (PHONE) await page.setViewportSize({ width: 412, height: 915 });
 await page.waitForSelector(".workspace", { state: "attached" });

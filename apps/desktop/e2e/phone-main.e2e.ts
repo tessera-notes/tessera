@@ -1,6 +1,7 @@
 // End-to-end tests for the phone main screen, laid out like Obsidian's phone
 // app: floating header buttons, the floating bottom bar and the tab switcher.
-// Runs the desktop build in its phone layout (TESSERA_EMULATE_MOBILE=1).
+// Runs the desktop build in its phone layout with the native interface off
+// (TESSERA_EMULATE_MOBILE=floating), Obsidian's floating style.
 
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -31,7 +32,7 @@ beforeEach(async () => {
   vault = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-phone-vault-with-a-rather-long-folder-name-"));
   userData = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-phone-ud-"));
   for (const n of ["Alpha", "Bravo"]) await fsp.writeFile(path.join(vault, `${n}.md`), `# ${n}\n`);
-  app = await electron.launch({ args: [APP_DIR], executablePath: ELECTRON, env: { ...process.env, TESSERA_OPEN_VAULT: vault, TESSERA_USER_DATA: userData, TESSERA_EMULATE_MOBILE: "1" } });
+  app = await electron.launch({ args: [APP_DIR], executablePath: ELECTRON, env: { ...process.env, TESSERA_OPEN_VAULT: vault, TESSERA_USER_DATA: userData, TESSERA_EMULATE_MOBILE: "floating" } });
   win = await app.firstWindow();
   await win.setViewportSize({ width: 412, height: 915 });
   await win.waitForSelector("body.is-phone");
@@ -182,5 +183,17 @@ describe("phone main screen", () => {
     const drawer = (await win.locator(".workspace-drawer.mod-left").boundingBox())!;
     const r = (await row.boundingBox())!;
     expect(r.x + r.width).toBeLessThanOrEqual(drawer.x + drawer.width);
+  });
+
+  test("the empty tab has a header titled New tab, with the left sidebar button", async () => {
+    await win.click(".mobile-navbar [aria-label='Open quick switcher']");
+    await win.keyboard.press("Escape");
+    const leaf = ".mod-root .workspace-leaf.mod-active";
+    await win.waitForSelector(`${leaf} [data-type=empty] .view-header`);
+    expect(await win.isVisible(`${leaf} .view-header-title:has-text('New tab')`)).toBe(true);
+    await win.click(`${leaf} .view-header [aria-label='Toggle left sidebar']`);
+    await win.waitForSelector(".mod-left-split");
+    await win.mouse.click(395, 450);
+    await win.waitForSelector(".mod-left-split", { state: "detached" });
   });
 });

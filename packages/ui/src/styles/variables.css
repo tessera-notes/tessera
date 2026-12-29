@@ -90,8 +90,8 @@ body {
   --header-height: 40px;
   --tab-max-width: 320px;
   --tab-width: 200px;
-  --phone-header-top: 59px;
-  --phone-content-top: 119px;
+  /* Below the app's top edge, which already clears the status bar (see app.css). */
+  --phone-content-top: 67px;
   --tab-container-background: var(--background-secondary);
   --dialog-width: 560px;
   --input-height: 30px;

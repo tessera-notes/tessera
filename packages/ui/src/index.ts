@@ -6,6 +6,7 @@ import "./styles/app.css";
 
 export type { Platform, RecentVault } from "./platform";
 export { TesseraApp } from "./app.svelte";
+export { setNativeUi } from "./native-ui.svelte";
 export { launchLinkPair } from "./sync/invite-links";
 export { VaultExistsError, validateVaultName } from "./vault-create";
 

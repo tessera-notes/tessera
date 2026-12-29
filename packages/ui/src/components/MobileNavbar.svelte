@@ -1,10 +1,11 @@
 <script lang="ts">
   // Obsidian's floating bottom bar on phones: back, forward, quick switcher,
-  // new tab, tabs and the menu.
+  // new tab, tabs and the menu. With the native interface (Obsidian's Android
+  // default): a pill with the tabs and quick switcher, and a New note button.
   import type { TesseraApp } from "../app.svelte";
   import Icon from "./Icon.svelte";
 
-  let { app, onSwitchVault }: { app: TesseraApp; onSwitchVault: () => void } = $props();
+  let { app, onSwitchVault, native = false }: { app: TesseraApp; onSwitchVault: () => void; native?: boolean } = $props();
   const ws = app.workspace;
   const canBack = $derived((void ws.version, ws.canGo(-1)));
   const canForward = $derived((void ws.version, ws.canGo(1)));
@@ -21,6 +22,15 @@
   }
 </script>
 
+{#if native}
+<div class="mobile-navbar mod-native">
+  <div class="mobile-navbar-pill">
+    <button class="clickable-icon" aria-label="Show tab overview" onclick={() => (app.tabSwitcherOpen = true)}><span class="mobile-navbar-tabs-number">{tabs}</span></button>
+    <button class="clickable-icon" aria-label="Open quick switcher" onclick={() => (app.prompt = "switcher")}><Icon name="search" size={24} /></button>
+  </div>
+  <button class="mobile-navbar-fab" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="plus" size={24} /></button>
+</div>
+{:else}
 <div class="mobile-navbar mod-raised">
   <div class="mobile-navbar-actions">
     <div class="mobile-navbar-action mobile-navbar-action-back">
@@ -43,3 +53,4 @@
     </div>
   </div>
 </div>
+{/if}
