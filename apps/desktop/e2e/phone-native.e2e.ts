@@ -64,8 +64,9 @@ describe("phone, native interface", () => {
     // Anchored to the button, as Android popups are: 8 px above its top.
     const button = (await win.locator(`${LEAF} .view-header [aria-label='More options']`).boundingBox())!;
     expect(Math.abs(m.y - (button.y - 8))).toBeLessThanOrEqual(1);
-    expect(m.x).toBeGreaterThan(150);
-    expect(m.x + m.width).toBeLessThanOrEqual(412);
+    // At the right, 8 px from the screen edge (its width follows the fonts).
+    expect(Math.abs(m.x + m.width - (412 - 8))).toBeLessThanOrEqual(1);
+    expect(m.x).toBeGreaterThan(0);
   });
 
   test("the bottom has the tabs and search pill and a New note button, and no back or forward", async () => {

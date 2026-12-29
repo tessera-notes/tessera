@@ -36,7 +36,8 @@ afterEach(async () => {
   await fsp.rm(userData, { recursive: true, force: true });
 });
 
-describe("window frame", () => {
+// The custom frame is Linux only; Windows and macOS keep the system frame.
+describe.skipIf(process.platform !== "linux")("window frame", () => {
   test("draws its own window buttons, which work", async () => {
     await launch();
     expect(await win.evaluate(() => document.body.classList.contains("is-hidden-frameless"))).toBe(true);

@@ -52,9 +52,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - name: Desktop end-to-end tests
+        # A window manager (maximize needs one) and an unlocked keyring (saved
+        # sync logins need one), as on a Linux desktop.
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
-          xvfb-run -a pnpm --filter @tessera-notes/desktop test:e2e
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb fluxbox gnome-keyring dbus-x11
+          xvfb-run -a dbus-run-session -- bash -c '
+            export XDG_CURRENT_DESKTOP=GNOME
+            echo ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            fluxbox >/dev/null 2>&1 &
+            sleep 1
+            pnpm --filter @tessera-notes/desktop test:e2e'
+
       - name: AppImage and .deb
         run: pnpm --filter @tessera-notes/desktop dist
       - uses: actions/upload-artifact@v4

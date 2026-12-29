@@ -186,8 +186,7 @@ describe("phone main screen", () => {
   });
 
   test("the empty tab has a header titled New tab, with the left sidebar button", async () => {
-    await win.click(".mobile-navbar [aria-label='Open quick switcher']");
-    await win.keyboard.press("Escape");
+    await win.waitForSelector(".mobile-navbar");
     const leaf = ".mod-root .workspace-leaf.mod-active";
     await win.waitForSelector(`${leaf} [data-type=empty] .view-header`);
     expect(await win.isVisible(`${leaf} .view-header-title:has-text('New tab')`)).toBe(true);
