@@ -1,9 +1,13 @@
-import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
+import { configDefaults, defineConfig } from "vitest/config";
+import { windowsExcludes } from "../../scripts/server-tests.mjs";
 
 export default defineConfig({
   test: {
     name: "desktop-e2e",
     include: ["e2e/**/*.e2e.ts"],
+    // The sync server does not build on Windows; leave out the tests that run it.
+    exclude: [...configDefaults.exclude, ...windowsExcludes(fileURLToPath(new URL(".", import.meta.url)), "e2e")],
     testTimeout: 60_000,
     hookTimeout: 60_000,
     fileParallelism: false,
