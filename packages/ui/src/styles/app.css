@@ -3019,3 +3019,31 @@ body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
   margin-left: auto;
   color: var(--text-faint);
 }
+
+/* Phone settings rows: text fields, lists and wide controls go under their
+   label at full width; nothing scrolls sideways. */
+.is-phone .modal.mod-settings .vertical-tab-content {
+  min-width: 0;
+  overflow-x: hidden;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) {
+  flex-wrap: wrap;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) > .setting-item-info {
+  flex: 1 0 100%;
+  margin: 0 0 8px;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) > .setting-item-control {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.is-phone .setting-item-control input:not([type=checkbox]):not([type=range]),
+.is-phone .setting-item-control textarea {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  height: var(--input-height);
+}
+.is-phone .setting-item-info {
+  min-width: 0;
+}

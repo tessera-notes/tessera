@@ -139,4 +139,18 @@ describe("phone main screen", () => {
     await win.waitForSelector(".modal.mod-settings .vertical-tab-nav-item:has-text('Appearance')");
     expect(await win.isVisible(".modal.mod-settings .vertical-tab-content-container")).toBe(false);
   });
+
+  test("sync settings fit the phone: fields go under their labels, nothing scrolls sideways", async () => {
+    await openNote("Alpha");
+    await win.click(".mobile-navbar [aria-label='Menu']");
+    await win.click(".menu-item:has-text('Settings')");
+    await win.click(".modal.mod-settings .vertical-tab-nav-item:has-text('Sync')");
+    const box = ".modal.mod-settings .vertical-tab-content-container";
+    await win.waitForSelector(`${box} input[type=email], ${box} input[type=text]`);
+    const over = await win.$eval(box, (el) => el.scrollWidth - el.clientWidth);
+    expect(over).toBeLessThanOrEqual(0);
+    const name = await win.locator(`${box} .setting-item:has-text('Server address') .setting-item-info`).boundingBox();
+    const field = await win.locator(`${box} .setting-item:has-text('Server address') input`).boundingBox();
+    expect(field!.y).toBeGreaterThan(name!.y + name!.height - 1);
+  });
 });
