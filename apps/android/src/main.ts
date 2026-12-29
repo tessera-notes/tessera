@@ -146,6 +146,11 @@ startTessera(document.getElementById("app")!, {
     void CapApp.addListener("appUrlOpen", (e) => links.open(e.url));
     void CapApp.getLaunchUrl().then((r) => links.launch(r?.url));
   },
+  onBackButton: (cb) => {
+    void CapApp.addListener("backButton", () => {
+      if (!cb()) void CapApp.exitApp();
+    });
+  },
   onResume: (cb) => {
     resumeCallbacks.add(cb);
     return () => resumeCallbacks.delete(cb);

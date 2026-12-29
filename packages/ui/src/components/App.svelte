@@ -10,7 +10,7 @@
   import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
   import StartPage from "./StartPage.svelte";
   import WindowControls from "./WindowControls.svelte";
-  import { isPhone } from "../device";
+  import { phoneLayout } from "../screen.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
   let { platform }: { platform: Platform } = $props();
@@ -66,18 +66,6 @@
     }
   });
 
-  // Screen size for the phone layout, kept current on rotation.
-  let screenW = $state(window.innerWidth);
-  let screenH = $state(window.innerHeight);
-  onMount(() => {
-    const resize = () => {
-      screenW = window.innerWidth;
-      screenH = window.innerHeight;
-    };
-    window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
-  });
-
   // body.is-focused while the window has focus, as Obsidian (themes style the frame with it).
   onMount(() => {
     const set = () => document.body.classList.toggle("is-focused", document.hasFocus());
@@ -93,6 +81,18 @@
   onMount(() => {
     platform.onShare?.((s) => (pendingShare = s));
     platform.onInviteLink?.((url) => void invites.start(url));
+    // Android back: close what is open, then go back in the note history.
+    platform.onBackButton?.(() => {
+      const a = app;
+      if (!a) return false;
+      if (a.backStack.handle()) return true;
+      if (a.prompt) return (a.prompt = null), true;
+      if (a.settingsOpen) return (a.settingsOpen = false), true;
+      if (a.workspace.leftOpen) return (a.workspace.leftOpen = false), true;
+      if (a.workspace.rightOpen) return (a.workspace.rightOpen = false), true;
+      if (a.workspace.canGo(-1)) return void a.workspace.go(-1), true;
+      return false;
+    });
     const initial = platform.initialVault?.();
     if (initial) void open(initial);
     platform.onBeforeClose?.(async () => {
@@ -113,7 +113,7 @@
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
-    b.classList.toggle("is-phone", isPhone({ mobile: platform.isMobile, width: screenW, height: screenH }));
+    b.classList.toggle("is-phone", phoneLayout(platform.isMobile));
     const hidden = platform.frameStyle === "hidden" && !!platform.windowControls && !platform.isMobile;
     b.classList.toggle("is-frameless", hidden);
     b.classList.toggle("is-hidden-frameless", hidden);

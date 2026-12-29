@@ -61,7 +61,15 @@ export class MarkdownView implements View {
     // Laid out as Obsidian's: back and forward, the title (click to rename),
     // then the reading view button and "More options".
     const header = c.createDiv("view-header");
-    const nav = header.createDiv("view-header-left").createDiv("view-header-nav-buttons");
+    const left = header.createDiv("view-header-left");
+    // Shown on phones only, as Obsidian's round sidebar button.
+    const sidebarToggle = left.createEl("button", {
+      cls: "view-action clickable-icon mod-raised sidebar-toggle-button mod-left",
+      attr: { "aria-label": "Toggle left sidebar", type: "button" },
+    });
+    setIcon(sidebarToggle, "panel-left");
+    sidebarToggle.addEventListener("click", () => (app.workspace.leftOpen = !app.workspace.leftOpen));
+    const nav = left.createDiv("view-header-nav-buttons");
     const navButton = (label: string, icon: string, dir: -1 | 1) => {
       const b = nav.createEl("button", { cls: "clickable-icon", attr: { "aria-label": label, type: "button" } });
       setIcon(b, icon);
@@ -85,7 +93,7 @@ export class MarkdownView implements View {
       }
     });
     this.titleEl.addEventListener("blur", () => void this.commitTitle(this.titleEl));
-    const actions = header.createDiv("view-actions");
+    const actions = header.createDiv("view-actions mod-raised");
     this.modeButton = actions.createEl("button", { cls: "clickable-icon view-action mod-view-mode", attr: { type: "button" } });
     this.modeButton.addEventListener("click", () => this.toggleMode());
     const more = actions.createEl("button", { cls: "clickable-icon view-action", attr: { "aria-label": "More options", type: "button" } });

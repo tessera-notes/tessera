@@ -1169,7 +1169,7 @@ button.start-page-quick {
   font-weight: var(--font-semibold);
   color: var(--text-normal);
 }
-.is-mobile .workspace-leaf-content > .view-header {
+.is-mobile:not(.is-phone) .workspace-leaf-content > .view-header {
   display: none;
 }
 .is-mobile .tree-item-self {
@@ -2398,4 +2398,234 @@ body.is-mobile {
 }
 .is-mobile .vertical-tab-content > .setting-item:not(.setting-item-heading) {
   padding: 14px 12px;
+}
+
+/* ---------- phone layout (Obsidian's phone app, measured in its phone mode) ---------- */
+
+.view-header-left > .sidebar-toggle-button {
+  display: none;
+}
+.is-phone .workspace-leaf-content > .view-header {
+  position: fixed;
+  top: var(--phone-header-top);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  height: 45px;
+  padding: 0 12px;
+  justify-content: space-between;
+  background: transparent;
+  pointer-events: none;
+}
+.is-phone .workspace-leaf-content > .view-header > * {
+  pointer-events: auto;
+}
+.is-phone .view-header-nav-buttons,
+.is-phone .view-header-title-container {
+  display: none;
+}
+body.is-phone {
+  font-size: 16px;
+}
+.is-phone .view-header-left > .sidebar-toggle-button {
+  position: static;
+  color: var(--text-normal);
+}
+.is-phone .view-header-left > .sidebar-toggle-button,
+.is-phone .view-actions.mod-raised .view-action {
+  display: flex;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+  align-items: center;
+  border-radius: 44px;
+}
+.is-phone .view-header-left > .sidebar-toggle-button,
+.is-phone .view-actions.mod-raised,
+.is-phone .mobile-navbar.mod-raised {
+  background: var(--raised-background);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.is-phone .view-actions.mod-raised {
+  gap: 2px;
+  align-self: center;
+  height: 44px;
+  border-radius: 44px;
+}
+.is-phone .markdown-source-view-wrapper,
+.is-phone .markdown-preview-view {
+  padding-top: var(--phone-content-top);
+  padding-left: 24px;
+  padding-right: 24px;
+}
+.is-phone .mobile-navbar {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  transform: translateX(-50%);
+  z-index: 11;
+  height: 52px;
+  padding: 0 8px;
+  border-radius: 52px;
+}
+.mobile-navbar-actions {
+  display: flex;
+  height: 100%;
+}
+.mobile-navbar-action > .clickable-icon {
+  width: 49px;
+  height: 52px;
+  padding: 4px 6px;
+  border-radius: 52px;
+  color: var(--text-muted);
+}
+.mobile-navbar-action-menu {
+  margin-left: 7px;
+}
+.mobile-navbar-action > .clickable-icon.is-disabled {
+  opacity: 0.4;
+}
+.mobile-navbar-action-tabs > .clickable-icon {
+  position: relative;
+}
+/* The tab count: a number in a rounded box, as Obsidian draws it. */
+.mobile-navbar-tabs-number {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 26px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-normal);
+  font-size: 14.3px;
+  font-weight: var(--font-semibold);
+}
+.mobile-navbar-tabs-number::before {
+  content: "";
+  position: absolute;
+  inset: 16px 1px;
+  border: 2px solid currentColor;
+  border-radius: 5px;
+}
+/* The bar steps aside while typing, as Obsidian's. */
+body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"]:focus) .mobile-navbar {
+  display: none;
+}
+.is-phone .empty-state-action-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.is-phone .empty-state-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 142px;
+  box-sizing: border-box;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 45px;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+.empty-state-action-icon {
+  display: flex;
+}
+.mobile-tab-switcher {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  background: var(--background-secondary);
+}
+.mobile-tab-list {
+  flex: 1;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 14px;
+  padding: 14px 14px 24px;
+  align-content: end;
+}
+.mobile-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mobile-tab-preview-container {
+  position: relative;
+  width: 100%;
+  height: 200px;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 2px solid transparent;
+  background: var(--background-primary);
+}
+.mobile-tab.is-active .mobile-tab-preview-container {
+  border-color: var(--interactive-accent);
+}
+.mobile-tab-preview {
+  width: 412px;
+  height: 450px;
+  transform: scale(0.44);
+  transform-origin: top left;
+  pointer-events: none;
+}
+.mobile-tab-preview .view-header {
+  display: none !important;
+}
+.mobile-tab-preview .markdown-source-view-wrapper,
+.mobile-tab-preview .markdown-preview-view {
+  padding-top: 24px !important;
+}
+.mobile-tab-close.clickable-icon {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 30px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.mobile-tab-switcher-footer {
+  display: flex;
+  align-items: center;
+  height: 72px;
+  padding: 0 20px 30px;
+  box-sizing: border-box;
+}
+.mobile-tab-switcher-footer .clickable-icon {
+  color: var(--text-normal);
+}
+.mobile-tab-switcher-title {
+  flex: 1;
+  text-align: center;
+  font-weight: var(--font-semibold);
+}
+.mobile-tab-switcher-done.mobile-tab-switcher-done {
+  background: none;
+  box-shadow: none;
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+  padding: 0;
+}
+.mobile-tab-title {
+  max-width: 100%;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

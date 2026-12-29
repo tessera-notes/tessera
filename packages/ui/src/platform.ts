@@ -81,4 +81,7 @@ export interface Platform {
   onInviteLink?(cb: (url: string) => void): void;
   /** Called when the app comes back to the foreground (mobile). Returns an unsubscribe function. */
   onResume?(cb: () => void): () => void;
+  /** Android's back button. The callback returns false when the app has
+   * nothing to close or go back to, and the shell then leaves the app. */
+  onBackButton?(cb: () => boolean): void;
 }

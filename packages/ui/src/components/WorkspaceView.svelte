@@ -18,6 +18,9 @@
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
   import MobileToolbar from "./MobileToolbar.svelte";
+  import MobileNavbar from "./MobileNavbar.svelte";
+  import MobileTabSwitcher from "./MobileTabSwitcher.svelte";
+  import { phoneLayout } from "../screen.svelte";
   import Notices from "./Notices.svelte";
   import SettingsModal from "./SettingsModal.svelte";
   import SyncPanel from "./SyncPanel.svelte";
@@ -26,6 +29,8 @@
   let { app, onSwitchVault }: { app: TesseraApp; onSwitchVault: () => void } = $props();
   const ws = app.workspace;
   const mobile = app.platform.isMobile;
+  /** Obsidian's phone layout (tablets keep the older mobile layout). */
+  const phone = $derived(phoneLayout(mobile));
   if (mobile) ws.leftOpen = false;
 
   /** Backlinks to and properties of the active note, for the status bar (as Obsidian's). */
@@ -187,6 +192,7 @@
       <div class="workspace-split mod-vertical mod-root">
         {#if mobile}
           <div class="workspace-tabs mod-top mod-active mobile-main">
+            {#if !phone}
             <div class="view-header mobile-top-bar">
               <button class="clickable-icon" aria-label="Open sidebar" onclick={() => (ws.leftOpen = true)}><Icon name="menu" /></button>
               <div class="view-header-title">{ws.activeLeaf?.title ?? ""}</div>
@@ -196,8 +202,10 @@
               <button class="clickable-icon" aria-label="Links and outline" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
               <button class="clickable-icon" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             </div>
+            {/if}
             <TabGroupView {app} group={ws.activeGroup} mobile />
             <MobileToolbar {app} />
+            {#if phone}<MobileNavbar {app} {onSwitchVault} />{/if}
           </div>
         {:else}
           <SplitView {app} node={ws.root} />
@@ -246,6 +254,7 @@
 {#if app.recoveryOpen !== false}<FileRecoveryModal {app} initialPath={app.recoveryOpen} onClose={() => (app.recoveryOpen = false)} />{/if}
 {#if app.historyFile}<VersionHistoryModal {app} file={app.historyFile} onClose={() => (app.historyFile = null)} />{/if}
 {#if app.deletedOpen}<DeletedFilesModal {app} onClose={() => (app.deletedOpen = false)} />{/if}
+{#if app.tabSwitcherOpen}<MobileTabSwitcher {app} />{/if}
 <Menu {app} />
 <SettingsModal {app} />
 <!-- After the settings, so that a confirmation asked from there shows on top. -->

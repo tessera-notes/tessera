@@ -20,6 +20,7 @@ import {
   removeBookmarks,
   renameInBookmarks,
 } from "@tessera-notes/core";
+import { BackStack } from "./back-stack";
 import { IdbMetadataStore } from "./cache/idb-store";
 import { IdbSnapshotStore } from "./cache/idb-snapshots";
 import { parseManyInWorker } from "./cache/worker-parser";
@@ -108,6 +109,10 @@ export class TesseraApp {
   deletedOpen = $state(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
+  /** What Android's back button closes, most recent first. */
+  readonly backStack = new BackStack();
+  /** The phone tab switcher is open. */
+  tabSwitcherOpen = $state(false);
   /** A generic pick-one prompt (templates, merge target...). */
   suggest = $state.raw<SuggestRequest | null>(null);
   /** The search pane's query. */

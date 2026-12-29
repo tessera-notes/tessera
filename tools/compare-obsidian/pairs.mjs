@@ -289,7 +289,8 @@ export const SCREENS = [
 const phoneOpen = (name) => async (page, app) => {
   if (app === "obsidian") await page.evaluate((n) => window.app.workspace.openLinkText(n, ""), name);
   else {
-    await page.keyboard.press("Control+o");
+    await page.click(".mobile-navbar [aria-label='Open quick switcher']").catch(() => page.keyboard.press("Control+o"));
+    await page.waitForSelector(".prompt-input");
     await page.keyboard.type(name);
     await page.waitForTimeout(300);
     await page.keyboard.press("Enter");
@@ -307,6 +308,10 @@ const phoneDrawer = (side) => async (page, app) => {
 const NAV = [
   ["navbar", ".mobile-navbar", ".mobile-navbar"],
   ["navbar action", ".mobile-navbar-action", ".mobile-navbar-action"],
+  ["navbar button", ".mobile-navbar-action-back .clickable-icon", ".mobile-navbar-action-back .clickable-icon"],
+  ["tabs number", ".mobile-navbar-tabs-number", ".mobile-navbar-tabs-number"],
+  ["header sidebar button", ".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left", ".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left"],
+  ["header actions", ".mod-root .workspace-leaf.mod-active .view-header .view-actions", ".mod-root .workspace-leaf.mod-active .view-header .view-actions"],
 ];
 
 export const PHONE_SCREENS = [
@@ -316,13 +321,31 @@ export const PHONE_SCREENS = [
     setup: phoneOpen("Welcome"),
     pairs: [
       ...NAV,
-      ["header", ".mod-root .workspace-leaf.mod-active .view-header", ".mod-root .workspace-leaf.mod-active .view-header, .mobile-top-bar"],
-      ["header left button", ".mod-root .workspace-leaf.mod-active .view-header .clickable-icon", ".mobile-top-bar .clickable-icon, .mod-root .workspace-leaf.mod-active .view-header .clickable-icon"],
+      ["header", ".mod-root .workspace-leaf.mod-active .view-header", ".mod-root .workspace-leaf.mod-active .view-header"],
       ["inline title", ".mod-root .workspace-leaf.mod-active .inline-title", ".mod-root .workspace-leaf.mod-active .inline-title"],
       ["properties", ".mod-root .workspace-leaf.mod-active .metadata-container", ".mod-root .workspace-leaf.mod-active .metadata-container"],
       ["h1 line", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1"],
       ["callout", ".mod-root .workspace-leaf.mod-active .callout", ".mod-root .workspace-leaf.mod-active .callout"],
     ],
+  },
+  {
+    name: "tab-switcher",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      await page.click(".mobile-navbar-action-tabs .clickable-icon");
+      await page.waitForTimeout(800);
+    },
+    pairs: [],
+  },
+  {
+    name: "new-tab",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      if (app === "obsidian") await page.evaluate(() => window.app.workspace.getLeaf("tab"));
+      else await page.click(".mobile-navbar [aria-label='New tab']");
+      await page.waitForTimeout(800);
+    },
+    pairs: [["empty action", ".empty-state-action", ".empty-state-action"]],
   },
   {
     name: "left-drawer",
