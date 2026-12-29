@@ -80,4 +80,18 @@ describe("phone main screen", () => {
     const actions = await win.$$eval(".mod-root .workspace-leaf.mod-active .empty-state-action", (els) => els.map((e) => e.textContent?.trim()));
     expect(actions).toEqual(["New note", "Go to file"]);
   });
+
+  test("editing shows the toolbar pill in Obsidian's order; its buttons run their commands; the header steps aside", async () => {
+    await openNote("Alpha");
+    const leaf = ".mod-root .workspace-leaf.mod-active";
+    await win.click(`${leaf} .cm-line:has-text('Alpha')`);
+    await win.waitForSelector(".mobile-toolbar .mobile-toolbar-options-list-container.mod-raised");
+    const ids = await win.$$eval(".mobile-toolbar .mobile-toolbar-option[data-command]", (els) => els.slice(0, 7).map((e) => e.getAttribute("data-command")));
+    expect(ids).toEqual(["editor:undo", "editor:redo", "editor:insert-wikilink", "editor:insert-tag", "editor:toggle-bold", "editor:toggle-italics", "editor:toggle-strikethrough"]);
+    await win.waitForSelector(`${leaf} .view-header`, { state: "hidden" });
+    await win.keyboard.press("End");
+    await win.keyboard.press("Shift+Home");
+    await win.click(".mobile-toolbar [data-command='editor:toggle-bold']");
+    await expect.poll(() => fsp.readFile(path.join(vault, "Alpha.md"), "utf8"), { timeout: 5000 }).toContain("**");
+  });
 });

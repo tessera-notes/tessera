@@ -52,14 +52,22 @@ let a = await electron.launch({ executablePath: "/usr/bin/electron43", args: ["/
 let page = await a.firstWindow();
 await page.waitForTimeout(4000);
 for (const p of a.windows()) if ((await p.title()).includes(" - ")) page = p;
+// COMPARE_DEVICE=phone: Obsidian's phone mode, which changes some values.
+const PHONE = process.env["COMPARE_DEVICE"] === "phone";
+if (PHONE) {
+  await page.setViewportSize({ width: 412, height: 915 });
+  await page.evaluate(() => window.app.emulateMobile(true));
+  await page.waitForTimeout(2500);
+}
 const obs = await read(page);
 await a.close();
 
 const tvault = path.join(tmp, "tvault");
 fs.cpSync(path.join(HERE, "sample-vault"), tvault, { recursive: true });
-a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env: { ...process.env, TESSERA_OPEN_VAULT: tvault, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "ud-")) } });
+a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env: { ...process.env, TESSERA_OPEN_VAULT: tvault, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "ud-")), ...(PHONE ? { TESSERA_EMULATE_MOBILE: "1" } : {}) } });
 page = await a.firstWindow();
-await page.waitForSelector(".nav-files-container");
+if (PHONE) await page.setViewportSize({ width: 412, height: 915 });
+await page.waitForSelector(".workspace", { state: "attached" });
 const tes = await read(page);
 await a.close();
 
@@ -76,7 +84,8 @@ for (const mode of ["dark", "light"]) {
   }
 }
 lines.splice(2, 0, `${n} differences over ${names.length} variables.`, "");
-fs.writeFileSync(path.join(OUT, "variables.md"), lines.join("\n") + "\n");
-fs.writeFileSync(path.join(OUT, "obsidian-variables.json"), JSON.stringify(obs, null, 1));
+const pre = PHONE ? "phone-" : "";
+fs.writeFileSync(path.join(OUT, `${pre}variables.md`), lines.join("\n") + "\n");
+fs.writeFileSync(path.join(OUT, `${pre}obsidian-variables.json`), JSON.stringify(obs, null, 1));
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`variables: ${path.join(OUT, "variables.md")} (${n} differences)`);
+console.log(`variables: ${path.join(OUT, `${pre}variables.md`)} (${n} differences)`);

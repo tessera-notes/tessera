@@ -2629,3 +2629,68 @@ body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* The editing toolbar on phones: a floating pill above the keyboard. */
+.is-phone .mobile-toolbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 7px;
+  z-index: 11;
+  height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.is-phone .mobile-toolbar-options-container {
+  margin: 0 8px;
+  overflow: visible;
+}
+.is-phone .mobile-toolbar-options-list-container {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  overflow: hidden;
+}
+.is-phone .mobile-toolbar-options-list {
+  display: flex;
+  height: 100%;
+  padding: 0 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.is-phone .mobile-toolbar-option.clickable-icon {
+  min-width: 38px;
+  height: 44px;
+  color: var(--text-normal);
+}
+/* While editing, the floating header steps aside, as Obsidian's. */
+body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
+  display: none;
+}
+/* Phone note: properties in a rounded card, Obsidian's spacing. */
+.is-phone .metadata-container {
+  left: 0;
+  padding: 0;
+}
+.is-phone .metadata-content {
+  margin: 0 -12px;
+  padding: 8px 12px;
+  border-radius: 24px;
+  background: var(--background-primary-alt);
+}
+.is-phone .metadata-property {
+  min-height: 36px;
+}
+.is-phone .metadata-container .metadata-add-button {
+  border-radius: 44px;
+  font-size: 14px;
+  font-weight: var(--font-medium);
+}
+.is-phone .inline-title {
+  padding-top: 0.5em;
+}
