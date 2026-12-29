@@ -124,4 +124,19 @@ describe("phone main screen", () => {
     await swipe(408, 270);
     await win.waitForSelector(".workspace-drawer.mod-right");
   });
+
+  test("settings: a list of sections, each opening its own page with a back button", async () => {
+    await openNote("Alpha");
+    await win.click(".mobile-navbar [aria-label='Menu']");
+    await win.click(".menu-item:has-text('Settings')");
+    await win.waitForSelector(".modal.mod-settings");
+    expect(await win.textContent(".modal.mod-settings .settings-phone-title")).toBe("Settings");
+    expect(await win.isVisible(".modal.mod-settings .vertical-tab-content-container")).toBe(false);
+    await win.click(".modal.mod-settings .vertical-tab-nav-item:has-text('Appearance')");
+    await win.waitForSelector(".modal.mod-settings .setting-item:has-text('Base color scheme')");
+    expect(await win.textContent(".modal.mod-settings .settings-phone-title")).toBe("Appearance");
+    await win.click(".modal.mod-settings [aria-label='Back']");
+    await win.waitForSelector(".modal.mod-settings .vertical-tab-nav-item:has-text('Appearance')");
+    expect(await win.isVisible(".modal.mod-settings .vertical-tab-content-container")).toBe(false);
+  });
 });

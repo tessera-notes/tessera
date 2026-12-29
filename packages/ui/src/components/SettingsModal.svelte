@@ -1,10 +1,23 @@
 <script lang="ts">
+  import { phoneLayout } from "../screen.svelte";
   import type { TesseraApp } from "../app.svelte";
   import Icon from "./Icon.svelte";
   import SyncSettings from "./SyncSettings.svelte";
 
   let { app }: { app: TesseraApp } = $props();
   let tab = $state<string>("editor");
+  /** Phones show the list of sections first, then one section as its own page (as Obsidian). */
+  const phone = $derived(phoneLayout(app.platform.isMobile));
+  let phonePage = $state(false);
+  const open = (id: string) => {
+    tab = id;
+    phonePage = true;
+  };
+  // Android back: from a page to the list, then closes settings.
+  $effect(() => {
+    if (!app.settingsOpen || !phone || !phonePage) return;
+    return app.backStack.push(() => (phonePage = false));
+  });
 
   const CORE_PLUGINS: [string, string, string][] = [
     ["backlink", "Backlinks", "Show links to the current note in the sidebar."],
@@ -37,6 +50,7 @@
     "daily-notes": "calendar-days", templates: "files", "zk-prefixer": "file-plus", "file-recovery": "history",
   };
   const PLUGIN_TABS: [string, string][] = [["daily-notes", "Daily notes"], ["templates", "Templates"], ["zk-prefixer", "Unique note creator"], ["file-recovery", "File recovery"]];
+  const pageTitle = $derived([...MAIN_TABS, ...PLUGIN_TABS].find(([id]) => id === tab)?.[1] ?? "Settings");
 
   let themeList = $state<string[]>([]);
   let snippetList = $state<string[]>([]);
@@ -51,6 +65,7 @@
   $effect(() => {
     if (app.settingsOpen && app.settingsTab) {
       tab = app.settingsTab;
+      phonePage = true;
       app.settingsTab = null;
     }
   });
@@ -95,6 +110,7 @@
 
   function close() {
     app.settingsOpen = false;
+    phonePage = false;
   }
 </script>
 
@@ -103,14 +119,20 @@
 {#if app.settingsOpen}
   <div class="modal-container mod-dim">
     <div class="modal-bg" role="presentation" onclick={close}></div>
-    <div class="modal mod-settings" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="modal mod-settings" class:mod-phone-page={phone && phonePage} role="dialog" aria-modal="true" aria-label="Settings">
       <button class="modal-close-button clickable-icon" aria-label="Close" onclick={close}><Icon name="x" /></button>
+      {#if phone}
+        <div class="settings-phone-header">
+          {#if phonePage}<button class="clickable-icon settings-phone-back" aria-label="Back" onclick={() => (phonePage = false)}><Icon name="chevron-left" /></button>{/if}
+          <div class="settings-phone-title">{phonePage ? pageTitle : "Settings"}</div>
+        </div>
+      {/if}
       <div class="vertical-tab-header">
         <div class="vertical-tab-header-group">
           <div class="vertical-tab-header-group-title">Options</div>
           {#each MAIN_TABS as [id, title] (id)}
             <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
-              onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}</div>
+              onclick={() => open(id)} onkeydown={(e) => e.key === "Enter" && open(id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}<div class="vertical-tab-nav-item-chevron"><Icon name="chevron-right" /></div></div>
           {/each}
         </div>
         <div class="vertical-tab-header-group">
@@ -118,7 +140,7 @@
           {#each PLUGIN_TABS as [id, title] (id)}
             {#if app.corePluginEnabled(id)}
               <div class="vertical-tab-nav-item" class:is-active={tab === id} role="tab" tabindex="0" aria-selected={tab === id}
-                onclick={() => (tab = id)} onkeydown={(e) => e.key === "Enter" && (tab = id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}</div>
+                onclick={() => open(id)} onkeydown={(e) => e.key === "Enter" && open(id)}><div class="vertical-tab-nav-item-icon"><Icon name={TAB_ICONS[id] ?? "settings"} /></div>{title}<div class="vertical-tab-nav-item-chevron"><Icon name="chevron-right" /></div></div>
             {/if}
           {/each}
         </div>

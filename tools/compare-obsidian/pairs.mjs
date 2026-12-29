@@ -381,6 +381,18 @@ export const PHONE_SCREENS = [
     ],
   },
   {
+    name: "menu",
+    setup: async (page, app) => {
+      await phoneDrawer("left")(page, app);
+      await page.click(".workspace-drawer.mod-left .nav-file-title:has-text('Welcome')", { button: "right" });
+      await page.waitForTimeout(800);
+    },
+    pairs: [
+      ["menu", ".menu", ".menu"],
+      ["menu item", ".menu-item", ".menu-item"],
+    ],
+  },
+  {
     name: "settings",
     setup: async (page, app) => {
       await phoneOpen("Welcome")(page, app);

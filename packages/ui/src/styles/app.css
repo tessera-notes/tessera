@@ -2815,3 +2815,207 @@ body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
 .is-phone .workspace-drawer-tab-menu.clickable-icon {
   color: var(--text-muted);
 }
+
+/* Phone prompts: a sheet from the top bar down, search field at the bottom. */
+.is-phone .modal-container:has(> .prompt) {
+  padding-top: 0;
+  align-items: flex-end;
+}
+.is-phone .prompt {
+  width: 100%;
+  max-height: none;
+  height: calc(100% - 115px);
+  box-sizing: border-box;
+  padding-bottom: 34px;
+  border: none;
+  border-radius: 30px 30px 0 0;
+  background: color-mix(in srgb, var(--background-secondary) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.is-phone .prompt-results {
+  order: 1;
+  flex: 1;
+  padding: 12px;
+}
+.is-phone .prompt-input-container {
+  order: 2;
+  margin: 0 8px 8px;
+  border-radius: 44px;
+  background: var(--background-modifier-form-field);
+}
+.is-phone .prompt-instructions {
+  display: none;
+}
+.is-phone .prompt .prompt-input {
+  height: 52px;
+  padding: 16px 48px 16px 16px;
+  border-radius: 44px;
+  background: transparent;
+  font-size: 16px;
+}
+.is-phone .suggestion-item {
+  padding: 8px 12px;
+  border-radius: 24px;
+  margin-bottom: 0;
+}
+
+/* Phone menus: a bottom sheet with a handle; actions grouped in cards. */
+.is-phone .menu-backdrop {
+  background: var(--background-modifier-cover);
+}
+.is-phone .menu {
+  left: 0 !important;
+  right: 0;
+  top: auto !important;
+  bottom: 0;
+  width: 100%;
+  max-height: 70vh;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 24px 16px 34px;
+  border: none;
+  border-radius: 40px 40px 0 0;
+  background: color-mix(in srgb, var(--background-secondary) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.is-phone .menu::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  width: 64px;
+  height: 4px;
+  margin-left: -32px;
+  border-radius: 4px;
+  background: var(--text-faint);
+}
+.is-phone .menu-item {
+  padding: 12px 16px;
+  font-size: 16px;
+  line-height: var(--line-height-tight);
+  color: var(--text-normal);
+  background: var(--interactive-normal);
+  border-radius: 0;
+}
+.is-phone .menu-item:first-child,
+.is-phone .menu-separator + .menu-item {
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+}
+.is-phone .menu-item:last-child,
+.is-phone .menu-item:has(+ .menu-separator) {
+  border-bottom-left-radius: 20px;
+  border-bottom-right-radius: 20px;
+}
+.is-phone .menu-separator {
+  margin: 8px 0;
+  border: none;
+}
+
+/* Phone settings, as Obsidian's: a sheet listing sections in cards; a
+   section opens as its own page with a back button. */
+.vertical-tab-nav-item-chevron {
+  display: none;
+}
+.is-phone .modal.mod-settings {
+  width: 100%;
+  max-width: none;
+  height: calc(100% - 80px);
+  margin-top: 80px;
+  flex-direction: column;
+  border: none;
+  border-radius: 40px 40px 0 0;
+  background: var(--background-secondary);
+}
+.is-phone .modal-container:has(> .modal.mod-settings) {
+  align-items: flex-end;
+}
+.settings-phone-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  flex: none;
+}
+.settings-phone-title {
+  font-weight: var(--font-semibold);
+}
+.settings-phone-back.clickable-icon {
+  position: absolute;
+  left: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+}
+.is-phone .modal.mod-settings > .modal-close-button {
+  top: 10px;
+  right: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.is-phone .modal.mod-settings .vertical-tab-header {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 16px 34px;
+  flex: 1;
+}
+.is-phone .modal.mod-settings .vertical-tab-content-container {
+  display: none;
+}
+.is-phone .modal.mod-settings.mod-phone-page .vertical-tab-header {
+  display: none;
+}
+.is-phone .modal.mod-settings.mod-phone-page .vertical-tab-content-container {
+  display: block;
+  padding: 0 16px 34px;
+}
+.is-phone .vertical-tab-header-group-title {
+  padding: 16px 16px 12px;
+  font-size: 16px;
+  color: var(--text-muted);
+}
+.is-phone .vertical-tab-header-group + .vertical-tab-header-group {
+  margin-top: 8px;
+}
+.is-phone .vertical-tab-nav-item {
+  position: relative;
+  height: 52px;
+  padding: 0 20px;
+  margin: 0;
+  gap: 12px;
+  border-radius: 0;
+  background: var(--interactive-normal);
+  font-size: 14.992px;
+}
+.is-phone .vertical-tab-nav-item.is-active {
+  background: var(--interactive-normal);
+}
+.is-phone .vertical-tab-header-group-title + .vertical-tab-nav-item {
+  border-top-left-radius: 24px;
+  border-top-right-radius: 24px;
+}
+.is-phone .vertical-tab-nav-item:last-child {
+  border-bottom-left-radius: 24px;
+  border-bottom-right-radius: 24px;
+}
+.is-phone .vertical-tab-nav-item + .vertical-tab-nav-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 52px;
+  right: 20px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.is-phone .vertical-tab-nav-item-chevron {
+  display: flex;
+  margin-left: auto;
+  color: var(--text-faint);
+}
