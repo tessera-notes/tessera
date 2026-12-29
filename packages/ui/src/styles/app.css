@@ -2665,7 +2665,8 @@ body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"
   position: fixed;
   left: 0;
   right: 0;
-  bottom: 7px;
+  /* Above the navigation bar when the keyboard is closed. */
+  bottom: calc(var(--tessera-inset-bottom, 0px) + 7px);
   z-index: 11;
   height: 44px;
   padding: 0;
@@ -3362,7 +3363,13 @@ body.mod-native-ui {
    card (12 px wider each side) is not clipped, as in Obsidian. */
 .is-phone .markdown-source-view-wrapper .cm-scroller {
   margin: 0 -12px;
-  padding: 0 12px;
+  /* Sides only: keep the editor's 50vh bottom space (markdown.css). */
+  padding-left: 12px;
+  padding-right: 12px;
+}
+/* The reading view's end scrolls clear of the bottom bar. */
+.is-phone .markdown-preview-view {
+  padding-bottom: calc(var(--tessera-inset-bottom, 0px) + 120px);
 }
 .is-phone .metadata-properties-heading {
   padding-left: 0;

@@ -1,23 +1,20 @@
-// Swiping in from a screen edge opens a drawer on phones, as in Obsidian.
+// Swiping sideways on the note opens a drawer on phones, as in Obsidian: from
+// anywhere, not only the screen edge (Android's back gesture owns the edges).
 
-/** How close to an edge a swipe must start, and how far it must travel. */
-const EDGE = 24;
+/** How far a swipe must travel sideways. */
 const DISTANCE = 48;
 
 /** Which drawer a swipe opens, or null. `scrollable`: the swipe started
  * inside something that scrolls sideways (a table, a code block). */
-export function edgeSwipe(
+export function drawerSwipe(
   start: { x: number; y: number; scrollable: boolean },
   now: { x: number; y: number },
-  screenWidth: number,
 ): "left" | "right" | null {
   if (start.scrollable) return null;
   const dx = now.x - start.x;
   const dy = now.y - start.y;
   if (Math.abs(dx) < DISTANCE || Math.abs(dx) < Math.abs(dy) * 2) return null;
-  if (start.x <= EDGE && dx > 0) return "left";
-  if (start.x >= screenWidth - EDGE && dx < 0) return "right";
-  return null;
+  return dx > 0 ? "left" : "right";
 }
 
 /** Whether an element (or an ancestor) scrolls sideways. */

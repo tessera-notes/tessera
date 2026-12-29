@@ -14,6 +14,11 @@
     tab = id;
     phonePage = true;
   };
+  // Android back: settings itself, below its section page.
+  $effect(() => {
+    if (!app.settingsOpen || !app.platform.isMobile) return;
+    return app.backStack.push(close);
+  });
   // Android back: from a page to the list, then closes settings.
   $effect(() => {
     if (!app.settingsOpen || !phone || !phonePage) return;

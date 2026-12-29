@@ -196,4 +196,23 @@ describe("phone main screen", () => {
     await win.mouse.click(395, 450);
     await win.waitForSelector(".mod-left-split", { state: "detached" });
   });
+
+  test("a sideways swipe from the middle of the note opens a drawer too, but not with a menu open", async () => {
+    await openNote("Alpha");
+    const swipe = async (from: number, to: number) => {
+      await win.mouse.move(from, 500);
+      await win.mouse.down();
+      await win.mouse.move((from + to) / 2, 502, { steps: 4 });
+      await win.mouse.move(to, 505, { steps: 4 });
+      await win.mouse.up();
+    };
+    await win.click(".mod-root .workspace-leaf.mod-active .view-header [aria-label='More options']");
+    await win.waitForSelector(".menu");
+    await swipe(120, 300);
+    expect(await win.$(".workspace-drawer.mod-left")).toBeNull();
+    await win.keyboard.press("Escape");
+    await win.waitForSelector(".menu", { state: "detached" });
+    await swipe(120, 300);
+    await win.waitForSelector(".workspace-drawer.mod-left");
+  });
 });

@@ -121,4 +121,71 @@ describe("phone, native interface", () => {
     await win.click(`${leaf} .view-header [aria-label='Toggle right sidebar']`);
     await win.waitForSelector(".mod-right-split");
   });
+
+  test("Android back closes the open menu first, and leaves the note alone", async () => {
+    await openNote("Alpha");
+    await openNote("Bravo");
+    await win.click(`${LEAF} .view-header [aria-label='More options']`);
+    await win.waitForSelector(".menu");
+    expect(await win.evaluate(() => (window as unknown as { tesseraBack: () => boolean }).tesseraBack())).toBe(true);
+    await win.waitForSelector(".menu", { state: "detached" });
+    expect(await win.textContent(`${LEAF} .inline-title`)).toBe("Bravo");
+  });
+
+  test("Android back closes a confirmation before anything else", async () => {
+    await openNote("Alpha");
+    await win.click(`${LEAF} .view-header [aria-label='More options']`);
+    await win.click(".menu-item:has-text('Delete file')");
+    await win.waitForSelector(".modal-container .mod-confirm, .modal-container button:has-text('Delete')");
+    expect(await win.evaluate(() => (window as unknown as { tesseraBack: () => boolean }).tesseraBack())).toBe(true);
+    await win.waitForSelector(".modal-container button:has-text('Delete')", { state: "detached" });
+  });
+
+  test("settings opened from the drawer: back closes settings, and the drawer is already closed", async () => {
+    await openNote("Alpha");
+    await win.click(`${LEAF} .view-header [aria-label='Toggle left sidebar']`);
+    await win.click(".workspace-drawer.mod-left .workspace-drawer-tab-bar [aria-label='Settings']");
+    await win.waitForSelector(".modal.mod-settings");
+    expect(await win.$(".mod-left-split")).toBeNull();
+    expect(await win.evaluate(() => (window as unknown as { tesseraBack: () => boolean }).tesseraBack())).toBe(true);
+    await win.waitForSelector(".modal.mod-settings", { state: "detached" });
+  });
+
+  test("the end of a long note scrolls clear of the bottom bar, editing and reading", async () => {
+    const lines = Array.from({ length: 80 }, (_, i) => `Line ${i + 1}`).join("\n\n");
+    await fsp.writeFile(path.join(vault, "Long.md"), `${lines}\n\nThe last line\n`);
+    await openNote("Long");
+    const clear = async (scroller: string, last: string) => {
+      await win.evaluate((s) => { const el = document.querySelector(s)!; el.scrollTop = el.scrollHeight; }, scroller);
+      await win.waitForTimeout(300);
+      const end = (await win.locator(last).last().boundingBox())!;
+      const bar = (await win.locator(".mobile-navbar-pill").boundingBox())!;
+      return end.y + end.height <= bar.y;
+    };
+    expect(await clear(`${LEAF} .view-content`, `${LEAF} .cm-line:has-text('The last line')`)).toBe(true);
+    await win.click(`${LEAF} .view-header [aria-label='More options']`);
+    await win.click(".menu-item:has-text('Read')");
+    await win.waitForSelector(`${LEAF} .markdown-preview-view p:has-text('The last line')`);
+    expect(await clear(`${LEAF} .view-content`, `${LEAF} .markdown-preview-view p:has-text('The last line')`)).toBe(true);
+  });
+
+  test("a tablet stays a tablet while the keyboard shrinks the window", async () => {
+    await win.setViewportSize({ width: 800, height: 1280 });
+    await win.waitForFunction(() => !document.body.classList.contains("is-phone"));
+    await win.setViewportSize({ width: 800, height: 520 });
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => document.body.classList.contains("is-phone"))).toBe(false);
+  });
+
+  test("closing the keyboard lets go of the editor, so the header and bottom bar come back", async () => {
+    await openNote("Alpha");
+    await win.click(`${LEAF} .cm-content`);
+    await win.setViewportSize({ width: 412, height: 560 });
+    await win.waitForFunction(() => document.body.classList.contains("is-keyboard-open"));
+    expect(await win.isVisible(".mobile-navbar")).toBe(false);
+    await win.setViewportSize({ width: 412, height: 915 });
+    await win.waitForFunction(() => !document.body.classList.contains("is-keyboard-open"));
+    await win.waitForSelector(".mobile-navbar", { state: "visible" });
+    expect(await win.isVisible(`${LEAF} .view-header [aria-label='Toggle left sidebar']`)).toBe(true);
+  });
 });

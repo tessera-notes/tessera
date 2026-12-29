@@ -56,6 +56,10 @@ function start(secretStore: SecretStore | undefined, appVersion: string, frameSt
   startTessera(document.getElementById("app")!, {
     // Dev only: TESSERA_EMULATE_MOBILE=1 renders the phone layout, for comparing with Obsidian's phone mode.
     isMobile: !!env("TESSERA_EMULATE_MOBILE"),
+    // Dev phone mode: Android's back button, pressed from tests as window.tesseraBack().
+    onBackButton: env("TESSERA_EMULATE_MOBILE")
+      ? (cb: () => boolean) => void ((window as unknown as { tesseraBack: () => boolean }).tesseraBack = cb)
+      : undefined,
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
     os: env("TESSERA_EMULATE_MOBILE") ? "android" : "linux",

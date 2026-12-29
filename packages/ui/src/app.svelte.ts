@@ -297,6 +297,25 @@ export class TesseraApp {
     setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), ms);
   }
 
+  /** Android back: close the topmost open thing (menus and dialogs first,
+   * then what is on the back stack: settings pages, the tab switcher,
+   * drawers), else go back in the note history. False when nothing was left. */
+  handleBack(): boolean {
+    if (this.menu) return (this.menu = null), true;
+    if (this.confirmRequest) return this.confirmRequest.resolve(false), true;
+    if (this.suggest) return (this.suggest = null), true;
+    if (this.historyFile) return (this.historyFile = null), true;
+    if (this.recoveryOpen !== false) return (this.recoveryOpen = false), true;
+    if (this.deletedOpen) return (this.deletedOpen = false), true;
+    if (this.prompt) return (this.prompt = null), true;
+    if (this.backStack.handle()) return true;
+    if (this.settingsOpen) return (this.settingsOpen = false), true;
+    if (this.workspace.leftOpen && this.platform.isMobile) return (this.workspace.leftOpen = false), true;
+    if (this.workspace.rightOpen && this.platform.isMobile) return (this.workspace.rightOpen = false), true;
+    if (this.workspace.canGo(-1)) return void this.workspace.go(-1), true;
+    return false;
+  }
+
   confirm(
     title: string,
     message: string,

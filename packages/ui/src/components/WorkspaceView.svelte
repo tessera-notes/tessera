@@ -22,7 +22,7 @@
   import DrawerTabBar from "./DrawerTabBar.svelte";
   import { nativeUi } from "../native-ui.svelte";
   import { TFile, TFolder } from "@tessera-notes/core";
-  import { edgeSwipe, inSideScroller } from "../gestures";
+  import { drawerSwipe, inSideScroller } from "../gestures";
   import MobileTabSwitcher from "./MobileTabSwitcher.svelte";
   import { phoneLayout } from "../screen.svelte";
   import Notices from "./Notices.svelte";
@@ -55,28 +55,42 @@
     return `${files} ${files === 1 ? "file" : "files"}, ${folders} ${folders === 1 ? "folder" : "folders"}`;
   });
 
-  // Swiping in from a screen edge opens a drawer on phones.
+  // Swiping sideways on the note opens a drawer on phones, as in Obsidian.
+  // Touch events keep arriving after the page starts scrolling (pointer
+  // events are cancelled then); the mouse stands in for touch in the desktop
+  // phone mode.
   $effect(() => {
     if (!phone) return;
     let start: { x: number; y: number; scrollable: boolean } | null = null;
-    const down = (e: PointerEvent) => {
-      start = ws.leftOpen || ws.rightOpen ? null : { x: e.clientX, y: e.clientY, scrollable: inSideScroller(e.target as Element) };
+    const overlayOpen = () =>
+      !!(app.prompt || app.settingsOpen || app.menu || app.tabSwitcherOpen || app.confirmRequest || app.suggest ||
+        app.historyFile || app.recoveryOpen !== false || app.deletedOpen);
+    const begin = (x: number, y: number, target: EventTarget | null) => {
+      const el = target instanceof Element ? target : null;
+      const selecting = !!window.getSelection()?.toString();
+      start = ws.leftOpen || ws.rightOpen || overlayOpen() || selecting || !el?.closest(".mod-root")
+        ? null
+        : { x, y, scrollable: inSideScroller(el) };
     };
-    const move = (e: PointerEvent) => {
+    const track = (x: number, y: number) => {
       if (!start) return;
-      const side = edgeSwipe(start, { x: e.clientX, y: e.clientY }, window.innerWidth);
+      const side = drawerSwipe(start, { x, y });
       if (side === "left") ws.leftOpen = true;
       else if (side === "right") ws.rightOpen = true;
       if (side) start = null;
     };
-    const up = () => (start = null);
-    window.addEventListener("pointerdown", down, true);
-    window.addEventListener("pointermove", move, true);
-    window.addEventListener("pointerup", up, true);
+    const end = () => (start = null);
+    const touchStart = (e: TouchEvent) => e.touches.length === 1 ? begin(e.touches[0]!.clientX, e.touches[0]!.clientY, e.target) : end();
+    const touchMove = (e: TouchEvent) => e.touches[0] && track(e.touches[0].clientX, e.touches[0].clientY);
+    const mouseDown = (e: PointerEvent) => e.pointerType === "mouse" && begin(e.clientX, e.clientY, e.target);
+    const mouseMove = (e: PointerEvent) => e.pointerType === "mouse" && track(e.clientX, e.clientY);
+    const listen = [
+      ["touchstart", touchStart], ["touchmove", touchMove], ["touchend", end], ["touchcancel", end],
+      ["pointerdown", mouseDown], ["pointermove", mouseMove], ["pointerup", end],
+    ] as const;
+    for (const [name, fn] of listen) window.addEventListener(name, fn as EventListener, { capture: true, passive: true });
     return () => {
-      window.removeEventListener("pointerdown", down, true);
-      window.removeEventListener("pointermove", move, true);
-      window.removeEventListener("pointerup", up, true);
+      for (const [name, fn] of listen) window.removeEventListener(name, fn as EventListener, { capture: true });
     };
   });
 
@@ -243,7 +257,7 @@
           {/if}
           {#if phone}
             <DrawerTabBar {app} tabs={LEFT_TABS} active={ws.leftTab} onSelect={(id) => (ws.leftTab = id as typeof ws.leftTab)}
-              onSettings={native ? () => (app.settingsOpen = true) : undefined}
+              onSettings={native ? () => { ws.leftOpen = false; app.settingsOpen = true; } : undefined}
               more={[
                 ...(native ? [{ title: "Command palette", icon: "terminal", action: () => { ws.leftOpen = false; app.prompt = "palette"; } }] : []),
                 { title: "New note", icon: "square-pen", action: () => { ws.leftOpen = false; void app.createNewNote(); } },
@@ -264,7 +278,7 @@
                 <div class="workspace-drawer-header-info">{vaultInfo}</div>
               </div>
               <SyncStatus {app} />
-              <button class="clickable-icon workspace-drawer-header-icon mod-raised" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
+              <button class="clickable-icon workspace-drawer-header-icon mod-raised" aria-label="Settings" onclick={() => { ws.leftOpen = false; app.settingsOpen = true; }}><Icon name="settings" /></button>
             </div>
           {/if}
           {#if !mobile}
