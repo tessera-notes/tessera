@@ -7,8 +7,9 @@
   import OutlinePane from "./OutlinePane.svelte";
   import PropertiesPane from "./PropertiesPane.svelte";
   import TagsPane from "./TagsPane.svelte";
+  import DrawerTabBar from "./DrawerTabBar.svelte";
 
-  let { app, onSearch }: { app: TesseraApp; onSearch: (q: string) => void } = $props();
+  let { app, onSearch, phone = false }: { app: TesseraApp; onSearch: (q: string) => void; phone?: boolean } = $props();
   const ws = app.workspace;
   const tabs = [
     { id: "backlinks", icon: "arrow-down-to-dot", label: "Backlinks" },
@@ -28,7 +29,7 @@
   };
 </script>
 
-<div class="workspace-split mod-horizontal mod-sidedock mod-right-split">
+<div class="workspace-split mod-horizontal mod-sidedock mod-right-split" class:workspace-drawer={phone} class:mod-right={phone}>
   <div class="workspace-tabs mod-top">
     <div class="workspace-tab-header-container sidebar-tab-header">
       {#each tabs.filter((t) => app.corePluginEnabled(enabled[t.id]!)) as t (t.id)}
@@ -47,5 +48,8 @@
         {:else}<OutlinePane {app} />{/if}
       </div>
     </div>
+    {#if phone}
+      <DrawerTabBar {app} tabs={tabs.filter((t) => app.corePluginEnabled(enabled[t.id]!))} active={ws.rightTab} onSelect={(id) => (ws.rightTab = id as typeof ws.rightTab)} />
+    {/if}
   </div>
 </div>

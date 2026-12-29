@@ -94,4 +94,34 @@ describe("phone main screen", () => {
     await win.click(".mobile-toolbar [data-command='editor:toggle-bold']");
     await expect.poll(() => fsp.readFile(path.join(vault, "Alpha.md"), "utf8"), { timeout: 5000 }).toContain("**");
   });
+
+  test("the left drawer: file list, a view switcher pill, and the vault footer", async () => {
+    await openNote("Alpha");
+    await win.click(".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left");
+    await win.waitForSelector(".workspace-drawer.mod-left .nav-file-title");
+    expect(await win.textContent(".workspace-drawer.mod-left .workspace-drawer-tab-select")).toContain("Files");
+    expect(await win.textContent(".workspace-drawer.mod-left .workspace-drawer-header-info")).toBe("2 files, 0 folders");
+    await win.click(".workspace-drawer.mod-left .workspace-drawer-tab-select");
+    await win.click(".menu-item:has-text('Search')");
+    await win.waitForSelector(".workspace-drawer.mod-left [data-type=search]");
+    await win.click(".workspace-drawer.mod-left .workspace-drawer-header-icon[aria-label='Settings']");
+    await win.waitForSelector(".modal.mod-settings");
+  });
+
+  test("swiping in from the left edge opens the left drawer; from the right, the right one", async () => {
+    await openNote("Alpha");
+    const swipe = async (from: number, to: number) => {
+      await win.mouse.move(from, 450);
+      await win.mouse.down();
+      await win.mouse.move((from + to) / 2, 452, { steps: 4 });
+      await win.mouse.move(to, 455, { steps: 4 });
+      await win.mouse.up();
+    };
+    await swipe(4, 140);
+    await win.waitForSelector(".workspace-drawer.mod-left");
+    await win.mouse.click(395, 450); // the strip of note beside the drawer
+    await win.waitForSelector(".workspace-drawer.mod-left", { state: "detached" });
+    await swipe(408, 270);
+    await win.waitForSelector(".workspace-drawer.mod-right");
+  });
 });

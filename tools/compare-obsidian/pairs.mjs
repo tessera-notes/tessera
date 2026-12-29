@@ -301,7 +301,8 @@ const phoneOpen = (name) => async (page, app) => {
 const phoneDrawer = (side) => async (page, app) => {
   await phoneOpen("Welcome")(page, app);
   if (app === "obsidian") await page.evaluate((s) => (s === "left" ? window.app.workspace.leftSplit : window.app.workspace.rightSplit).expand(), side);
-  else await page.click(side === "left" ? "[aria-label='Open sidebar'], [aria-label='Toggle left sidebar']" : "[aria-label='Links and outline'], [aria-label='Toggle right sidebar']");
+  else if (side === "left") await page.click(".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left");
+  else await page.evaluate(() => document.querySelector(".mobile-navbar [aria-label='Menu']")?.click()).then(() => page.click(".menu-item:has-text('Links and outline')"));
   await page.waitForTimeout(800);
 };
 
@@ -351,8 +352,15 @@ export const PHONE_SCREENS = [
     name: "left-drawer",
     setup: phoneDrawer("left"),
     pairs: [
-      ["drawer", ".workspace-drawer.mod-left", ".workspace-drawer.mod-left, .mod-left-split"],
-      ["file row", ".workspace-drawer.mod-left .nav-file-title", ".workspace-drawer.mod-left .nav-file-title, .mod-left-split .nav-file-title"],
+      ["drawer", ".workspace-drawer.mod-left", ".workspace-drawer.mod-left"],
+      ["file row", ".workspace-drawer.mod-left .nav-file-title", ".workspace-drawer.mod-left .nav-file-title"],
+      ["folder row", ".workspace-drawer.mod-left .nav-folder-title", ".workspace-drawer.mod-left .nav-folder-title"],
+      ["tab select", ".workspace-drawer.mod-left .workspace-drawer-tab-select .workspace-tab-header-inner", ".workspace-drawer.mod-left .workspace-drawer-tab-select .workspace-tab-header-inner"],
+      ["tab menu", ".workspace-drawer.mod-left .workspace-drawer-tab-menu", ".workspace-drawer.mod-left .workspace-drawer-tab-menu"],
+      ["footer", ".workspace-drawer.mod-left .workspace-drawer-header", ".workspace-drawer.mod-left .workspace-drawer-header"],
+      ["vault name", ".workspace-drawer.mod-left .workspace-drawer-header-name-text", ".workspace-drawer.mod-left .workspace-drawer-header-name-text"],
+      ["vault info", ".workspace-drawer.mod-left .workspace-drawer-header-info", ".workspace-drawer.mod-left .workspace-drawer-header-info"],
+      ["settings button", ".workspace-drawer.mod-left .workspace-drawer-header-icon.mod-settings", ".workspace-drawer.mod-left .workspace-drawer-header-icon[aria-label='Settings']"],
     ],
   },
   {

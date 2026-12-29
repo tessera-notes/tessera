@@ -2694,3 +2694,124 @@ body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
 .is-phone .inline-title {
   padding-top: 0.5em;
 }
+
+/* Phone drawers, as Obsidian's: 66 px of the note stays visible, the view
+   switcher and the vault footer sit at the bottom. */
+.is-phone .workspace-drawer.mod-left-split,
+.is-phone .workspace-drawer.mod-right-split {
+  width: calc(100vw - 66px);
+  box-sizing: border-box;
+  padding: var(--phone-header-top) 0 34px;
+  background: var(--background-secondary);
+  box-shadow: none;
+}
+.is-phone .workspace-drawer .sidebar-tab-header {
+  display: none;
+}
+.is-phone .workspace-drawer .nav-header {
+  display: none;
+}
+.workspace-drawer-tab-bar {
+  display: flex;
+  gap: 8px;
+  padding: 0 12px;
+  height: 52px;
+  flex: none;
+}
+.workspace-drawer-tab-options {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-drawer-tab-select.workspace-tab-header {
+  width: 100%;
+  max-width: none;
+  height: 52px;
+  padding: 0;
+}
+.workspace-drawer-tab-select .workspace-tab-header-inner {
+  height: 52px;
+  gap: 8px;
+  padding: 12px 20px;
+  border: none;
+  border-radius: 30px;
+  background: var(--interactive-normal);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+}
+.workspace-drawer-tab-select-title {
+  flex: 1;
+}
+.workspace-drawer-tab-select-chevron {
+  display: flex;
+  color: var(--text-muted);
+}
+.workspace-drawer-tab-menu.clickable-icon {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 30px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+}
+.workspace-drawer-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 58px;
+  box-sizing: border-box;
+  padding: 12px 16px 0 32px;
+  flex: none;
+}
+.workspace-drawer-header-left {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-drawer-header-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+}
+.workspace-drawer-header-name-text {
+  font-size: 19.2px;
+  font-weight: var(--font-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-drawer-header-name-chevron {
+  display: flex;
+  color: var(--text-muted);
+}
+.workspace-drawer-header-info {
+  font-size: 12.8px;
+  color: var(--text-muted);
+}
+.workspace-drawer-header-icon.clickable-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.is-phone .workspace-drawer {
+  font-size: 14.992px;
+  line-height: var(--line-height-tight);
+}
+.is-phone .workspace-drawer .nav-files-container {
+  padding-top: 24px;
+}
+.is-phone .workspace-drawer .tree-item-self {
+  min-height: 0;
+  margin-bottom: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  border-radius: 30px;
+}
+.is-phone .workspace-drawer-tab-menu.clickable-icon,
+.is-phone .workspace-drawer-header-icon.clickable-icon {
+  padding: 4px 6px;
+}
+.is-phone .workspace-drawer-tab-menu.clickable-icon {
+  color: var(--text-muted);
+}

@@ -19,6 +19,9 @@
   import Menu from "./Menu.svelte";
   import MobileToolbar from "./MobileToolbar.svelte";
   import MobileNavbar from "./MobileNavbar.svelte";
+  import DrawerTabBar from "./DrawerTabBar.svelte";
+  import { TFile, TFolder } from "@tessera-notes/core";
+  import { edgeSwipe, inSideScroller } from "../gestures";
   import MobileTabSwitcher from "./MobileTabSwitcher.svelte";
   import { phoneLayout } from "../screen.svelte";
   import Notices from "./Notices.svelte";
@@ -31,6 +34,57 @@
   const mobile = app.platform.isMobile;
   /** Obsidian's phone layout (tablets keep the older mobile layout). */
   const phone = $derived(phoneLayout(mobile));
+
+  const LEFT_TABS = $derived([
+    { id: "files", label: "Files", icon: "folder-closed" },
+    { id: "search", label: "Search", icon: "search" },
+    ...(app.corePluginEnabled("bookmarks") ? [{ id: "bookmarks", label: "Bookmarks", icon: "bookmark" }] : []),
+  ]);
+  /** "5 files, 2 folders" under the vault name in the phone drawer. */
+  const vaultInfo = $derived.by(() => {
+    void app.treeVersion;
+    let files = 0;
+    let folders = 0;
+    for (const f of app.vault.getAllLoadedFiles()) {
+      if (f instanceof TFile) files++;
+      else if (f instanceof TFolder && f.path !== "/" && f.path !== "") folders++;
+    }
+    return `${files} ${files === 1 ? "file" : "files"}, ${folders} ${folders === 1 ? "folder" : "folders"}`;
+  });
+
+  // Swiping in from a screen edge opens a drawer on phones.
+  $effect(() => {
+    if (!phone) return;
+    let start: { x: number; y: number; scrollable: boolean } | null = null;
+    const down = (e: PointerEvent) => {
+      start = ws.leftOpen || ws.rightOpen ? null : { x: e.clientX, y: e.clientY, scrollable: inSideScroller(e.target as Element) };
+    };
+    const move = (e: PointerEvent) => {
+      if (!start) return;
+      const side = edgeSwipe(start, { x: e.clientX, y: e.clientY }, window.innerWidth);
+      if (side === "left") ws.leftOpen = true;
+      else if (side === "right") ws.rightOpen = true;
+      if (side) start = null;
+    };
+    const up = () => (start = null);
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+    };
+  });
+
+  // Android back closes an open drawer first.
+  $effect(() => {
+    if (!mobile || !(ws.leftOpen || ws.rightOpen)) return;
+    return app.backStack.push(() => {
+      ws.leftOpen = false;
+      ws.rightOpen = false;
+    });
+  });
   if (mobile) ws.leftOpen = false;
 
   /** Backlinks to and properties of the active note, for the status bar (as Obsidian's). */
@@ -144,8 +198,8 @@
         {#if mobile}
           <div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.leftOpen = false)}></div>
         {/if}
-        <div class="workspace-split mod-horizontal mod-sidedock mod-left-split" class:is-mobile-drawer={mobile}>
-          {#if mobile}
+        <div class="workspace-split mod-horizontal mod-sidedock mod-left-split" class:is-mobile-drawer={mobile} class:workspace-drawer={phone} class:mod-left={phone}>
+          {#if mobile && !phone}
             <div class="mobile-drawer-header">
               <div class="mobile-drawer-vault">{app.name}</div>
               <SyncStatus {app} />
@@ -162,7 +216,7 @@
               {/if}
             </div>
             <div class="workspace-tab-container">
-              <div class="workspace-leaf">
+              <div class="workspace-leaf" data-type={ws.leftTab}>
                 {#if ws.leftTab === "files"}
                   <FileExplorer {app} onOpen={mobile ? () => (ws.leftOpen = false) : undefined} />
                 {:else if ws.leftTab === "bookmarks"}
@@ -173,6 +227,28 @@
               </div>
             </div>
           </div>
+          {#if phone}
+            <DrawerTabBar {app} tabs={LEFT_TABS} active={ws.leftTab} onSelect={(id) => (ws.leftTab = id as typeof ws.leftTab)}
+              more={[
+                { title: "New note", icon: "square-pen", action: () => { ws.leftOpen = false; void app.createNewNote(); } },
+                { title: "Reveal current file", icon: "crosshair", action: () => app.commands.execute("file-explorer:reveal-active-file") },
+              ]} />
+            <!-- The vault name, its counts and settings at the foot of the drawer, as in Obsidian. -->
+            <div class="workspace-drawer-header">
+              <div class="workspace-drawer-header-left">
+                <div class="workspace-drawer-header-name">
+                  <div class="workspace-drawer-header-switcher" role="button" tabindex="0" aria-label="Open another vault"
+                    onclick={onSwitchVault} onkeydown={(e) => e.key === "Enter" && onSwitchVault()}>
+                    <span class="workspace-drawer-header-name-text">{app.name}</span>
+                    <span class="workspace-drawer-header-name-chevron"><Icon name="chevron-down" size={16} /></span>
+                  </div>
+                </div>
+                <div class="workspace-drawer-header-info">{vaultInfo}</div>
+              </div>
+              <SyncStatus {app} />
+              <button class="clickable-icon workspace-drawer-header-icon mod-raised" aria-label="Settings" onclick={() => (app.settingsOpen = true)}><Icon name="settings" /></button>
+            </div>
+          {/if}
           {#if !mobile}
             <!-- The vault switcher and settings at the foot of the sidebar, as in Obsidian. -->
             <div class="workspace-sidedock-vault-profile">
@@ -213,7 +289,7 @@
       </div>
       {#if ws.rightOpen}
         {#if mobile}<div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.rightOpen = false)}></div>{/if}
-        <RightSidebar {app} onSearch={(q) => { app.openSearch(q); if (mobile) ws.rightOpen = false; }} />
+        <RightSidebar {app} {phone} onSearch={(q) => { app.openSearch(q); if (mobile) ws.rightOpen = false; }} />
       {/if}
     </div>
   </div>
