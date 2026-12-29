@@ -46,10 +46,11 @@ ipcRenderer.on("window:maximized", (_e, m: unknown) => maximizedListeners.forEac
 
 function start(secretStore: SecretStore | undefined, appVersion: string, frameStyle: "hidden" | "native", savedFrameStyle: "hidden" | "native") {
   startTessera(document.getElementById("app")!, {
-    isMobile: false,
+    // Dev only: TESSERA_EMULATE_MOBILE=1 renders the phone layout, for comparing with Obsidian's phone mode.
+    isMobile: !!env("TESSERA_EMULATE_MOBILE"),
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
-    os: "linux",
+    os: env("TESSERA_EMULATE_MOBILE") ? "android" : "linux",
     appVersion,
     frameStyle,
     savedFrameStyle,

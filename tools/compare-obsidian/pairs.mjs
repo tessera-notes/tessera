@@ -282,3 +282,84 @@ export const SCREENS = [
     ],
   },
 ];
+
+// ----- phone screens (COMPARE_DEVICE=phone) -----
+
+/** Open a note on a phone: Obsidian through its API, Tessera through the quick switcher. */
+const phoneOpen = (name) => async (page, app) => {
+  if (app === "obsidian") await page.evaluate((n) => window.app.workspace.openLinkText(n, ""), name);
+  else {
+    await page.keyboard.press("Control+o");
+    await page.keyboard.type(name);
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Enter");
+  }
+  await page.waitForTimeout(1200);
+};
+
+const phoneDrawer = (side) => async (page, app) => {
+  await phoneOpen("Welcome")(page, app);
+  if (app === "obsidian") await page.evaluate((s) => (s === "left" ? window.app.workspace.leftSplit : window.app.workspace.rightSplit).expand(), side);
+  else await page.click(side === "left" ? "[aria-label='Open sidebar'], [aria-label='Toggle left sidebar']" : "[aria-label='Links and outline'], [aria-label='Toggle right sidebar']");
+  await page.waitForTimeout(800);
+};
+
+const NAV = [
+  ["navbar", ".mobile-navbar", ".mobile-navbar"],
+  ["navbar action", ".mobile-navbar-action", ".mobile-navbar-action"],
+];
+
+export const PHONE_SCREENS = [
+  // The start screen has no phone mode in Obsidian desktop: it is compared on the emulator only.
+  {
+    name: "editor",
+    setup: phoneOpen("Welcome"),
+    pairs: [
+      ...NAV,
+      ["header", ".mod-root .workspace-leaf.mod-active .view-header", ".mod-root .workspace-leaf.mod-active .view-header, .mobile-top-bar"],
+      ["header left button", ".mod-root .workspace-leaf.mod-active .view-header .clickable-icon", ".mobile-top-bar .clickable-icon, .mod-root .workspace-leaf.mod-active .view-header .clickable-icon"],
+      ["inline title", ".mod-root .workspace-leaf.mod-active .inline-title", ".mod-root .workspace-leaf.mod-active .inline-title"],
+      ["properties", ".mod-root .workspace-leaf.mod-active .metadata-container", ".mod-root .workspace-leaf.mod-active .metadata-container"],
+      ["h1 line", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1"],
+      ["callout", ".mod-root .workspace-leaf.mod-active .callout", ".mod-root .workspace-leaf.mod-active .callout"],
+    ],
+  },
+  {
+    name: "left-drawer",
+    setup: phoneDrawer("left"),
+    pairs: [
+      ["drawer", ".workspace-drawer.mod-left", ".workspace-drawer.mod-left, .mod-left-split"],
+      ["file row", ".workspace-drawer.mod-left .nav-file-title", ".workspace-drawer.mod-left .nav-file-title, .mod-left-split .nav-file-title"],
+    ],
+  },
+  {
+    name: "right-drawer",
+    setup: phoneDrawer("right"),
+    pairs: [["drawer", ".workspace-drawer.mod-right", ".workspace-drawer.mod-right, .mod-right-split"]],
+  },
+  {
+    name: "palette",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      await key("Control+p")(page);
+    },
+    pairs: [
+      ["prompt", ".prompt", ".prompt"],
+      ["prompt input", ".prompt-input", ".prompt-input"],
+      ["first row", ".prompt .suggestion-item", ".prompt .suggestion-item"],
+    ],
+  },
+  {
+    name: "settings",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      if (app === "obsidian") await page.evaluate(() => window.app.setting.open());
+      else await key("Control+,")(page);
+      await page.waitForTimeout(600);
+    },
+    pairs: [
+      ["modal", ".modal.mod-settings", ".modal.mod-settings"],
+      ["nav item", ".vertical-tab-nav-item", ".vertical-tab-nav-item"],
+    ],
+  },
+];
