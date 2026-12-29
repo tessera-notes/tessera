@@ -11,8 +11,20 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      # The sync tests build and run the server from this checkout.
+      TESSERA_SERVER_DIR: ${{ github.workspace }}/tessera-server
     steps:
       - uses: actions/checkout@v4
+      - name: The sync server, which the sync tests build and run
+        uses: actions/checkout@v4
+        with:
+          repository: tessera-notes/tessera-server
+          path: tessera-server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tessera-server/go.mod
+          cache-dependency-path: tessera-server/go.sum
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
