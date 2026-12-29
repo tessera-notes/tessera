@@ -282,3 +282,127 @@ export const SCREENS = [
     ],
   },
 ];
+
+// ----- phone screens (COMPARE_DEVICE=phone) -----
+
+/** Open a note on a phone: Obsidian through its API, Tessera through the quick switcher. */
+const phoneOpen = (name) => async (page, app) => {
+  if (app === "obsidian") await page.evaluate((n) => window.app.workspace.openLinkText(n, ""), name);
+  else {
+    await page.click(".mobile-navbar [aria-label='Open quick switcher']").catch(() => page.keyboard.press("Control+o"));
+    await page.waitForSelector(".prompt-input");
+    await page.keyboard.type(name);
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Enter");
+  }
+  await page.waitForTimeout(1200);
+};
+
+const phoneDrawer = (side) => async (page, app) => {
+  await phoneOpen("Welcome")(page, app);
+  if (app === "obsidian") await page.evaluate((s) => (s === "left" ? window.app.workspace.leftSplit : window.app.workspace.rightSplit).expand(), side);
+  else if (side === "left") await page.click(".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left");
+  else await page.evaluate(() => document.querySelector(".mobile-navbar [aria-label='Menu']")?.click()).then(() => page.click(".menu-item:has-text('Links and outline')"));
+  await page.waitForTimeout(800);
+};
+
+const NAV = [
+  ["navbar", ".mobile-navbar", ".mobile-navbar"],
+  ["navbar action", ".mobile-navbar-action", ".mobile-navbar-action"],
+  ["navbar button", ".mobile-navbar-action-back .clickable-icon", ".mobile-navbar-action-back .clickable-icon"],
+  ["tabs number", ".mobile-navbar-tabs-number", ".mobile-navbar-tabs-number"],
+  ["header sidebar button", ".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left", ".mod-root .workspace-leaf.mod-active .view-header .sidebar-toggle-button.mod-left"],
+  ["header actions", ".mod-root .workspace-leaf.mod-active .view-header .view-actions", ".mod-root .workspace-leaf.mod-active .view-header .view-actions"],
+];
+
+export const PHONE_SCREENS = [
+  // The start screen has no phone mode in Obsidian desktop: it is compared on the emulator only.
+  {
+    name: "editor",
+    setup: phoneOpen("Welcome"),
+    pairs: [
+      ...NAV,
+      ["header", ".mod-root .workspace-leaf.mod-active .view-header", ".mod-root .workspace-leaf.mod-active .view-header"],
+      ["inline title", ".mod-root .workspace-leaf.mod-active .inline-title", ".mod-root .workspace-leaf.mod-active .inline-title"],
+      ["properties", ".mod-root .workspace-leaf.mod-active .metadata-container", ".mod-root .workspace-leaf.mod-active .metadata-container"],
+      ["h1 line", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1", ".mod-root .workspace-leaf.mod-active .HyperMD-header-1"],
+      ["callout", ".mod-root .workspace-leaf.mod-active .callout", ".mod-root .workspace-leaf.mod-active .callout"],
+    ],
+  },
+  {
+    name: "tab-switcher",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      await page.click(".mobile-navbar-action-tabs .clickable-icon");
+      await page.waitForTimeout(800);
+    },
+    pairs: [],
+  },
+  {
+    name: "new-tab",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      if (app === "obsidian") await page.evaluate(() => void window.app.workspace.getLeaf("tab"));
+      else await page.click(".mobile-navbar [aria-label='New tab']");
+      await page.waitForTimeout(800);
+    },
+    pairs: [["empty action", ".empty-state-action", ".empty-state-action"]],
+  },
+  {
+    name: "left-drawer",
+    setup: phoneDrawer("left"),
+    pairs: [
+      ["drawer", ".workspace-drawer.mod-left", ".workspace-drawer.mod-left"],
+      ["file row", ".workspace-drawer.mod-left .nav-file-title", ".workspace-drawer.mod-left .nav-file-title"],
+      ["folder row", ".workspace-drawer.mod-left .nav-folder-title", ".workspace-drawer.mod-left .nav-folder-title"],
+      ["tab select", ".workspace-drawer.mod-left .workspace-drawer-tab-select .workspace-tab-header-inner", ".workspace-drawer.mod-left .workspace-drawer-tab-select .workspace-tab-header-inner"],
+      ["tab menu", ".workspace-drawer.mod-left .workspace-drawer-tab-menu", ".workspace-drawer.mod-left .workspace-drawer-tab-menu"],
+      ["footer", ".workspace-drawer.mod-left .workspace-drawer-header", ".workspace-drawer.mod-left .workspace-drawer-header"],
+      ["vault name", ".workspace-drawer.mod-left .workspace-drawer-header-name-text", ".workspace-drawer.mod-left .workspace-drawer-header-name-text"],
+      ["vault info", ".workspace-drawer.mod-left .workspace-drawer-header-info", ".workspace-drawer.mod-left .workspace-drawer-header-info"],
+      ["settings button", ".workspace-drawer.mod-left .workspace-drawer-header-icon.mod-settings", ".workspace-drawer.mod-left .workspace-drawer-header-icon[aria-label='Settings']"],
+    ],
+  },
+  {
+    name: "right-drawer",
+    setup: phoneDrawer("right"),
+    pairs: [["drawer", ".workspace-drawer.mod-right", ".workspace-drawer.mod-right, .mod-right-split"]],
+  },
+  {
+    name: "palette",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      await key("Control+p")(page);
+    },
+    pairs: [
+      ["prompt", ".prompt", ".prompt"],
+      ["prompt input", ".prompt-input", ".prompt-input"],
+      ["first row", ".prompt .suggestion-item", ".prompt .suggestion-item"],
+    ],
+  },
+  {
+    name: "menu",
+    setup: async (page, app) => {
+      await phoneDrawer("left")(page, app);
+      await page.click(".workspace-drawer.mod-left .nav-file-title:has-text('Welcome')", { button: "right" });
+      await page.waitForTimeout(800);
+    },
+    pairs: [
+      ["menu", ".menu", ".menu"],
+      ["menu item", ".menu-item", ".menu-item"],
+    ],
+  },
+  {
+    name: "settings",
+    setup: async (page, app) => {
+      await phoneOpen("Welcome")(page, app);
+      if (app === "obsidian") await page.evaluate(() => window.app.setting.open());
+      else await key("Control+,")(page);
+      await page.waitForTimeout(600);
+    },
+    pairs: [
+      ["modal", ".modal.mod-settings", ".modal.mod-settings"],
+      ["nav item", ".vertical-tab-nav-item", ".vertical-tab-nav-item"],
+    ],
+  },
+];

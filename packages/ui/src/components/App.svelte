@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { nativeUi } from "../native-ui.svelte";
   import { onMount, untrack } from "svelte";
   import { TesseraApp } from "../app.svelte";
   import type { Platform } from "../platform";
@@ -10,6 +11,7 @@
   import RemoteVaultSetup from "./RemoteVaultSetup.svelte";
   import StartPage from "./StartPage.svelte";
   import WindowControls from "./WindowControls.svelte";
+  import { phoneLayout, keyboardOpen } from "../screen.svelte";
   import WorkspaceView from "./WorkspaceView.svelte";
 
   let { platform }: { platform: Platform } = $props();
@@ -66,6 +68,18 @@
   });
 
   // body.is-focused while the window has focus, as Obsidian (themes style the frame with it).
+  // When Android's keyboard closes (back, or its hide button) the editor keeps
+  // focus; let go of it, so the header and the bottom bar come back.
+  let wasOpen = false;
+  $effect(() => {
+    const open = keyboardOpen(platform.isMobile);
+    if (wasOpen && !open) {
+      const el = document.activeElement as HTMLElement | null;
+      if (el?.isContentEditable || el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.blur();
+    }
+    wasOpen = open;
+  });
+
   onMount(() => {
     const set = () => document.body.classList.toggle("is-focused", document.hasFocus());
     set();
@@ -80,6 +94,8 @@
   onMount(() => {
     platform.onShare?.((s) => (pendingShare = s));
     platform.onInviteLink?.((url) => void invites.start(url));
+    // Android back: close what is open, then go back in the note history.
+    platform.onBackButton?.(() => app?.handleBack() ?? false);
     const initial = platform.initialVault?.();
     if (initial) void open(initial);
     platform.onBeforeClose?.(async () => {
@@ -99,8 +115,12 @@
     const b = document.body;
     b.classList.toggle("theme-dark", dark);
     b.classList.toggle("theme-light", !dark);
+    platform.setSystemBarsDark?.(dark);
     b.classList.add(`mod-${platform.os}`, platform.isMobile ? "is-mobile" : "is-desktop");
-    const hidden = platform.frameStyle === "hidden" && !!platform.windowControls;
+    b.classList.toggle("is-phone", phoneLayout(platform.isMobile));
+    b.classList.toggle("mod-native-ui", phoneLayout(platform.isMobile) && nativeUi.on);
+    b.classList.toggle("is-keyboard-open", keyboardOpen(platform.isMobile));
+    const hidden = platform.frameStyle === "hidden" && !!platform.windowControls && !platform.isMobile;
     b.classList.toggle("is-frameless", hidden);
     b.classList.toggle("is-hidden-frameless", hidden);
     // The start page (Obsidian's "starter" screen): its top strip drags the window.

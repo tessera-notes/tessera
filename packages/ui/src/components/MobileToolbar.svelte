@@ -4,18 +4,23 @@
 
   let { app }: { app: TesseraApp } = $props();
 
-  /** Obsidian's default mobile toolbar, used unless app.json has mobileToolbarCommands. */
+  /** The toolbar used unless app.json has mobileToolbarCommands: Obsidian
+   * 1.16's order, for the commands Tessera has. */
   const DEFAULTS = [
-    "editor:insert-wikilink",
-    "editor:insert-tag",
-    "editor:toggle-checklist-status",
-    "editor:toggle-bullet-list",
-    "editor:indent-list",
-    "editor:unindent-list",
-    "editor:toggle-bold",
-    "editor:toggle-italics",
     "editor:undo",
     "editor:redo",
+    "editor:insert-wikilink",
+    "editor:insert-tag",
+    "editor:toggle-bold",
+    "editor:toggle-italics",
+    "editor:toggle-strikethrough",
+    "editor:toggle-checklist-status",
+    "editor:toggle-bullet-list",
+    "editor:toggle-numbered-list",
+    "editor:indent-list",
+    "editor:unindent-list",
+    "editor:toggle-highlight",
+    "editor:toggle-code",
     "insert-template",
   ];
   const ICONS: Record<string, string> = {
@@ -60,15 +65,19 @@
 {#if editing}
   <div class="mobile-toolbar" role="toolbar" aria-label="Editing toolbar">
     <div class="mobile-toolbar-options-container">
-      {#each ids.filter((id) => app.commands.get(id)) as id (id)}
-        <button class="mobile-toolbar-option clickable-icon" aria-label={app.commands.get(id)?.name}
-          onpointerdown={(e) => e.preventDefault()}
-          onclick={() => app.commands.execute(id)}>
-          <Icon name={ICONS[id] ?? "terminal"} />
-        </button>
-      {/each}
+      <div class="mobile-toolbar-options-list-container mod-raised">
+        <div class="mobile-toolbar-options-list">
+          {#each ids.filter((id) => app.commands.get(id)) as id (id)}
+            <button class="mobile-toolbar-option clickable-icon" data-command={id} aria-label={app.commands.get(id)?.name}
+              onpointerdown={(e) => e.preventDefault()}
+              onclick={() => app.commands.execute(id)}>
+              <Icon name={ICONS[id] ?? "terminal"} size={20} />
+            </button>
+          {/each}
+          <button class="mobile-toolbar-option clickable-icon" aria-label="Hide keyboard" onpointerdown={(e) => e.preventDefault()}
+            onclick={() => (document.activeElement as HTMLElement | null)?.blur()}><Icon name="keyboard-off" size={20} /></button>
+        </div>
+      </div>
     </div>
-    <button class="mobile-toolbar-option clickable-icon" aria-label="Hide keyboard" onpointerdown={(e) => e.preventDefault()}
-      onclick={() => (document.activeElement as HTMLElement | null)?.blur()}><Icon name="keyboard-off" /></button>
   </div>
 {/if}

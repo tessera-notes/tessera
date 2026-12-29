@@ -18,6 +18,13 @@
   import Icon from "./Icon.svelte";
   import Menu from "./Menu.svelte";
   import MobileToolbar from "./MobileToolbar.svelte";
+  import MobileNavbar from "./MobileNavbar.svelte";
+  import DrawerTabBar from "./DrawerTabBar.svelte";
+  import { nativeUi } from "../native-ui.svelte";
+  import { TFile, TFolder } from "@tessera-notes/core";
+  import { drawerSwipe, inSideScroller } from "../gestures";
+  import MobileTabSwitcher from "./MobileTabSwitcher.svelte";
+  import { phoneLayout } from "../screen.svelte";
   import Notices from "./Notices.svelte";
   import SettingsModal from "./SettingsModal.svelte";
   import SyncPanel from "./SyncPanel.svelte";
@@ -26,6 +33,75 @@
   let { app, onSwitchVault }: { app: TesseraApp; onSwitchVault: () => void } = $props();
   const ws = app.workspace;
   const mobile = app.platform.isMobile;
+  /** Obsidian's phone layout (tablets keep the older mobile layout). */
+  const phone = $derived(phoneLayout(mobile));
+  /** Obsidian's Android "Native interface" (on by default). */
+  const native = $derived(phone && nativeUi.on);
+
+  const LEFT_TABS = $derived([
+    { id: "files", label: "Files", icon: "folder-closed" },
+    { id: "search", label: "Search", icon: "search" },
+    ...(app.corePluginEnabled("bookmarks") ? [{ id: "bookmarks", label: "Bookmarks", icon: "bookmark" }] : []),
+  ]);
+  /** "5 files, 2 folders" under the vault name in the phone drawer. */
+  const vaultInfo = $derived.by(() => {
+    void app.treeVersion;
+    let files = 0;
+    let folders = 0;
+    for (const f of app.vault.getAllLoadedFiles()) {
+      if (f instanceof TFile) files++;
+      else if (f instanceof TFolder && f.path !== "/" && f.path !== "") folders++;
+    }
+    return `${files} ${files === 1 ? "file" : "files"}, ${folders} ${folders === 1 ? "folder" : "folders"}`;
+  });
+
+  // Swiping sideways on the note opens a drawer on phones, as in Obsidian.
+  // Touch events keep arriving after the page starts scrolling (pointer
+  // events are cancelled then); the mouse stands in for touch in the desktop
+  // phone mode.
+  $effect(() => {
+    if (!phone) return;
+    let start: { x: number; y: number; scrollable: boolean } | null = null;
+    const overlayOpen = () =>
+      !!(app.prompt || app.settingsOpen || app.menu || app.tabSwitcherOpen || app.confirmRequest || app.suggest ||
+        app.historyFile || app.recoveryOpen !== false || app.deletedOpen);
+    const begin = (x: number, y: number, target: EventTarget | null) => {
+      const el = target instanceof Element ? target : null;
+      const selecting = !!window.getSelection()?.toString();
+      start = ws.leftOpen || ws.rightOpen || overlayOpen() || selecting || !el?.closest(".mod-root")
+        ? null
+        : { x, y, scrollable: inSideScroller(el) };
+    };
+    const track = (x: number, y: number) => {
+      if (!start) return;
+      const side = drawerSwipe(start, { x, y });
+      if (side === "left") ws.leftOpen = true;
+      else if (side === "right") ws.rightOpen = true;
+      if (side) start = null;
+    };
+    const end = () => (start = null);
+    const touchStart = (e: TouchEvent) => e.touches.length === 1 ? begin(e.touches[0]!.clientX, e.touches[0]!.clientY, e.target) : end();
+    const touchMove = (e: TouchEvent) => e.touches[0] && track(e.touches[0].clientX, e.touches[0].clientY);
+    const mouseDown = (e: PointerEvent) => e.pointerType === "mouse" && begin(e.clientX, e.clientY, e.target);
+    const mouseMove = (e: PointerEvent) => e.pointerType === "mouse" && track(e.clientX, e.clientY);
+    const listen = [
+      ["touchstart", touchStart], ["touchmove", touchMove], ["touchend", end], ["touchcancel", end],
+      ["pointerdown", mouseDown], ["pointermove", mouseMove], ["pointerup", end],
+    ] as const;
+    for (const [name, fn] of listen) window.addEventListener(name, fn as EventListener, { capture: true, passive: true });
+    return () => {
+      for (const [name, fn] of listen) window.removeEventListener(name, fn as EventListener, { capture: true });
+    };
+  });
+
+  // Android back closes an open drawer first.
+  $effect(() => {
+    if (!mobile || !(ws.leftOpen || ws.rightOpen)) return;
+    return app.backStack.push(() => {
+      ws.leftOpen = false;
+      ws.rightOpen = false;
+    });
+  });
   if (mobile) ws.leftOpen = false;
 
   /** Backlinks to and properties of the active note, for the status bar (as Obsidian's). */
@@ -139,8 +215,8 @@
         {#if mobile}
           <div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.leftOpen = false)}></div>
         {/if}
-        <div class="workspace-split mod-horizontal mod-sidedock mod-left-split" class:is-mobile-drawer={mobile}>
-          {#if mobile}
+        <div class="workspace-split mod-horizontal mod-sidedock mod-left-split" class:is-mobile-drawer={mobile} class:workspace-drawer={phone} class:mod-left={phone}>
+          {#if mobile && !phone}
             <div class="mobile-drawer-header">
               <div class="mobile-drawer-vault">{app.name}</div>
               <SyncStatus {app} />
@@ -157,7 +233,7 @@
               {/if}
             </div>
             <div class="workspace-tab-container">
-              <div class="workspace-leaf">
+              <div class="workspace-leaf" data-type={ws.leftTab}>
                 {#if ws.leftTab === "files"}
                   <FileExplorer {app} onOpen={mobile ? () => (ws.leftOpen = false) : undefined} />
                 {:else if ws.leftTab === "bookmarks"}
@@ -168,6 +244,43 @@
               </div>
             </div>
           </div>
+          {#if native}
+            <!-- Native interface: the vault name at the top, as Obsidian's Android drawer. -->
+            <div class="workspace-drawer-vault-header">
+              <div class="workspace-drawer-vault-name" role="button" tabindex="0" aria-label="Open another vault"
+                onclick={onSwitchVault} onkeydown={(e) => e.key === "Enter" && onSwitchVault()}>
+                <span class="workspace-drawer-vault-name-text">{app.name}</span>
+                <span class="workspace-drawer-vault-name-chevron"><Icon name="chevrons-up-down" size={20} /></span>
+              </div>
+              <SyncStatus {app} />
+            </div>
+          {/if}
+          {#if phone}
+            <DrawerTabBar {app} tabs={LEFT_TABS} active={ws.leftTab} onSelect={(id) => (ws.leftTab = id as typeof ws.leftTab)}
+              onSettings={native ? () => { ws.leftOpen = false; app.settingsOpen = true; } : undefined}
+              more={[
+                ...(native ? [{ title: "Command palette", icon: "terminal", action: () => { ws.leftOpen = false; app.prompt = "palette"; } }] : []),
+                { title: "New note", icon: "square-pen", action: () => { ws.leftOpen = false; void app.createNewNote(); } },
+                { title: "Reveal current file", icon: "crosshair", action: () => app.commands.execute("file-explorer:reveal-active-file") },
+              ]} />
+          {/if}
+          {#if phone && !native}
+            <!-- The vault name, its counts and settings at the foot of the drawer, as in Obsidian. -->
+            <div class="workspace-drawer-header">
+              <div class="workspace-drawer-header-left">
+                <div class="workspace-drawer-header-name">
+                  <div class="workspace-drawer-header-switcher" role="button" tabindex="0" aria-label="Open another vault"
+                    onclick={onSwitchVault} onkeydown={(e) => e.key === "Enter" && onSwitchVault()}>
+                    <span class="workspace-drawer-header-name-text">{app.name}</span>
+                    <span class="workspace-drawer-header-name-chevron"><Icon name="chevron-down" size={16} /></span>
+                  </div>
+                </div>
+                <div class="workspace-drawer-header-info">{vaultInfo}</div>
+              </div>
+              <SyncStatus {app} />
+              <button class="clickable-icon workspace-drawer-header-icon mod-raised" aria-label="Settings" onclick={() => { ws.leftOpen = false; app.settingsOpen = true; }}><Icon name="settings" /></button>
+            </div>
+          {/if}
           {#if !mobile}
             <!-- The vault switcher and settings at the foot of the sidebar, as in Obsidian. -->
             <div class="workspace-sidedock-vault-profile">
@@ -187,6 +300,7 @@
       <div class="workspace-split mod-vertical mod-root">
         {#if mobile}
           <div class="workspace-tabs mod-top mod-active mobile-main">
+            {#if !phone}
             <div class="view-header mobile-top-bar">
               <button class="clickable-icon" aria-label="Open sidebar" onclick={() => (ws.leftOpen = true)}><Icon name="menu" /></button>
               <div class="view-header-title">{ws.activeLeaf?.title ?? ""}</div>
@@ -196,8 +310,10 @@
               <button class="clickable-icon" aria-label="Links and outline" onclick={() => (ws.rightOpen = !ws.rightOpen)}><Icon name="panel-right" /></button>
               <button class="clickable-icon" aria-label="New note" onclick={() => void app.createNewNote()}><Icon name="square-pen" /></button>
             </div>
+            {/if}
             <TabGroupView {app} group={ws.activeGroup} mobile />
             <MobileToolbar {app} />
+            {#if phone}<MobileNavbar {app} {onSwitchVault} {native} />{/if}
           </div>
         {:else}
           <SplitView {app} node={ws.root} />
@@ -205,7 +321,7 @@
       </div>
       {#if ws.rightOpen}
         {#if mobile}<div class="mobile-drawer-backdrop" role="presentation" onclick={() => (ws.rightOpen = false)}></div>{/if}
-        <RightSidebar {app} onSearch={(q) => { app.openSearch(q); if (mobile) ws.rightOpen = false; }} />
+        <RightSidebar {app} {phone} onSearch={(q) => { app.openSearch(q); if (mobile) ws.rightOpen = false; }} />
       {/if}
     </div>
   </div>
@@ -246,6 +362,7 @@
 {#if app.recoveryOpen !== false}<FileRecoveryModal {app} initialPath={app.recoveryOpen} onClose={() => (app.recoveryOpen = false)} />{/if}
 {#if app.historyFile}<VersionHistoryModal {app} file={app.historyFile} onClose={() => (app.historyFile = null)} />{/if}
 {#if app.deletedOpen}<DeletedFilesModal {app} onClose={() => (app.deletedOpen = false)} />{/if}
+{#if app.tabSwitcherOpen}<MobileTabSwitcher {app} />{/if}
 <Menu {app} />
 <SettingsModal {app} />
 <!-- After the settings, so that a confirmation asked from there shows on top. -->

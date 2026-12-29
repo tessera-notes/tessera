@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SCREENS } from "./pairs.mjs";
+import { PHONE_SCREENS, SCREENS } from "./pairs.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -20,7 +20,11 @@ const DESKTOP = path.join(ROOT, "apps/desktop");
 const OBSIDIAN_ASAR = "/usr/lib/obsidian/app.asar";
 const OBSIDIAN_ELECTRON = "/usr/bin/electron43";
 const OUT = path.join(HERE, "out");
-const SIZE = { width: 1280, height: 800 };
+// COMPARE_DEVICE=phone: Obsidian's phone mode (app.emulateMobile) against
+// Tessera's floating style (TESSERA_EMULATE_MOBILE=floating: Obsidian's desktop
+// phone mode has no native interface), at the emulator's size in CSS pixels.
+const PHONE = process.env["COMPARE_DEVICE"] === "phone";
+const SIZE = PHONE ? { width: 412, height: 915 } : { width: 1280, height: 800 };
 const THEME = process.env["COMPARE_THEME"] ?? "";
 const MODE = process.env["COMPARE_MODE"] === "light" ? "light" : "dark";
 
@@ -33,7 +37,7 @@ if (!fs.existsSync(OBSIDIAN_ASAR) || !fs.existsSync(OBSIDIAN_ELECTRON)) {
 }
 
 const wanted = process.argv.slice(2);
-const screens = SCREENS.filter((s) => wanted.length === 0 || wanted.includes(s.name));
+const screens = (PHONE ? PHONE_SCREENS : SCREENS).filter((s) => wanted.length === 0 || wanted.includes(s.name));
 fs.mkdirSync(OUT, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tessera-compare-"));
 
@@ -74,11 +78,12 @@ async function launch(app, screen) {
     return { a, page };
   }
   const env = { ...process.env, TESSERA_USER_DATA: fs.mkdtempSync(path.join(tmp, "tud-")), TESSERA_DOCUMENTS: fs.mkdtempSync(path.join(tmp, "tdocs-")) };
+  if (PHONE) env.TESSERA_EMULATE_MOBILE = "floating";
   if (screen.noVault) delete env.TESSERA_OPEN_VAULT;
   else env.TESSERA_OPEN_VAULT = vaultCopy(`tes-${screen.name}`);
   const a = await electron.launch({ args: [DESKTOP], executablePath: desktopRequire("electron"), env });
   const page = await a.firstWindow();
-  await page.waitForSelector(screen.noVault ? ".start-page" : ".nav-files-container");
+  await page.waitForSelector(screen.noVault ? ".start-page" : ".workspace", { state: "attached" });
   return { a, page };
 }
 
@@ -117,6 +122,10 @@ async function capture(app, screen) {
     await page.setViewportSize(SIZE);
     await page.emulateMedia({ colorScheme: MODE });
     await page.waitForTimeout(500);
+    if (PHONE && app === "obsidian") {
+      await page.evaluate(() => window.app.emulateMobile(true));
+      await page.waitForTimeout(2500);
+    }
     const other = screen.setup ? await screen.setup(page, app, a) : null;
     if (other) {
       page = other;
@@ -194,7 +203,7 @@ function diff(o, t) {
 
 const fmt = (v) => (typeof v === "number" ? Math.round(v * 10) / 10 : String(v).replace(/\|/g, "\\|"));
 
-const prefix = `${THEME ? `${THEME}-` : ""}${MODE === "light" ? "light-" : ""}`;
+const prefix = `${PHONE ? "phone-" : ""}${THEME ? `${THEME}-` : ""}${MODE === "light" ? "light-" : ""}`;
 const report = ["# Obsidian comparison report", "", `Window ${SIZE.width}x${SIZE.height}, ${MODE}${THEME ? `, theme ${THEME}` : ""}. Differences above 1 px and colour differences other than the accent.`, ""];
 let total = 0;
 for (const screen of screens) {

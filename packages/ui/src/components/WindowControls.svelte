@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
 
   let { platform }: { platform: Platform } = $props();
-  const controls = $derived(platform.frameStyle === "hidden" ? platform.windowControls : undefined);
+  const controls = $derived(platform.frameStyle === "hidden" && !platform.isMobile ? platform.windowControls : undefined);
   let maximized = $state(false);
 
   $effect(() => {

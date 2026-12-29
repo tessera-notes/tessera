@@ -1,5 +1,7 @@
 // Tabs ("leaves") and which one is active. Each leaf hosts a view that owns its containerEl.
 
+import { phoneLayout } from "./screen.svelte";
+import { setIcon } from "./dom";
 import type { TFile } from "@tessera-notes/core";
 import type { TesseraApp } from "./app.svelte";
 import { MarkdownView } from "./views/markdown-view";
@@ -17,14 +19,48 @@ export interface View {
 export class EmptyView implements View {
   readonly type = "empty";
   readonly containerEl: HTMLElement;
-  constructor(onNewNote: () => void) {
+  constructor(
+    onNewNote: () => void,
+    opts: { phone?: boolean; onGoToFile?: () => void; onToggleLeft?: () => void; onToggleRight?: () => void } = {},
+  ) {
     this.containerEl = document.createElement("div");
     this.containerEl.className = "workspace-leaf-content";
     this.containerEl.dataset["type"] = "empty";
+    if (opts.phone) {
+      // Obsidian's phone header for an empty tab: the sidebar button and "New tab"
+      // (the right sidebar button shows with the native interface only).
+      const header = this.containerEl.createDiv("view-header mod-empty");
+      const button = (parent: HTMLElement, side: "left" | "right", run?: () => void) => {
+        const b = parent.createEl("button", {
+          cls: `view-action clickable-icon mod-raised sidebar-toggle-button mod-${side}`,
+          attr: { "aria-label": `Toggle ${side} sidebar`, type: "button" },
+        });
+        setIcon(b, `panel-${side}`);
+        if (run) b.addEventListener("click", run);
+      };
+      button(header.createDiv("view-header-left"), "left", opts.onToggleLeft);
+      header.createDiv("view-header-title-container").createDiv({ cls: "view-header-title", text: "New tab" });
+      button(header, "right", opts.onToggleRight);
+    }
     const content = this.containerEl.createDiv("view-content");
     const wrap = content.createDiv("empty-state");
-    wrap.createDiv({ cls: "empty-state-title", text: "No file is open" });
     const actions = wrap.createDiv("empty-state-action-list");
+    if (opts.phone) {
+      // Obsidian's phone empty tab: two pill buttons, no title.
+      const action = (icon: string, text: string, run: () => void) =>
+        actions.createDiv({ cls: "empty-state-action", attr: { role: "button", tabindex: "0" } }, (el) => {
+          setIcon(el.createSpan("empty-state-action-icon"), icon);
+          el.createSpan({ text });
+          el.addEventListener("click", run);
+        });
+      action("square-pen", "New note", onNewNote);
+      if (opts.onGoToFile) action("search", "Go to file", opts.onGoToFile);
+      return;
+    }
+    const title = document.createElement("div");
+    title.className = "empty-state-title";
+    title.textContent = "No file is open";
+    wrap.prepend(title);
     actions.createDiv({ cls: "empty-state-action", text: "Create new note (Ctrl+N)" }, (el) =>
       el.addEventListener("click", onNewNote),
     );
@@ -146,6 +182,15 @@ export class Workspace {
   version = $state(0);
   private following = false;
 
+  private emptyView() {
+    return new EmptyView(() => void this.app.createNewNote(), {
+      phone: phoneLayout(this.app.platform.isMobile),
+      onGoToFile: () => (this.app.prompt = "switcher"),
+      onToggleLeft: () => (this.leftOpen = !this.leftOpen),
+      onToggleRight: () => (this.rightOpen = !this.rightOpen),
+    });
+  }
+
   constructor(private readonly app: TesseraApp) {
     const tabs = new TabGroup();
     this.root.insert(tabs);
@@ -202,7 +247,7 @@ export class Workspace {
 
   newTab(group: TabGroup = this.activeGroup): Leaf {
     const leaf = new Leaf();
-    leaf.setView(new EmptyView(() => void this.app.createNewNote()));
+    leaf.setView(this.emptyView());
     const idx = group.leaves.findIndex((l) => l.id === this.activeId);
     group.add(leaf, idx < 0 ? group.leaves.length : idx + 1);
     this.setActive(leaf);
@@ -442,7 +487,7 @@ export class Workspace {
         const g = new TabGroup();
         for (const sl of n.leaves ?? []) {
           const leaf = new Leaf();
-          leaf.setView(new EmptyView(() => void this.app.createNewNote()));
+          leaf.setView(this.emptyView());
           g.add(leaf);
           leaf.pinned = !!sl.pinned;
           leaf.linkGroup = sl.linkGroup ?? null;

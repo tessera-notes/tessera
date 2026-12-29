@@ -7,11 +7,20 @@
 
   $effect(() => {
     if (!app.menu || !el) return;
-    // Keep the menu on screen.
-    const r = el.getBoundingClientRect();
-    if (r.right > window.innerWidth) el.style.left = `${Math.max(0, window.innerWidth - r.width - 4)}px`;
-    if (r.bottom > window.innerHeight) el.style.top = `${Math.max(0, window.innerHeight - r.height - 4)}px`;
-    el.focus();
+    // Keep the menu on screen, also when it grows as its icons load.
+    // Android popups (the native interface) keep 8 px from the screen edge.
+    const menu = el;
+    const gap = document.body.classList.contains("mod-native-ui") ? 8 : 4;
+    const fit = () => {
+      const r = menu.getBoundingClientRect();
+      if (r.right > window.innerWidth - gap) menu.style.left = `${Math.max(gap, window.innerWidth - r.width - gap)}px`;
+      if (r.bottom > window.innerHeight) menu.style.top = `${Math.max(0, window.innerHeight - r.height - 4)}px`;
+    };
+    fit();
+    const watch = new ResizeObserver(fit);
+    watch.observe(menu);
+    menu.focus();
+    return () => watch.disconnect();
   });
 
   function close() {

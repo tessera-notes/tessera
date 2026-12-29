@@ -1169,7 +1169,7 @@ button.start-page-quick {
   font-weight: var(--font-semibold);
   color: var(--text-normal);
 }
-.is-mobile .workspace-leaf-content > .view-header {
+.is-mobile:not(.is-phone) .workspace-leaf-content > .view-header {
   display: none;
 }
 .is-mobile .tree-item-self {
@@ -2088,10 +2088,18 @@ button.start-page-quick {
 .is-mobile {
   --tessera-inset-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
   --tessera-inset-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+  /* Fixed bars sit 8 px under the status bar, as Obsidian's. */
+  --phone-header-top: calc(var(--tessera-inset-top) + 8px);
 }
 .is-mobile .app-container {
   padding-top: var(--tessera-inset-top);
   padding-bottom: var(--tessera-inset-bottom);
+}
+/* The strips under the clear system bars show the note background, as in Obsidian. */
+html:has(> body.is-mobile),
+body.is-mobile,
+.is-mobile .app-container {
+  background-color: var(--background-primary);
 }
 
 /* ----- sync ----- */
@@ -2356,13 +2364,16 @@ button.start-page-quick {
   flex-direction: column;
   overflow-y: auto;
 }
+/* On phones the start screen sits in the middle of the screen. */
 .is-mobile .start-page-main {
-  flex: none;
+  flex: 1 0 auto;
   overflow: visible;
 }
 .is-mobile .start-page-content {
   width: 100%;
-  padding: 32px 16px 16px;
+  margin: auto;
+  padding: 32px 16px;
+  box-sizing: border-box;
 }
 .is-mobile .start-page-recent {
   order: 2;
@@ -2395,4 +2406,972 @@ body.is-mobile {
 }
 .is-mobile .vertical-tab-content > .setting-item:not(.setting-item-heading) {
   padding: 14px 12px;
+}
+
+/* ---------- phone layout (Obsidian's phone app, measured in its phone mode) ---------- */
+
+.view-header-left > .sidebar-toggle-button {
+  display: none;
+}
+.is-phone .workspace-leaf-content > .view-header {
+  position: fixed;
+  top: var(--phone-header-top);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  height: 45px;
+  padding: 0 12px;
+  justify-content: space-between;
+  background: transparent;
+  pointer-events: none;
+}
+.is-phone .workspace-leaf-content > .view-header > * {
+  pointer-events: auto;
+}
+.is-phone .view-header-nav-buttons,
+.is-phone .view-header-title-container {
+  display: none;
+}
+body.is-phone {
+  font-size: 16px;
+}
+.is-phone .view-header-left > .sidebar-toggle-button {
+  position: static;
+  color: var(--text-normal);
+}
+.is-phone .view-header-left > .sidebar-toggle-button,
+.is-phone .view-actions.mod-raised .view-action {
+  display: flex;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+  align-items: center;
+  border-radius: 44px;
+}
+.is-phone .view-header-left > .sidebar-toggle-button,
+.is-phone .view-actions.mod-raised,
+.is-phone .mobile-navbar.mod-raised {
+  background: var(--raised-background);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.is-phone .view-actions.mod-raised {
+  gap: 2px;
+  align-self: center;
+  height: 44px;
+  border-radius: 44px;
+}
+.is-phone .markdown-source-view-wrapper,
+.is-phone .markdown-preview-view {
+  padding-top: var(--phone-content-top);
+  padding-left: 24px;
+  padding-right: 24px;
+}
+.is-phone .mobile-navbar {
+  position: fixed;
+  left: 50%;
+  /* Obsidian's floating bar dips 2 px into the navigation bar's space. */
+  bottom: calc(var(--tessera-inset-bottom, 0px) - 2px);
+  transform: translateX(-50%);
+  z-index: 11;
+  height: 52px;
+  padding: 0 8px;
+  border-radius: 52px;
+}
+.mobile-navbar-actions {
+  display: flex;
+  height: 100%;
+}
+.mobile-navbar-action > .clickable-icon {
+  width: 49px;
+  height: 52px;
+  padding: 4px 6px;
+  border-radius: 52px;
+  color: var(--text-muted);
+}
+.mobile-navbar-action-menu {
+  margin-left: 7px;
+}
+.mobile-navbar-action > .clickable-icon.is-disabled {
+  opacity: 0.4;
+}
+.mobile-navbar-action-tabs > .clickable-icon {
+  position: relative;
+}
+/* The tab count: a number in a rounded box, as Obsidian draws it. */
+.mobile-navbar-tabs-number {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 26px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-normal);
+  font-size: 14.3px;
+  font-weight: var(--font-semibold);
+}
+.mobile-navbar-tabs-number::before {
+  content: "";
+  position: absolute;
+  inset: 16px 1px;
+  border: 2px solid currentColor;
+  border-radius: 5px;
+}
+/* The bar steps aside while typing, as Obsidian's. */
+body:has(.cm-content:focus, input:focus, textarea:focus, [contenteditable="true"]:focus) .mobile-navbar {
+  display: none;
+}
+.is-phone .mobile-main > .workspace-tabs {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.is-phone .mobile-main > .workspace-tabs > .workspace-tab-container {
+  flex: 1;
+  min-height: 0;
+}
+.is-phone .empty-state {
+  height: 100%;
+  box-sizing: border-box;
+  padding-bottom: 46px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.is-phone .empty-state-container {
+  margin: 0;
+}
+.is-phone .empty-state-action-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.is-phone .empty-state-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 142px;
+  box-sizing: border-box;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 30px;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+.empty-state-action-icon {
+  display: flex;
+}
+.mobile-tab-switcher {
+  position: fixed;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  background: var(--background-secondary);
+}
+.mobile-tab-list {
+  flex: 1;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 14px;
+  padding: 14px 14px 24px;
+  align-content: end;
+}
+.mobile-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mobile-tab-preview-container {
+  position: relative;
+  width: 100%;
+  height: 200px;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 2px solid transparent;
+  background: var(--background-primary);
+}
+.mobile-tab.is-active .mobile-tab-preview-container {
+  border-color: var(--interactive-accent);
+}
+.mobile-tab-preview {
+  width: 412px;
+  height: 450px;
+  transform: scale(0.44);
+  transform-origin: top left;
+  pointer-events: none;
+}
+.mobile-tab-preview .view-header {
+  display: none !important;
+}
+.mobile-tab-preview .markdown-source-view-wrapper,
+.mobile-tab-preview .markdown-preview-view {
+  padding-top: 24px !important;
+}
+.mobile-tab-close.clickable-icon {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 30px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.mobile-tab-switcher-footer {
+  display: flex;
+  align-items: center;
+  height: 72px;
+  padding: 0 20px 30px;
+  box-sizing: border-box;
+}
+.mobile-tab-switcher-footer .clickable-icon {
+  color: var(--text-normal);
+}
+.mobile-tab-switcher-title {
+  flex: 1;
+  text-align: center;
+  font-weight: var(--font-semibold);
+}
+.mobile-tab-switcher-done.mobile-tab-switcher-done {
+  background: none;
+  box-shadow: none;
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+  padding: 0;
+}
+.mobile-tab-title {
+  max-width: 100%;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The editing toolbar on phones: a floating pill above the keyboard. */
+.is-phone .mobile-toolbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  /* Above the navigation bar when the keyboard is closed. */
+  bottom: calc(var(--tessera-inset-bottom, 0px) + 7px);
+  z-index: 11;
+  height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.is-phone .mobile-toolbar-options-container {
+  margin: 0 8px;
+  overflow: visible;
+}
+.is-phone .mobile-toolbar-options-list-container {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  overflow: hidden;
+}
+.is-phone .mobile-toolbar-options-list {
+  display: flex;
+  height: 100%;
+  padding: 0 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.is-phone .mobile-toolbar-option.clickable-icon {
+  min-width: 38px;
+  height: 44px;
+  color: var(--text-normal);
+}
+/* While editing, the floating header steps aside, as Obsidian's. */
+body.is-phone:has(.cm-content:focus) .workspace-leaf-content > .view-header {
+  display: none;
+}
+/* Phone note: properties in a rounded card, Obsidian's spacing. */
+.is-phone .metadata-container {
+  left: 0;
+  padding: 0;
+}
+.is-phone .metadata-content {
+  margin: 0 -12px;
+  padding: 8px 12px;
+  border-radius: 24px;
+  background: var(--background-primary-alt);
+}
+.is-phone .metadata-property {
+  min-height: 36px;
+}
+.is-phone .metadata-container .metadata-add-button {
+  border-radius: 44px;
+  font-size: 14px;
+  font-weight: var(--font-medium);
+}
+.is-phone .inline-title {
+  padding-top: 0.5em;
+}
+
+/* Phone drawers, as Obsidian's: 66 px of the note stays visible, the view
+   switcher and the vault footer sit at the bottom. */
+.is-phone .workspace-drawer.mod-left-split,
+.is-phone .workspace-drawer.mod-right-split {
+  width: calc(100vw - 66px);
+  box-sizing: border-box;
+  padding: var(--phone-header-top) 0 var(--tessera-inset-bottom);
+  background: var(--background-secondary);
+  box-shadow: none;
+}
+.is-phone .workspace-drawer .sidebar-tab-header {
+  display: none;
+}
+.is-phone .workspace-drawer .nav-header {
+  display: none;
+}
+.workspace-drawer-tab-bar {
+  display: flex;
+  gap: 8px;
+  padding: 0 12px;
+  height: 52px;
+  flex: none;
+}
+.workspace-drawer-tab-options {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-drawer-tab-select.workspace-tab-header {
+  width: 100%;
+  max-width: none;
+  height: 52px;
+  padding: 0;
+}
+.workspace-drawer-tab-select .workspace-tab-header-inner {
+  height: 52px;
+  gap: 8px;
+  padding: 12px 20px;
+  border: none;
+  border-radius: 30px;
+  background: var(--interactive-normal);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+}
+.workspace-drawer-tab-select-title {
+  flex: 1;
+}
+.workspace-drawer-tab-select-chevron {
+  display: flex;
+  color: var(--text-muted);
+}
+.workspace-drawer-tab-menu.clickable-icon {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 30px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+}
+.workspace-drawer-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 58px;
+  box-sizing: border-box;
+  padding: 12px 16px 0 32px;
+  flex: none;
+}
+.workspace-drawer-header-left {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-drawer-header-name {
+  display: flex;
+  min-width: 0;
+}
+.workspace-drawer-header-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+.workspace-drawer-header-name-text {
+  min-width: 0;
+  font-size: 19.2px;
+  font-weight: var(--font-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-drawer-header-name-chevron {
+  display: flex;
+  flex: none;
+  color: var(--text-muted);
+}
+.workspace-drawer-header-info {
+  font-size: 12.8px;
+  color: var(--text-muted);
+}
+.workspace-drawer-header-icon.clickable-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.is-phone .workspace-drawer {
+  font-size: 14.992px;
+  line-height: var(--line-height-tight);
+}
+.is-phone .workspace-drawer .nav-files-container {
+  padding-top: 24px;
+}
+.is-phone .workspace-drawer .tree-item-self {
+  min-height: 0;
+  margin-bottom: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  border-radius: 30px;
+}
+.is-phone .workspace-drawer-tab-menu.clickable-icon,
+.is-phone .workspace-drawer-header-icon.clickable-icon {
+  padding: 4px 6px;
+}
+.is-phone .workspace-drawer-tab-menu.clickable-icon {
+  color: var(--text-muted);
+}
+
+/* Phone prompts: a sheet from the top bar down, search field at the bottom. */
+.is-phone .modal-container:has(> .prompt) {
+  padding-top: 0;
+  align-items: flex-end;
+}
+.is-phone .prompt {
+  width: 100%;
+  max-height: none;
+  height: calc(100% - 115px);
+  box-sizing: border-box;
+  padding-bottom: 34px;
+  border: none;
+  border-radius: 30px 30px 0 0;
+  background: color-mix(in srgb, var(--background-secondary) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.is-phone .prompt-results {
+  order: 1;
+  flex: 1;
+  padding: 12px;
+}
+.is-phone .prompt-input-container {
+  order: 2;
+  margin: 0 8px 8px;
+  border-radius: 44px;
+  background: var(--background-modifier-form-field);
+}
+.is-phone .prompt-instructions {
+  display: none;
+}
+.is-phone .prompt .prompt-input {
+  height: 52px;
+  padding: 16px 48px 16px 16px;
+  border-radius: 44px;
+  background: transparent;
+  font-size: 16px;
+}
+.is-phone .suggestion-item {
+  padding: 8px 12px;
+  border-radius: 24px;
+  margin-bottom: 0;
+}
+
+/* Phone menus: a bottom sheet with a handle; actions grouped in cards. */
+body.is-phone:not(.mod-native-ui) .menu-backdrop {
+  background: var(--background-modifier-cover);
+}
+body.is-phone:not(.mod-native-ui) .menu {
+  left: 0 !important;
+  right: 0;
+  top: auto !important;
+  bottom: 0;
+  width: 100%;
+  max-height: 70vh;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 24px 16px 34px;
+  border: none;
+  border-radius: 40px 40px 0 0;
+  background: color-mix(in srgb, var(--background-secondary) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+body.is-phone:not(.mod-native-ui) .menu::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  width: 64px;
+  height: 4px;
+  margin-left: -32px;
+  border-radius: 4px;
+  background: var(--text-faint);
+}
+body.is-phone:not(.mod-native-ui) .menu-item {
+  padding: 12px 16px;
+  font-size: 16px;
+  line-height: var(--line-height-tight);
+  color: var(--text-normal);
+  background: var(--interactive-normal);
+  border-radius: 0;
+}
+body.is-phone:not(.mod-native-ui) .menu-item:first-child,
+body.is-phone:not(.mod-native-ui) .menu-separator + .menu-item {
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+}
+body.is-phone:not(.mod-native-ui) .menu-item:last-child,
+body.is-phone:not(.mod-native-ui) .menu-item:has(+ .menu-separator) {
+  border-bottom-left-radius: 20px;
+  border-bottom-right-radius: 20px;
+}
+body.is-phone:not(.mod-native-ui) .menu-separator {
+  margin: 8px 0;
+  border: none;
+}
+
+/* Phone settings, as Obsidian's: a sheet listing sections in cards; a
+   section opens as its own page with a back button. */
+.vertical-tab-nav-item-chevron {
+  display: none;
+}
+.is-phone .modal.mod-settings {
+  width: 100%;
+  max-width: none;
+  height: calc(100% - 80px);
+  margin-top: 80px;
+  flex-direction: column;
+  border: none;
+  border-radius: 40px 40px 0 0;
+  background: var(--background-secondary);
+}
+.is-phone .modal-container:has(> .modal.mod-settings) {
+  align-items: flex-end;
+}
+.settings-phone-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  flex: none;
+}
+.settings-phone-title {
+  font-weight: var(--font-semibold);
+}
+.settings-phone-back.clickable-icon {
+  position: absolute;
+  left: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+}
+.is-phone .modal.mod-settings > .modal-close-button {
+  /* Above the page header, which spans the sheet's width. */
+  z-index: 2;
+  top: 10px;
+  right: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 44px;
+  background: var(--raised-background);
+  color: var(--text-normal);
+}
+.is-phone .modal.mod-settings .vertical-tab-header {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0 16px 34px;
+  flex: 1;
+}
+.is-phone .modal.mod-settings .vertical-tab-content-container {
+  display: none;
+}
+.is-phone .modal.mod-settings.mod-phone-page .vertical-tab-header {
+  display: none;
+}
+.is-phone .modal.mod-settings.mod-phone-page .vertical-tab-content-container {
+  display: block;
+  padding: 0 16px 34px;
+}
+.is-phone .vertical-tab-header-group-title {
+  padding: 16px 16px 12px;
+  font-size: 16px;
+  color: var(--text-muted);
+}
+.is-phone .vertical-tab-header-group + .vertical-tab-header-group {
+  margin-top: 8px;
+}
+.is-phone .vertical-tab-nav-item {
+  position: relative;
+  height: 52px;
+  padding: 0 20px;
+  margin: 0;
+  gap: 12px;
+  border-radius: 0;
+  background: var(--interactive-normal);
+  font-size: 14.992px;
+}
+.is-phone .vertical-tab-nav-item.is-active {
+  background: var(--interactive-normal);
+}
+.is-phone .vertical-tab-header-group-title + .vertical-tab-nav-item {
+  border-top-left-radius: 24px;
+  border-top-right-radius: 24px;
+}
+.is-phone .vertical-tab-nav-item:last-child {
+  border-bottom-left-radius: 24px;
+  border-bottom-right-radius: 24px;
+}
+.is-phone .vertical-tab-nav-item + .vertical-tab-nav-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 52px;
+  right: 20px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.is-phone .vertical-tab-nav-item-chevron {
+  display: flex;
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+/* Phone settings rows: text fields, lists and wide controls go under their
+   label at full width; nothing scrolls sideways. */
+.is-phone .modal.mod-settings .vertical-tab-content {
+  min-width: 0;
+  overflow-x: hidden;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) {
+  flex-wrap: wrap;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) > .setting-item-info {
+  flex: 1 0 100%;
+  margin: 0 0 8px;
+}
+.is-phone .setting-item:has(.setting-item-control input:not([type=checkbox]):not([type=range]), .setting-item-control textarea) > .setting-item-control {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.is-phone .setting-item-control input:not([type=checkbox]):not([type=range]),
+.is-phone .setting-item-control textarea {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  height: var(--input-height);
+}
+.is-phone .setting-item-info {
+  min-width: 0;
+}
+
+/* ---------- Phone, native interface (Obsidian's Android default) ---------- */
+/* Measured from Obsidian's Android app with "Native interface" on. */
+body.mod-native-ui {
+  --phone-content-top: 87px;
+}
+/* Header: a plain bar of 48 px buttons: left sidebar, More options, right sidebar. */
+.mod-native-ui .workspace-leaf-content > .view-header {
+  height: 48px;
+  padding: 0 4px;
+  background: var(--background-primary);
+}
+.mod-native-ui .view-header-left > .sidebar-toggle-button,
+.mod-native-ui .view-actions.mod-raised,
+.mod-native-ui .view-actions.mod-raised .view-action,
+.mod-native-ui .workspace-leaf-content > .view-header > .sidebar-toggle-button.mod-right {
+  background: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.mod-native-ui .view-header-left > .sidebar-toggle-button,
+.mod-native-ui .view-actions.mod-raised .view-action,
+.mod-native-ui .workspace-leaf-content > .view-header > .sidebar-toggle-button.mod-right {
+  display: flex;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  justify-content: center;
+  align-items: center;
+  border-radius: 48px;
+  color: var(--text-normal);
+}
+.mod-native-ui .view-actions.mod-raised {
+  height: 48px;
+  margin-left: auto;
+  gap: 0;
+}
+.mod-native-ui .view-actions .mod-view-mode {
+  display: none !important;
+}
+.workspace-leaf-content > .view-header > .sidebar-toggle-button.mod-right {
+  display: none;
+}
+.mod-native-ui .workspace-leaf-content > .view-header > .sidebar-toggle-button.mod-right {
+  position: static;
+}
+
+/* Bottom: a pill with the tabs and quick switcher, and the New note button. */
+.is-phone .mobile-navbar.mod-native {
+  left: 16px;
+  right: 16px;
+  bottom: calc(var(--tessera-inset-bottom, 0px) + 16px);
+  transform: none;
+  height: 64px;
+  padding: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.mobile-navbar.mod-native > * {
+  pointer-events: auto;
+}
+.mobile-navbar-pill {
+  display: flex;
+  height: 64px;
+  padding: 0 8px;
+  align-items: center;
+  border-radius: 64px;
+  background: var(--interactive-normal);
+}
+.mobile-navbar-pill > .clickable-icon {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 48px;
+  color: var(--text-normal);
+}
+.mobile-navbar-pill .mobile-navbar-tabs-number {
+  height: 48px;
+}
+.mobile-navbar-pill .mobile-navbar-tabs-number::before {
+  inset: 13px 0;
+}
+.mobile-navbar.mod-native > .mobile-navbar-fab {
+  display: flex;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  padding: 0;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 16px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-s);
+  cursor: pointer;
+}
+
+/* Drawer: the vault name at the top; Files, "..." and Settings at the bottom. */
+.mod-native-ui .workspace-drawer.mod-left-split,
+.mod-native-ui .workspace-drawer.mod-right-split {
+  width: calc(100vw - 65px);
+  padding-bottom: calc(var(--tessera-inset-bottom, 0px) + 16px);
+}
+.mod-native-ui .workspace-drawer.mod-left-split {
+  border-radius: 0 18px 18px 0;
+}
+.mod-native-ui .workspace-drawer.mod-right-split {
+  border-radius: 18px 0 0 18px;
+}
+.workspace-drawer-vault-header {
+  order: -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 10px 16px 0 24px;
+}
+.mod-native-ui .workspace-drawer-vault-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+  color: var(--text-normal);
+}
+.workspace-drawer-vault-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 21px;
+  line-height: 28px;
+}
+.workspace-drawer-vault-name-chevron {
+  display: flex;
+  flex: none;
+  color: var(--text-muted);
+}
+.mod-native-ui .workspace-drawer-tab-bar {
+  height: 56px;
+  padding: 0 16px;
+  gap: 2px;
+}
+.mod-native-ui .workspace-drawer-tab-options {
+  flex: none;
+  width: 120px;
+}
+.mod-native-ui .workspace-drawer-tab-select.workspace-tab-header,
+.mod-native-ui .workspace-drawer-tab-select .workspace-tab-header-inner {
+  height: 56px;
+}
+.mod-native-ui .workspace-drawer-tab-select .workspace-tab-header-inner {
+  padding: 0 16px;
+  border-radius: 28px;
+}
+.mod-native-ui .workspace-drawer-tab-menu.clickable-icon,
+.workspace-drawer-tab-settings.clickable-icon {
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 56px;
+  background: var(--interactive-normal);
+  color: var(--text-normal);
+}
+.workspace-drawer-tab-settings.clickable-icon {
+  margin-left: auto;
+}
+
+/* Menus: an Android popup next to the button that opened it. */
+.mod-native-ui .menu {
+  min-width: 197px;
+  max-width: calc(100vw - 16px);
+  padding: 0;
+  border: none;
+  border-radius: 15px;
+  overflow: hidden;
+  background: var(--interactive-normal);
+  box-shadow: var(--shadow-l);
+}
+.mod-native-ui .menu-item {
+  height: 48px;
+  padding: 0 16px;
+  gap: 16px;
+  border-radius: 0;
+  font-size: 16px;
+  color: var(--text-normal);
+}
+.mod-native-ui .menu-separator {
+  margin: 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+/* Settings: a full page with a back arrow and the title on the left. */
+.mod-native-ui .modal.mod-settings {
+  height: 100%;
+  margin-top: 0;
+  border-radius: 0;
+}
+.mod-native-ui .settings-phone-header {
+  justify-content: flex-start;
+  padding-left: 56px;
+  height: 64px;
+}
+.mod-native-ui .settings-phone-title {
+  font-size: 21px;
+  font-weight: var(--font-normal);
+}
+.mod-native-ui .settings-phone-back.clickable-icon,
+.mod-native-ui .modal.mod-settings > .modal-close-button {
+  background: none;
+  width: 48px;
+  height: 48px;
+}
+.mod-native-ui .settings-phone-back.clickable-icon {
+  left: 4px;
+}
+.mod-native-ui .modal.mod-settings:not(.mod-phone-page) > .modal-close-button {
+  display: none;
+}
+
+/* The empty tab's phone header shows its title: centred in the floating style,
+   after the sidebar button with the native interface (as Obsidian's). */
+.is-phone .view-header.mod-empty .view-header-title-container {
+  display: flex;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  font-weight: var(--font-semibold);
+}
+.mod-native-ui .view-header.mod-empty .view-header-title-container {
+  position: static;
+  transform: none;
+  flex: 1;
+  margin: 0;
+  padding: 0 0 0 4px;
+  font-size: 20px;
+}
+.mod-native-ui .view-header.mod-empty .view-header-title {
+  padding: 0;
+  font-weight: var(--font-normal);
+}
+
+/* Android-sized header icons. */
+.mod-native-ui .workspace-leaf-content > .view-header .clickable-icon svg {
+  width: 22px;
+  height: 22px;
+}
+.mod-native-ui .view-header.mod-empty .view-header-left {
+  margin: 0;
+  padding: 0;
+  gap: 0;
+}
+
+/* No scrollbars on phones and tablets, as Obsidian's mobile app: the desktop
+   scrollbar styling would otherwise draw a classic bar that takes width. */
+.is-mobile ::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.is-mobile * {
+  scrollbar-width: none;
+}
+
+/* The editor's scroll area reaches into the side padding, so the properties
+   card (12 px wider each side) is not clipped, as in Obsidian. */
+.is-phone .markdown-source-view-wrapper .cm-scroller {
+  margin: 0 -12px;
+  /* Sides only: keep the editor's 50vh bottom space (markdown.css). */
+  padding-left: 12px;
+  padding-right: 12px;
+}
+/* The reading view's end scrolls clear of the bottom bar. */
+.is-phone .markdown-preview-view {
+  padding-bottom: calc(var(--tessera-inset-bottom, 0px) + 120px);
+}
+.is-phone .metadata-properties-heading {
+  padding-left: 0;
+  padding-right: 0;
 }

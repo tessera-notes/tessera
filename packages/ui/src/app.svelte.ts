@@ -20,6 +20,7 @@ import {
   removeBookmarks,
   renameInBookmarks,
 } from "@tessera-notes/core";
+import { BackStack } from "./back-stack";
 import { IdbMetadataStore } from "./cache/idb-store";
 import { IdbSnapshotStore } from "./cache/idb-snapshots";
 import { parseManyInWorker } from "./cache/worker-parser";
@@ -108,6 +109,10 @@ export class TesseraApp {
   deletedOpen = $state(false);
   /** Which full-screen prompt is open. */
   prompt = $state<"palette" | "switcher" | null>(null);
+  /** What Android's back button closes, most recent first. */
+  readonly backStack = new BackStack();
+  /** The phone tab switcher is open. */
+  tabSwitcherOpen = $state(false);
   /** A generic pick-one prompt (templates, merge target...). */
   suggest = $state.raw<SuggestRequest | null>(null);
   /** The search pane's query. */
@@ -275,6 +280,14 @@ export class TesseraApp {
   showMenu(e: MouseEvent, items: (MenuItem | "separator")[]) {
     e.preventDefault();
     e.stopPropagation();
+    // Native interface on phones: an Android popup, anchored 8 px above the
+    // top of the button that opened it.
+    const button = (e.target as Element | null)?.closest?.("button, .clickable-icon");
+    if (document.body.classList.contains("mod-native-ui") && button) {
+      const r = button.getBoundingClientRect();
+      this.menu = { x: r.right, y: Math.max(0, r.top - 8), items };
+      return;
+    }
     this.menu = { x: e.clientX, y: e.clientY, items };
   }
 
@@ -282,6 +295,25 @@ export class TesseraApp {
     const id = ++this.noticeId;
     this.notices.push({ id, text });
     setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), ms);
+  }
+
+  /** Android back: close the topmost open thing (menus and dialogs first,
+   * then what is on the back stack: settings pages, the tab switcher,
+   * drawers), else go back in the note history. False when nothing was left. */
+  handleBack(): boolean {
+    if (this.menu) return (this.menu = null), true;
+    if (this.confirmRequest) return this.confirmRequest.resolve(false), true;
+    if (this.suggest) return (this.suggest = null), true;
+    if (this.historyFile) return (this.historyFile = null), true;
+    if (this.recoveryOpen !== false) return (this.recoveryOpen = false), true;
+    if (this.deletedOpen) return (this.deletedOpen = false), true;
+    if (this.prompt) return (this.prompt = null), true;
+    if (this.backStack.handle()) return true;
+    if (this.settingsOpen) return (this.settingsOpen = false), true;
+    if (this.workspace.leftOpen && this.platform.isMobile) return (this.workspace.leftOpen = false), true;
+    if (this.workspace.rightOpen && this.platform.isMobile) return (this.workspace.rightOpen = false), true;
+    if (this.workspace.canGo(-1)) return void this.workspace.go(-1), true;
+    return false;
   }
 
   confirm(

@@ -1,7 +1,7 @@
 // Desktop renderer: connects the Tessera UI to the local disk and the Electron main process.
 
 import type { RecentVault, SecretStore } from "@tessera-notes/ui";
-import { startTessera, VaultExistsError } from "@tessera-notes/ui";
+import { setNativeUi, startTessera, VaultExistsError } from "@tessera-notes/ui";
 import { NodeFsAdapter } from "./node-adapter";
 import { electron, env, nodeRequire } from "./node";
 
@@ -45,11 +45,24 @@ const maximizedListeners = new Set<(m: boolean) => void>();
 ipcRenderer.on("window:maximized", (_e, m: unknown) => maximizedListeners.forEach((cb) => cb(m === true)));
 
 function start(secretStore: SecretStore | undefined, appVersion: string, frameStyle: "hidden" | "native", savedFrameStyle: "hidden" | "native") {
+  // Dev only: the phone layout gets the system bar sizes Obsidian's desktop
+  // phone mode simulates (51 px status bar, 34 px home indicator).
+  if (env("TESSERA_EMULATE_MOBILE")) {
+    document.documentElement.style.setProperty("--safe-area-inset-top", "51px");
+    document.documentElement.style.setProperty("--safe-area-inset-bottom", "34px");
+  }
+  // Dev only: TESSERA_EMULATE_MOBILE=floating is the phone layout with the native interface off.
+  if (env("TESSERA_EMULATE_MOBILE") === "floating") setNativeUi(false);
   startTessera(document.getElementById("app")!, {
-    isMobile: false,
+    // Dev only: TESSERA_EMULATE_MOBILE=1 renders the phone layout, for comparing with Obsidian's phone mode.
+    isMobile: !!env("TESSERA_EMULATE_MOBILE"),
+    // Dev phone mode: Android's back button, pressed from tests as window.tesseraBack().
+    onBackButton: env("TESSERA_EMULATE_MOBILE")
+      ? (cb: () => boolean) => void ((window as unknown as { tesseraBack: () => boolean }).tesseraBack = cb)
+      : undefined,
     ...(secretStore ? { secrets: secretStore } : {}),
     deviceName: os.hostname() || "Linux desktop",
-    os: "linux",
+    os: env("TESSERA_EMULATE_MOBILE") ? "android" : "linux",
     appVersion,
     frameStyle,
     savedFrameStyle,
