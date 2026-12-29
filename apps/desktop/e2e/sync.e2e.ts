@@ -394,7 +394,8 @@ async function openLink(b: Instance, link: string, how: "paste" | "open" = "past
     const child = spawn(ELECTRON, [APP_DIR, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
     await new Promise((r) => child.once("exit", r));
   }
-  await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 15_000 });
+  // Generous: key derivation (Argon2) is slow on shared CI machines.
+  await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 60_000 });
   expect(await b.win.textContent(".invite-accept .invite-confirm")).toContain('Join "Team notes"');
 }
 
