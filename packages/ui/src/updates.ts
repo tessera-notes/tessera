@@ -33,10 +33,18 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** The latest published release, or null when it cannot be read. */
-export async function fetchLatest(fetchFn: Fetch, url = RELEASES_URL): Promise<{ version: string; url: string } | null> {
+/** How long to wait for GitHub before giving up. */
+const TIMEOUT_MS = 10_000;
+
+/** The latest published release, or null when it cannot be read in time. */
+export async function fetchLatest(
+  fetchFn: Fetch,
+  url = RELEASES_URL,
+  timeoutMs = TIMEOUT_MS,
+): Promise<{ version: string; url: string } | null> {
   try {
-    const res = await fetchFn(url, { headers: { Accept: "application/vnd.github+json" } });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const res = await fetchFn(url, { headers: { Accept: "application/vnd.github+json" }, signal });
     if (!res.ok) return null;
     const r = (await res.json()) as { tag_name?: unknown; html_url?: unknown; draft?: unknown; prerelease?: unknown };
     if (r.draft || r.prerelease || typeof r.tag_name !== "string" || typeof r.html_url !== "string") return null;
@@ -52,7 +60,8 @@ export async function checkForUpdate(
   fetchFn: Fetch,
   running: string,
   url = RELEASES_URL,
+  timeoutMs = TIMEOUT_MS,
 ): Promise<{ version: string; url: string } | null> {
-  const latest = await fetchLatest(fetchFn, url);
+  const latest = await fetchLatest(fetchFn, url, timeoutMs);
   return latest && compareVersions(latest.version, running) > 0 ? latest : null;
 }

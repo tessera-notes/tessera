@@ -18,5 +18,5 @@ The first public release. Tessera is a local-first Markdown notes app that opens
 ### Known limits
 
 - Beta: back up your vault before trying it on notes you care about.
-- Windows: the installer is not code-signed, so Windows asks you to confirm before running it.
+- Windows: the installer is not code-signed, so Windows asks you to confirm before running it. The Windows build passes its tests on GitHub's Windows machines but has not been tried on real Windows hardware yet; reports are welcome.
 - Not yet: graph view, Canvas, Bases, community plugins, macOS and iPhone.

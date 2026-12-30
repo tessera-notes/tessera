@@ -128,12 +128,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          # The project's own releases must be signed: an unsigned APK cannot be
+          # installed. Forks without the key still build one, marked unsigned.
+          if [ -z "$KEYSTORE_BASE64" ] && [ "$GITHUB_REPOSITORY" = "tessera-notes/tessera" ]; then
+            echo "The Android signing secrets are missing."; exit 1
+          fi
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
           fi
           pnpm --filter @tessera-notes/android apk:release
-          rm -f "$RUNNER_TEMP/release.jks"
           mkdir -p out
           if [ -n "$KEYSTORE_BASE64" ]; then
             cp apps/android/android/app/build/outputs/apk/release/app-release.apk "out/Tessera-$VERSION.apk"

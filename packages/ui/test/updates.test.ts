@@ -37,4 +37,11 @@ describe("checkForUpdate", () => {
   it("only links to GitHub release pages", async () => {
     expect(await checkForUpdate(reply(200, { ...latest, html_url: "https://evil.example/x" }), "0.1.0")).toBeNull();
   });
+  it("gives up after its timeout on a network that never answers", async () => {
+    const hang = (_u: string, init?: RequestInit) =>
+      new Promise<Response>((_ok, fail) => init?.signal?.addEventListener("abort", () => fail(new Error("aborted"))));
+    const started = Date.now();
+    expect(await checkForUpdate(hang, "0.1.0", undefined, 50)).toBeNull();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });
