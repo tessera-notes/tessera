@@ -35,6 +35,8 @@ import { type SavedLayout, Workspace } from "./workspace.svelte";
 export interface Notice {
   id: number;
   text: string;
+  /** A button on the notice, such as "Download". */
+  action?: { label: string; run: () => void };
 }
 
 export interface ConfirmRequest {
@@ -291,9 +293,9 @@ export class TesseraApp {
     this.menu = { x: e.clientX, y: e.clientY, items };
   }
 
-  notice(text: string, ms = 4000) {
+  notice(text: string, ms = 4000, action?: Notice["action"]) {
     const id = ++this.noticeId;
-    this.notices.push({ id, text });
+    this.notices.push({ id, text, ...(action ? { action } : {}) });
     setTimeout(() => (this.notices = this.notices.filter((n) => n.id !== id)), ms);
   }
 

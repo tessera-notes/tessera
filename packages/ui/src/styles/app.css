@@ -3375,3 +3375,8 @@ body.mod-native-ui {
   padding-left: 0;
   padding-right: 0;
 }
+
+/* A notice's button, such as "Download" for a new version. */
+.notice-action {
+  margin-left: 12px;
+}

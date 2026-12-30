@@ -20,6 +20,8 @@ export interface Platform {
   createVaultFolder?(name: string): Promise<string | null>;
   /** App version shown on the start page ("0.0.1"). */
   readonly appVersion?: string;
+  /** Dev and tests only: where to look for the latest release instead of GitHub. */
+  readonly updateUrl?: string;
   /** The user's Documents folder, where Quick start puts new vaults. */
   documentsPath?(): Promise<string>;
   /** Whether anything (file or folder) exists at an absolute path. */

@@ -64,6 +64,8 @@ function start(secretStore: SecretStore | undefined, appVersion: string, frameSt
     deviceName: os.hostname() || "Linux desktop",
     os: env("TESSERA_EMULATE_MOBILE") ? "android" : "linux",
     appVersion,
+    // Dev and tests only: a stand-in for GitHub's releases API.
+    ...(env("TESSERA_UPDATE_URL") ? { updateUrl: env("TESSERA_UPDATE_URL") } : {}),
     frameStyle,
     savedFrameStyle,
     setFrameStyle: (style) => ipcRenderer.invoke("app-settings:set", { frameStyle: style }) as Promise<void>,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { startUpdateChecks } from "../update-checker.svelte";
   import { nativeUi } from "../native-ui.svelte";
   import { onMount, untrack } from "svelte";
   import { TesseraApp } from "../app.svelte";
@@ -68,6 +69,11 @@
   });
 
   // body.is-focused while the window has focus, as Obsidian (themes style the frame with it).
+  // Update checks while a vault is open (Settings, About).
+  $effect(() => {
+    if (app) return startUpdateChecks(app);
+  });
+
   // When Android's keyboard closes (back, or its hide button) the editor keeps
   // focus; let go of it, so the header and the bottom bar come back.
   let wasOpen = false;

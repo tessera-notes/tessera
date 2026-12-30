@@ -1,0 +1,46 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # The sync tests build and run the server from this checkout.
+      TESSERA_SERVER_DIR: ${{ github.workspace }}/tessera-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sync server, which the sync tests build and run
+        uses: actions/checkout@v4
+        with:
+          repository: tessera-notes/tessera-server
+          path: tessera-server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tessera-server/go.mod
+          cache-dependency-path: tessera-server/go.sum
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Desktop end-to-end tests
+        # A window manager (maximize needs one) and an unlocked keyring (saved
+        # sync logins need one), as on a Linux desktop.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb fluxbox gnome-keyring dbus-x11
+          xvfb-run -a dbus-run-session -- bash -c '
+            export XDG_CURRENT_DESKTOP=GNOME
+            echo ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            fluxbox >/dev/null 2>&1 &
+            sleep 1
+            pnpm --filter @tessera-notes/desktop test:e2e'
+

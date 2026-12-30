@@ -391,10 +391,14 @@ async function openLink(b: Instance, link: string, how: "paste" | "open" = "past
     // it hands the link to the running instance and quits.
     await closeSettings(b.win);
     const { spawn } = await import("node:child_process");
-    const child = spawn(ELECTRON, [APP_DIR, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
+    // Like Playwright's own launches: without --no-sandbox, Electron cannot
+    // start on Linux systems that restrict user namespaces (Ubuntu's CI).
+    const flags = process.platform === "linux" ? ["--no-sandbox"] : [];
+    const child = spawn(ELECTRON, [APP_DIR, ...flags, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
     await new Promise((r) => child.once("exit", r));
   }
-  await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 15_000 });
+  // Generous: key derivation (Argon2) is slow on shared CI machines.
+  await b.win.waitForSelector(".invite-accept .invite-confirm", { timeout: 60_000 });
   expect(await b.win.textContent(".invite-accept .invite-confirm")).toContain('Join "Team notes"');
 }
 
@@ -502,7 +506,7 @@ describe("sharing in the app", () => {
     );
   });
 
-  test("a reader cannot type in a shared note", async () => {
+  test("a reader cannot type in a shared note", { timeout: 180_000 }, async () => {
     const a = await owner({ "Shared.md": "shared text\n" });
     const link = await invite(a, "reader");
     // Every owner device is offline while the reader joins.

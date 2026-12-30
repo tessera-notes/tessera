@@ -64,8 +64,9 @@ describe("phone, native interface", () => {
     // Anchored to the button, as Android popups are: 8 px above its top.
     const button = (await win.locator(`${LEAF} .view-header [aria-label='More options']`).boundingBox())!;
     expect(Math.abs(m.y - (button.y - 8))).toBeLessThanOrEqual(1);
-    expect(m.x).toBeGreaterThan(150);
-    expect(m.x + m.width).toBeLessThanOrEqual(412);
+    // At the right, 8 px from the screen edge (its width follows the fonts).
+    expect(Math.abs(m.x + m.width - (412 - 8))).toBeLessThanOrEqual(1);
+    expect(m.x).toBeGreaterThan(0);
   });
 
   test("the bottom has the tabs and search pill and a New note button, and no back or forward", async () => {
@@ -109,8 +110,7 @@ describe("phone, native interface", () => {
   });
 
   test("the empty tab has a header titled New tab, with the left sidebar button", async () => {
-    await win.click(".mobile-navbar [aria-label='Open quick switcher']");
-    await win.keyboard.press("Escape");
+    await win.waitForSelector(".mobile-navbar");
     const leaf = ".mod-root .workspace-leaf.mod-active";
     await win.waitForSelector(`${leaf} [data-type=empty] .view-header`);
     expect(await win.isVisible(`${leaf} .view-header-title:has-text('New tab')`)).toBe(true);

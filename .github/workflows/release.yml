@@ -1,0 +1,177 @@
+name: Release
+
+# On a version tag (v0.1.0, or v0.1.0-rc.1 for a trial): build the installers
+# and the Android APK, then make a draft release for a person to publish.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: The tag matches the app's version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app="$(node -p 'require("./apps/desktop/package.json").version')"
+          if [ "${tag%%-*}" != "$app" ]; then echo "Tag $GITHUB_REF_NAME does not match version $app"; exit 1; fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          case "$tag" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      # The sync tests build and run the server from this checkout.
+      TESSERA_SERVER_DIR: ${{ github.workspace }}/tessera-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sync server, which the sync tests build and run
+        uses: actions/checkout@v4
+        with:
+          repository: tessera-notes/tessera-server
+          path: tessera-server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tessera-server/go.mod
+          cache-dependency-path: tessera-server/go.sum
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Desktop end-to-end tests
+        # A window manager (maximize needs one) and an unlocked keyring (saved
+        # sync logins need one), as on a Linux desktop.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb fluxbox gnome-keyring dbus-x11
+          xvfb-run -a dbus-run-session -- bash -c '
+            export XDG_CURRENT_DESKTOP=GNOME
+            echo ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            fluxbox >/dev/null 2>&1 &
+            sleep 1
+            pnpm --filter @tessera-notes/desktop test:e2e'
+
+      - name: AppImage and .deb
+        run: pnpm --filter @tessera-notes/desktop dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      # The sync tests build and run the server from this checkout.
+      TESSERA_SERVER_DIR: ${{ github.workspace }}/tessera-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sync server, which the sync tests build and run
+        uses: actions/checkout@v4
+        with:
+          repository: tessera-notes/tessera-server
+          path: tessera-server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tessera-server/go.mod
+          cache-dependency-path: tessera-server/go.sum
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Desktop end-to-end tests
+        run: pnpm --filter @tessera-notes/desktop test:e2e
+      - name: Installer
+        run: pnpm --filter @tessera-notes/desktop dist:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: apps/desktop/release/*.exe
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: pnpm install --frozen-lockfile
+      - name: Signed release APK (unsigned when the key secrets are missing)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # The project's own releases must be signed: an unsigned APK cannot be
+          # installed. Forks without the key still build one, marked unsigned.
+          if [ -z "$KEYSTORE_BASE64" ] && [ "$GITHUB_REPOSITORY" = "tessera-notes/tessera" ]; then
+            echo "The Android signing secrets are missing."; exit 1
+          fi
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          fi
+          pnpm --filter @tessera-notes/android apk:release
+          mkdir -p out
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            cp apps/android/android/app/build/outputs/apk/release/app-release.apk "out/Tessera-$VERSION.apk"
+          else
+            cp apps/android/android/app/build/outputs/apk/release/app-release-unsigned.apk "out/Tessera-$VERSION-unsigned.apk"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/*.apk
+
+  release:
+    needs: [version, linux, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          base="${VERSION%%-*}"
+          awk -v v="## $base" 'index($0, v) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          (cd dist && sha256sum * > SHA256SUMS)
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --prerelease --title "Tessera $VERSION (trial)" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --title "Tessera $VERSION (public beta)" --notes-file notes.md
+          fi

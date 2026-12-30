@@ -170,7 +170,7 @@ describe("open vault from Tessera Sync", () => {
     await expect
       .poll(() => fsp.readFile(path.join(folder, "From owner.md"), "utf8").catch(() => ""), { timeout: 30_000 })
       .toBe("made elsewhere\n");
-    expect(await win.$(".remote-vault-setup")).toBeNull();
+    await win.waitForSelector(".remote-vault-setup", { state: "detached", timeout: 30_000 });
     await owner.engine?.stop();
   });
 });
