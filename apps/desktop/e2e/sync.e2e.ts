@@ -391,7 +391,10 @@ async function openLink(b: Instance, link: string, how: "paste" | "open" = "past
     // it hands the link to the running instance and quits.
     await closeSettings(b.win);
     const { spawn } = await import("node:child_process");
-    const child = spawn(ELECTRON, [APP_DIR, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
+    // Like Playwright's own launches: without --no-sandbox, Electron cannot
+    // start on Linux systems that restrict user namespaces (Ubuntu's CI).
+    const flags = process.platform === "linux" ? ["--no-sandbox"] : [];
+    const child = spawn(ELECTRON, [APP_DIR, ...flags, link], { env: { ...process.env, TESSERA_USER_DATA: b.userData }, stdio: "ignore" });
     await new Promise((r) => child.once("exit", r));
   }
   // Generous: key derivation (Argon2) is slow on shared CI machines.
