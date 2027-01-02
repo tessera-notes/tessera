@@ -31,6 +31,9 @@ beforeEach(async () => {
   vault = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-native-vault-"));
   userData = await fsp.mkdtemp(path.join(os.tmpdir(), "tessera-native-ud-"));
   for (const n of ["Alpha", "Bravo"]) await fsp.writeFile(path.join(vault, `${n}.md`), `# ${n}\n`);
+  // Written before the app starts, so the quick switcher always knows it.
+  const lines = Array.from({ length: 80 }, (_, i) => `Line ${i + 1}`).join("\n\n");
+  await fsp.writeFile(path.join(vault, "Long.md"), `${lines}\n\nThe last line\n`);
   app = await electron.launch({ args: [APP_DIR], executablePath: ELECTRON, env: { ...process.env, TESSERA_OPEN_VAULT: vault, TESSERA_USER_DATA: userData, TESSERA_EMULATE_MOBILE: "1" } });
   win = await app.firstWindow();
   await win.setViewportSize({ width: 412, height: 915 });
@@ -152,8 +155,6 @@ describe("phone, native interface", () => {
   });
 
   test("the end of a long note scrolls clear of the bottom bar, editing and reading", async () => {
-    const lines = Array.from({ length: 80 }, (_, i) => `Line ${i + 1}`).join("\n\n");
-    await fsp.writeFile(path.join(vault, "Long.md"), `${lines}\n\nThe last line\n`);
     await openNote("Long");
     const clear = async (scroller: string, last: string) => {
       await win.evaluate((s) => { const el = document.querySelector(s)!; el.scrollTop = el.scrollHeight; }, scroller);
